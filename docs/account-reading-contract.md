@@ -587,9 +587,9 @@ payload and runtime revision before assigning the cause.
 `list_dms`, `recent_messages`, `messages_before`, `messages_after`, `get_message`
 and `message_context` answer within the connector's call deadline even while
 Discord rate limits or fails. The live part of each call (policy check, main
-request, and for `message_context` both context pages and the saves of its
-parts) runs under a 24 s local deadline. A single-page read then saves its page
-within the 10 s persistence budget (`messages_after` also reads its stored
+request, and for `message_context` both context pages) runs under a 24 s local
+deadline. The read then saves what it fetched within one 10 s persistence
+budget (`messages_after` also reads its stored
 ranges within 5 s), outside that deadline, so a slow cache never turns a
 fetched page into a fallback. Reply previews then share one 5 s deadline that
 starts with the first reply needing resolution and covers its policy checks,
@@ -665,14 +665,16 @@ previews resolved`) with the route, `cache_hits`, `live_lookups_attempted`
 (`recent_messages`, `messages_before`, `messages_after`, `message_context`) and
 `search_messages` with `refresh` persist what they fetched from Discord, but a
 cache that is busy or failing never costs the live answer. Fetching and saving
-are separate steps: a page is first validated against its request (every
-message of the requested channel, a valid snowflake id, strictly inside the
-`before`/`after` cursors; otherwise `invalid_response`), then saved with the
-coverage it proves in one transaction, outside the live-read deadline.
+are separate steps. Page cursors must be numeric message ids
+(`INVALID_PARAMS` before any request otherwise). A page is validated against
+its request (every message of the requested channel, a valid snowflake id, no
+duplicates, at most the requested count, strictly inside the `before`/`after`
+cursors; otherwise `invalid_response`), then saved with the coverage it proves
+in one transaction, outside the live-read deadline.
 Responses carry `cache_write: {status, code, retryable}`: `status` is `ok`
 (everything saved; `code:null`, `retryable:false`), `partial` (some units were
 not saved; adds `saved` and `failed` unit counts, `code` is the first failure)
-or `failed` (nothing saved). Units are one guild of `list_guilds`; the thread
+or `failed` (no save confirmed). Units are one guild of `list_guilds`; the thread
 metadata and the message page of `read_thread`; the target message and each
 fetched side page of `message_context`; a single page or hit set elsewhere.
 `list_guilds` saves all guilds in one transaction: a guild rejected by a
@@ -685,8 +687,8 @@ call later will likely cache it; other codes point at database diagnostics.
 Each non-`ok` write is logged once at `warn` with the operation and code only.
 Cached fallbacks (`stale:true`) save nothing and carry no `cache_write`.
 `search_messages` without a performed refresh reports `cache_write:null`.
-`message_context` saves each part right after fetching it, so a later
-transient failure can still fall back to the parts already cached. The inbox
+`message_context` saves the parts it fetched under one budget even when a later
+part fails transiently, so its cached fallback can serve them. The inbox
 `refresh` still treats a failed page save as a failed channel refresh, since
 its scan reads the cache.
 

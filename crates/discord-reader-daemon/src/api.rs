@@ -243,6 +243,15 @@ impl DaemonApi {
         before: Option<&str>,
         after: Option<&str>,
     ) -> Result<LivePage, RpcError> {
+        let cursor = |id: Option<&str>| {
+            id.map(|id| {
+                id.parse::<u64>().map_err(|_| {
+                    RpcError::invalid_params("message cursors must be numeric message ids")
+                })
+            })
+            .transpose()
+        };
+        let (before_id, after_id) = (cursor(before)?, cursor(after)?);
         self.ensure_target_execution(channel_id).await?;
         let now = discord_store::sqlite::now_iso();
         let channel = channel_id.to_owned();
@@ -273,7 +282,7 @@ impl DaemonApi {
             .map(parse_message)
             .collect::<Result<_, _>>()
             .map_err(lookup_error)?;
-        LivePage::new(channel_id, messages, before, after, limit).map_err(|invalid| {
+        LivePage::new(channel_id, messages, before_id, after_id, limit).map_err(|invalid| {
             lookup_error(LookupError::InvalidPayload {
                 operation: "validate message page".into(),
                 message: invalid.to_string(),
@@ -433,11 +442,21 @@ impl DaemonApi {
             .message)
     }
 
-    async fn save_message(&self, message: Message) -> Result<(), StoreError> {
-        cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-            store.insert_message(&message)
+    /// Save the target and side pages of a `message_context` answer under one budget.
+    async fn save_context(&self, target: Message, sides: [Option<LivePage>; 2]) -> CacheWrite {
+        let saved = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            let mut tally = CacheWriteTally::default();
+            tally.record(&store.insert_message(&target));
+            for page in sides.iter().flatten() {
+                tally.record(&page.save(store));
+            }
+            Ok(tally)
         })
-        .await
+        .await;
+        match saved {
+            Ok(tally) => tally.outcome(),
+            Err(error) => CacheWrite::of(&Err::<(), _>(error)),
+        }
     }
 
     /// Answer a failed `get_message` / `message_context` from the cache, or
@@ -1139,39 +1158,41 @@ impl ReaderApi for DaemonApi {
 
     async fn message_context(&self, params: ContextParams) -> Result<Value, RpcError> {
         let (channel, id) = (&params.channel_id, &params.message_id);
-        // Each part is saved as soon as it is fetched, so a later transient
-        // failure can still fall back to the parts already cached.
-        let live = async {
-            let mut tally = CacheWriteTally::default();
-            let message = self.fetch_message(channel, id).await?;
-            let view = MessageView::from(&message);
-            tally.record(&self.save_message(message).await);
-            let mut sides = [Vec::new(), Vec::new()];
+        let mut target = None;
+        let mut sides: [Option<LivePage>; 2] = [None, None];
+        let live = live_read(LIVE_READ_DEADLINE, async {
+            target = Some(self.fetch_message(channel, id).await?);
             let windows = [
                 (params.before, Some(id.as_str()), None),
                 (params.after, None, Some(id.as_str())),
             ];
             for (side, (size, before, after)) in sides.iter_mut().zip(windows) {
-                if size == 0 {
-                    continue;
+                if size > 0 {
+                    *side = Some(self.fetch_page(channel, size, before, after).await?);
                 }
-                let page = self.fetch_page(channel, size, before, after).await?;
-                *side = page.messages().iter().map(MessageView::from).collect();
-                tally.record(&self.save_page(page).await);
             }
-            let [before, after] = sides;
-            Ok((view, before, after, tally.outcome()))
+            Ok(())
+        })
+        .await;
+        let message = target.as_ref().map(MessageView::from);
+        let [mut before_views, mut after_views] = sides.each_ref().map(|side| {
+            side.as_ref().map_or_else(Vec::new, |page| {
+                page.messages().iter().map(MessageView::from).collect()
+            })
+        });
+        // Saved whatever happens next, so a fallback after a later transient
+        // failure can still serve the parts fetched so far.
+        let cache_write = match target {
+            Some(target) => self.save_context(target, sides).await,
+            None => CacheWrite::Saved,
         };
-        let (mut message, mut before_views, mut after_views, cache_write) =
-            match live_read(LIVE_READ_DEADLINE, live).await? {
-                LiveRead::Fresh(parts) => parts,
-                LiveRead::Unavailable(fallback) => {
-                    let context = Some((params.before, params.after));
-                    return self
-                        .cached_message_fallback("message_context", channel, id, context, fallback)
-                        .await;
-                }
-            };
+        if let LiveRead::Unavailable(fallback) = live? {
+            let context = Some((params.before, params.after));
+            return self
+                .cached_message_fallback("message_context", channel, id, context, fallback)
+                .await;
+        }
+        let mut message = message.expect("a fresh context has its target");
         cache_write.log("message_context");
         self.resolve_reply_previews("message_context", std::slice::from_mut(&mut message))
             .await;
@@ -4243,6 +4264,10 @@ mod tests {
         .unwrap();
         let result = response.result.unwrap();
         assert_eq!(result["messages"][0]["id"], "11");
+        assert_eq!(result["next_after_message_id"], "11");
+        assert_eq!(result["has_more"], false);
+        assert_eq!(result["covered_from"], "11");
+        assert_eq!(result["covered_to"], "11");
         assert_eq!(result["cache_write"]["code"], "CACHE_SCHEMA_MISMATCH");
         assert_eq!(result["coverage"]["error"]["code"], "CACHE_SCHEMA_MISMATCH");
         assert_eq!(result["coverage"]["error"]["retryable"], false);
@@ -4875,7 +4900,12 @@ mod tests {
     #[tokio::test]
     async fn refreshing_search_reports_its_cache_write_instead_of_failing() {
         let mock = spawn_mock(VecDeque::from([(200, PAGE_200.to_string())])).await;
-        let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "1"));
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "NEW.id = '10'"));
+        let cached: Message = serde_json::from_value(json!({"id":"5","channel_id":"200",
+            "author":{"id":"7","username":"alice"},"content":"live earlier",
+            "timestamp":"2026-10-04T00:00:00.000000+00:00"}))
+        .unwrap();
+        store.insert_message(&cached).unwrap();
         let api = api_with_store(&mock.base, store);
         let search: SearchParams =
             serde_json::from_value(json!({"query":"live","channel_id":"200","refresh":true}))
@@ -4883,11 +4913,34 @@ mod tests {
         let result = api.search_messages(search).await.unwrap();
         assert_eq!(result["source"], "local-fts");
         assert_eq!(result["cache_write"]["status"], "failed");
+        let hits: Vec<&str> = result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["message"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(hits, ["5"]);
 
         let search: SearchParams =
             serde_json::from_value(json!({"query":"live","channel_id":"200"})).unwrap();
         let result = api.search_messages(search).await.unwrap();
         assert!(result["cache_write"].is_null());
+    }
+
+    #[tokio::test]
+    async fn non_numeric_page_cursors_are_rejected_before_any_request() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _store) = api_for(&mock.base);
+        let error = api
+            .messages_after(AfterParams {
+                channel_id: "200".into(),
+                after_message_id: "18446744073709551616".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(mock.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
