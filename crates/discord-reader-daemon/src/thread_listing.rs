@@ -1,6 +1,6 @@
 //! Parent-scoped thread search with explicit endpoint limitations.
 
-use discord_api::{types::Channel, ApiError, DiscordRequest, SharedDiscordClient};
+use discord_api::{types::Channel, ApiError, DiscordRequest, RequestPriority, SharedDiscordClient};
 use serde_json::{json, Value};
 
 #[derive(Debug, thiserror::Error)]
@@ -273,11 +273,31 @@ pub(crate) trait ThreadListing {
 
 pub(crate) struct DiscordThreadListing {
     client: SharedDiscordClient,
+    priority: RequestPriority,
 }
 
 impl DiscordThreadListing {
+    /// A listing for interactive tool calls.
     pub(crate) fn new(client: SharedDiscordClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            priority: RequestPriority::Interactive,
+        }
+    }
+
+    /// A listing for background jobs, which yields the reserved interactive capacity.
+    pub(crate) fn background(client: SharedDiscordClient) -> Self {
+        Self {
+            client,
+            priority: RequestPriority::Background,
+        }
+    }
+
+    async fn get(&self, request: &DiscordRequest) -> Result<Value, ApiError> {
+        match self.priority {
+            RequestPriority::Interactive => self.client.execute_for(request).await,
+            RequestPriority::Background => self.client.execute_for_background(request).await,
+        }
     }
 }
 
@@ -285,8 +305,7 @@ impl DiscordThreadListing {
 impl ThreadListing for DiscordThreadListing {
     async fn list(&self, query: &ThreadQuery) -> Result<ThreadPage, ThreadListingError> {
         let metadata = self
-            .client
-            .execute_for(&DiscordRequest::GetChannel {
+            .get(&DiscordRequest::GetChannel {
                 channel_id: query.channel_id.clone(),
             })
             .await
@@ -317,13 +336,9 @@ impl ThreadListing for DiscordThreadListing {
             )
         })?;
         query.validate_parent(&channel)?;
-        let value = self
-            .client
-            .execute_for(&query.search_request())
-            .await
-            .map_err(|error| {
-                ThreadListingError::api(error, query.search_operation(), query.context())
-            })?;
+        let value = self.get(&query.search_request()).await.map_err(|error| {
+            ThreadListingError::api(error, query.search_operation(), query.context())
+        })?;
         query.parse_page(value).map_err(|mut error| {
             error.data["operation"] = json!(query.search_operation());
             error
@@ -335,6 +350,92 @@ impl ThreadListing for DiscordThreadListing {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Request priorities recorded by the client's per-request span, in order.
+    async fn priorities_of(
+        listing: impl FnOnce(SharedDiscordClient) -> DiscordThreadListing,
+    ) -> Vec<String> {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tracing_subscriber::{fmt::format::FmtSpan, layer::SubscriberExt};
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let request_line = lines.next_line().await.unwrap().unwrap();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let body = if request_line.contains("/threads/search") {
+                    r#"{"threads":[],"has_more":false}"#
+                } else {
+                    r#"{"id":"200","type":0,"guild_id":"42"}"#
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len());
+                write.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("test-token").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            4,
+        )
+        .unwrap();
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_span_events(FmtSpan::NEW)
+                .with_writer(move || writer.clone()),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let query = ThreadQuery::new(Some("200"), None, Some("all"), None, 25, None).unwrap();
+        listing(Arc::new(client)).list(&query).await.unwrap();
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|line| line.ends_with("new"))
+            .filter_map(|line| line.split("priority=").nth(1))
+            .map(|rest| {
+                rest.split(['}', ' '])
+                    .next()
+                    .unwrap()
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn background_listing_runs_every_request_at_background_priority() {
+        assert_eq!(
+            priorities_of(DiscordThreadListing::background).await,
+            vec!["background", "background"]
+        );
+        assert_eq!(
+            priorities_of(DiscordThreadListing::new).await,
+            vec!["interactive", "interactive"]
+        );
+    }
 
     #[test]
     fn query_accepts_active_limit_one_and_rejects_unsupported_inputs() {

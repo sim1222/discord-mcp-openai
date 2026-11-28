@@ -904,7 +904,7 @@ impl InventorySource for DiscordAccountSource {
             cursor,
         )
         .map_err(|error| error.payload())?;
-        DiscordThreadListing::new(Arc::clone(&self.client))
+        DiscordThreadListing::background(Arc::clone(&self.client))
             .list(&query)
             .await
             .map_err(|error| error.payload())
