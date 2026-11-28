@@ -5,6 +5,8 @@
 
 #[path = "account.rs"]
 pub mod account;
+#[path = "cached_reads.rs"]
+pub mod cached_reads;
 #[path = "member.rs"]
 pub mod member;
 #[path = "observations.rs"]

@@ -546,3 +546,55 @@ never the argument classification. Validation retains `INVALID_PARAMS` with its
 explicit nested `argument_code=INVALID_ARGUMENT`. An outer client UI or orchestration
 wrapper remains outside this server's control; compare its label with the raw wire
 payload and runtime revision before assigning the cause.
+
+### Cached fallback for interactive reads
+
+`list_dms`, `recent_messages`, `messages_before`, `messages_after`, `get_message`
+and `message_context` answer within the connector's call deadline even while
+Discord rate limits or fails. The live part of each call (policy check, main
+request, and for `message_context` both context pages) runs under a 24 s local
+deadline; reply previews then share a 5 s / 5-lookup budget, so a call finishes
+in about 30 s in the worst case.
+
+A live failure falls back to the cache only when it is transient: the structured
+error has `retryable:true` and `error_source` `rate_limit`, `transport` or
+`discord` (HTTP 429/5xx), or the local deadline expired
+(`fallback_reason:"live_deadline_exceeded"`). Input errors, 403/404, bot-only,
+withheld or unknown acquisition scope, and cache errors are returned unchanged.
+Before cached rows are served, retained exclusions are re-evaluated from local
+state; when restrictions exist and the account identity has not been resolved in
+this process, the original error is returned instead of cached content.
+
+A fallback response keeps the live shape and adds `source:"cache"`,
+`stale:true`, `complete:false`, `fallback_reason` (the error `code`, e.g.
+`rate_limited`, `transport`, `discord_error`) and `retry_after_ms` when Discord
+reported one. Live responses carry `source:"discord"`.
+
+- Message pages return cached rows of the same window (newest first) with
+  `cached_at` (the oldest fetch time among returned rows) and `coverage`
+  (`ranges`, `gaps`, `has_gaps`, `complete:false`). Cached rows may be sparse, so
+  a stale `messages_after` page never advances the live cursor:
+  `next_after_message_id` stays the input id and `has_more` is `false`; retry the
+  same cursor later. Browsing further cached rows uses `cache_next_after_message_id`
+  and `cache_has_more`, which must not be persisted as the live cursor.
+  `covered_from`/`covered_to` remain the page's lowest/highest returned id. Do not
+  use the oldest id of a stale `messages_before` page as a confirmed history
+  boundary either. A channel with neither cached rows in the window nor coverage
+  returns the original error.
+- `get_message` / `message_context` return the cached message only when its row
+  belongs to the requested channel, with `cached_at`; otherwise the original error.
+- `list_dms` persists DM channels (`type` 1/3) and a per-account snapshot of the
+  returned list (participants included) after each successful call. The snapshot
+  lives in the existing account-scoped `account_discovery_checkpoints` table under
+  the key `interactive-dm-list-v1`; no schema change. A fallback reports
+  `cache_state`: `list_dms_snapshot` (`participants_known:true`; an empty list is an
+  observed zero), `gateway_observation` (private channels from the last Gateway
+  READY, `participants_known:false`), or `never_observed` (empty, nothing known).
+  It requires the account identity to be resolved in this process.
+
+Reply previews (`reply_to`) are resolved from the cache first (a fully described
+row of the referenced channel) without HTTP. Remaining live lookups of one call
+share the reply budget; references left unresolved by it report
+`status:"resolution_budget_exhausted"`. Cached fallbacks resolve replies from the
+cache only. Each served fallback is logged at `info` with the method,
+`fallback_reason` and row count, without identifiers or content.

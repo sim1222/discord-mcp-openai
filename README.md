@@ -261,13 +261,13 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 | `record_inbox_state` | `channel_id`, `message_id`, 通知・対応・完了の確認情報 | 既読と独立したローカル記録 |
 | `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}]}` |
 | `list_channels` | `guild_id` | チャンネル列挙 (活動ID・ID由来の時刻・取得時刻・情報源を含む) |
-| `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id) |
+| `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id)。一時障害時は最後に観測した一覧を `source:"cache"` で返す |
 | `list_changed_channels` | `guild_id?`, `limit=50`, `cursor?` | 保存済み活動IDと同期カーソルの比較 (未同期・活動更新、HTTPなし) |
-| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得 |
-| `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング |
-| `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着) |
-| `get_message` | `channel_id`, `message_id` | メッセージ 1 件 (返信先を可能な限り解決して内包) |
-| `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話 |
+| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。一時障害時はキャッシュ (`stale:true`) |
+| `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング。一時障害時はキャッシュ (`stale:true`) |
+| `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着)。一時障害時はキャッシュ (`stale:true`、`next_after_message_id` は入力IDのまま、キャッシュ閲覧は `cache_next_after_message_id`) |
+| `get_message` | `channel_id`, `message_id` | メッセージ 1 件 (返信先をキャッシュ優先で解決して内包)。一時障害時は同一チャンネルのキャッシュ |
+| `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話。一時障害時はキャッシュ |
 | `get_message_raw` | `channel_id`, `message_id` | 元 API レスポンスの原文 + 正規化結果 (空本文調査用) |
 | `get_attachment` | `channel_id`, `message_id` | 添付ファイルのメタデータと取得 URL |
 | `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント |
@@ -321,7 +321,10 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 - `reply_to` は非返信なら `null`。返信なら `status` で参照先の状態を返す:
   `resolved` (本文を内包) / `deleted` (削除の明示的な観測) /
   `forbidden` / `bot_only` / `not_observed` (取得ページに対象なし) /
-  `unavailable` (その他の取得失敗) / `unknown` (未取得)。
+  `unavailable` (その他の取得失敗) / `resolution_budget_exhausted` (呼び出し単位の
+  返信先取得予算 (最大5件・合計5秒) を超えたため未取得) / `unknown` (未取得)。
+  返信先はまずローカルキャッシュ (同一チャンネルの完全な行) から解決し、無い場合だけ
+  Discord に問い合わせます。
 - `mentions` / `mention_roles` / `mention_everyone` は API のまま。ロール名の
   解決は `get_member` や `list_mentions` の `matched_role_ids` を使う。
 - `metadata_state="requires_refetch"` は旧行等の情報不足です。空のmentionsや
