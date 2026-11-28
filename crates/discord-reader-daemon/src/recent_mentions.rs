@@ -5,13 +5,15 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use discord_api::types::MessageView;
 use discord_store::sqlite::recent::{
-    RecentMessageCandidate, RecentMessageQuery, RecentMessageReader,
+    RecentCandidates, RecentMessageCandidate, RecentMessageQuery, RecentMessageReader,
 };
 use discord_store::StoreError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 const SCAN_LIMIT: usize = 200;
+/// Index entries one page may walk, excluded rows included.
+const VISIT_LIMIT: u32 = 250_000;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 12 * 1024;
 
 /// An exclusive message-ID window for a bounded cache-only inbox page.
@@ -97,7 +99,6 @@ struct ScanEvidence {
     metadata_unknown: usize,
     classification_unresolved: usize,
     out_of_scope: usize,
-    excluded: usize,
     fetched_min: Option<DateTime<Utc>>,
     fetched_max: Option<DateTime<Utc>>,
 }
@@ -124,10 +125,21 @@ struct InboxPage<'a> {
     evidence: ScanEvidence,
     last_consumed: Option<String>,
     newest_candidate: Option<String>,
+    /// Continue below this ID once every candidate is consumed (visit budget exhausted).
+    visited_floor: Option<String>,
 }
 
 impl InboxPage<'_> {
     fn response(&self, has_more: bool) -> Value {
+        self.response_with_cursor(has_more, self.last_consumed.as_ref(), false)
+    }
+
+    fn response_with_cursor(
+        &self,
+        has_more: bool,
+        cursor: Option<&String>,
+        visit_budget_exhausted: bool,
+    ) -> Value {
         json!({
             "mentions":self.mentions,
             "source":"cache",
@@ -135,15 +147,16 @@ impl InboxPage<'_> {
             "coverage_reason":"cache_only_not_live",
             "pagination_mode":"live_keyset",
             "since_message_id":self.request.since_message_id,
-            "next_before_message_id":if has_more {self.last_consumed.as_ref()} else {None},
+            "next_before_message_id":if has_more {cursor} else {None},
             "newest_candidate_message_id":self.newest_candidate,
             "has_more":has_more,
             "scanned":self.evidence.scanned,
             "scan_limit":SCAN_LIMIT,
+            "visit_limit":VISIT_LIMIT,
+            "visit_budget_exhausted":visit_budget_exhausted,
             "metadata_unknown":self.evidence.metadata_unknown,
             "classification_unresolved":self.evidence.classification_unresolved,
             "out_of_scope":self.evidence.out_of_scope,
-            "excluded":self.evidence.excluded,
             "cache_freshness":"not_live_verified",
             "cache_fetched_at_min":self.evidence.fetched_min.map(|at|at.to_rfc3339()),
             "cache_fetched_at_max":self.evidence.fetched_max.map(|at|at.to_rfc3339()),
@@ -203,20 +216,27 @@ pub(crate) fn page(
 ) -> Result<Value, Error> {
     request.validate()?;
     let started = Instant::now();
-    let candidates = source.recent_candidates(&RecentMessageQuery {
+    let RecentCandidates {
+        candidates,
+        visited_floor,
+        newest_visited,
+    } = source.recent_candidates(&RecentMessageQuery {
         account_user_id: user.to_owned(),
         since_message_id: request.since_message_id.clone(),
         before_message_id: request.before_message_id.clone(),
         guild_id: request.guild_id.clone(),
         channel_id: request.channel_id.clone(),
         limit: (SCAN_LIMIT + 1) as u32,
+        max_visited: VISIT_LIMIT,
     })?;
     let mut output = InboxPage {
         request: &request,
         mentions: Vec::new(),
         evidence: ScanEvidence::default(),
         last_consumed: None,
-        newest_candidate: candidates.first().map(|candidate| candidate.row.id.clone()),
+        newest_candidate: newest_visited
+            .or_else(|| candidates.first().map(|candidate| candidate.row.id.clone())),
+        visited_floor,
     };
     for candidate in candidates.iter().take(SCAN_LIMIT) {
         if started.elapsed() >= Duration::from_secs(2) {
@@ -239,10 +259,6 @@ pub(crate) fn page(
         let prior_cursor = output.last_consumed.clone();
         output.evidence.consume(candidate);
         output.last_consumed = Some(row.id.clone());
-        if candidate.excluded {
-            output.evidence.excluded += 1;
-            continue;
-        }
         if request
             .guild_id
             .as_ref()
@@ -282,7 +298,11 @@ pub(crate) fn page(
             }
         }
     }
-    let response = output.response(output.evidence.scanned < candidates.len());
+    let all_consumed = output.evidence.scanned == candidates.len();
+    let response = match output.visited_floor.as_ref().filter(|_| all_consumed) {
+        Some(floor) => output.response_with_cursor(true, Some(floor), true),
+        None => output.response(!all_consumed),
+    };
     if serde_json::to_vec(&response)?.len() > MAX_RESPONSE_BYTES {
         return Err(Error::ResponseTooLarge);
     }
@@ -293,7 +313,7 @@ pub(crate) fn page(
 mod tests {
     use super::*;
     use discord_store::sqlite::recent::{
-        RecentMessageCandidate, RecentMessageQuery, RecentMessageReader,
+        RecentCandidates, RecentMessageCandidate, RecentMessageQuery, RecentMessageReader,
     };
     use discord_store::{MessageRow, StoreError};
     use serde_json::json;
@@ -304,7 +324,7 @@ mod tests {
         fn recent_candidates(
             &self,
             query: &RecentMessageQuery,
-        ) -> Result<Vec<RecentMessageCandidate>, StoreError> {
+        ) -> Result<RecentCandidates, StoreError> {
             let mut candidates: Vec<_> = self
                 .0
                 .iter()
@@ -327,14 +347,47 @@ mod tests {
                 .map(|candidate| RecentMessageCandidate {
                     row: candidate.row.clone(),
                     reply_author_id: candidate.reply_author_id.clone(),
-                    excluded: candidate.excluded,
                 })
                 .collect();
             candidates.sort_by_key(|candidate| {
                 std::cmp::Reverse(candidate.row.id.parse::<u64>().unwrap())
             });
             candidates.truncate(query.limit as usize);
-            Ok(candidates)
+            Ok(RecentCandidates {
+                newest_visited: candidates.first().map(|candidate| candidate.row.id.clone()),
+                candidates,
+                visited_floor: None,
+            })
+        }
+    }
+
+    /// Returns its candidates once, then reports that the visit budget stopped at `floor`.
+    struct VisitBudget {
+        floor: &'static str,
+    }
+
+    impl RecentMessageReader for VisitBudget {
+        fn recent_candidates(
+            &self,
+            query: &RecentMessageQuery,
+        ) -> Result<RecentCandidates, StoreError> {
+            assert_eq!(query.max_visited, VISIT_LIMIT);
+            let candidates = match query.before_message_id.as_deref() {
+                None => vec![candidate(900, false), candidate(800, true)],
+                Some(before) => {
+                    assert_eq!(before, self.floor);
+                    vec![candidate(5, true)]
+                }
+            };
+            let visited_floor = query
+                .before_message_id
+                .is_none()
+                .then(|| self.floor.to_owned());
+            Ok(RecentCandidates {
+                newest_visited: candidates.first().map(|candidate| candidate.row.id.clone()),
+                candidates,
+                visited_floor,
+            })
         }
     }
 
@@ -369,7 +422,6 @@ mod tests {
                 fetched_at: Some("2026-10-30T00:01:00Z".into()),
             },
             reply_author_id: None,
-            excluded: false,
         }
     }
 
@@ -523,19 +575,46 @@ mod tests {
     }
 
     #[test]
-    fn excluded_candidates_are_counted_as_scanned_but_never_returned() {
-        let mut excluded = candidate(3, true);
-        excluded.excluded = true;
-        let result = page(
-            &Cached(vec![excluded, candidate(2, true)]),
-            "7",
-            request(20),
-        )
-        .unwrap();
+    fn many_newer_excluded_rows_do_not_hide_an_older_mention_on_the_first_page() {
+        let store = discord_store::Store::open_in_memory().unwrap();
+        let message = |id: u64, guild: &str| {
+            serde_json::from_value::<discord_api::types::Message>(json!({
+                "id": id.to_string(), "channel_id": if guild == "30" {"20"} else {"21"},
+                "guild_id": guild, "author": {"id": "8"}, "content": "hi",
+                "timestamp": "2026-10-30T00:00:00Z", "mentions": [{"id": "7"}],
+            }))
+            .unwrap()
+        };
+        store.insert_message(&message(100, "30")).unwrap();
+        for id in 1_000..1_300 {
+            store.insert_message(&message(id, "31")).unwrap();
+        }
+        store
+            .persist_account_exclusions("7", &["31".into()], &[], "2026-01-01")
+            .unwrap();
+        let result = page(&store, "7", request(20)).unwrap();
         assert_eq!(result["mentions"].as_array().unwrap().len(), 1);
-        assert_eq!(result["mentions"][0]["id"], "2");
-        assert_eq!(result["excluded"], 1);
-        assert_eq!(result["scanned"], 2);
+        assert_eq!(result["mentions"][0]["id"], "100");
+        assert_eq!(result["has_more"], false);
+        assert_eq!(result["scanned"], 1);
+        assert_eq!(result["visit_budget_exhausted"], false);
+        assert_eq!(result["newest_candidate_message_id"], "1299");
+        assert!(result.get("excluded").is_none());
+    }
+
+    #[test]
+    fn an_exhausted_visit_budget_continues_below_the_visited_floor() {
+        let source = VisitBudget { floor: "700" };
+        let first = page(&source, "7", request(20)).unwrap();
+        assert_eq!(first["mentions"][0]["id"], "800");
+        assert_eq!(first["has_more"], true);
+        assert_eq!(first["visit_budget_exhausted"], true);
+        assert_eq!(first["next_before_message_id"], "700");
+        let mut next = request(20);
+        next.before_message_id = Some("700".into());
+        let last = page(&source, "7", next).unwrap();
+        assert_eq!(last["mentions"][0]["id"], "5");
+        assert_eq!(last["has_more"], false);
     }
 
     #[test]
@@ -545,7 +624,7 @@ mod tests {
             fn recent_candidates(
                 &self,
                 _: &RecentMessageQuery,
-            ) -> Result<Vec<RecentMessageCandidate>, StoreError> {
+            ) -> Result<RecentCandidates, StoreError> {
                 panic!("invalid request queried store")
             }
         }

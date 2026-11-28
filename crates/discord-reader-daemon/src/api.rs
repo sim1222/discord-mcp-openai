@@ -97,6 +97,8 @@ fn sync_job_running(running_job_id: &str) -> RpcError {
 }
 
 const INBOX_REFRESH_CHANNELS: u32 = 10;
+/// Total wall clock for `refresh=true` channel fetches before the cached inbox scan.
+const INBOX_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn identity_not_initialized() -> RpcError {
     RpcError::structured(
@@ -523,11 +525,13 @@ impl DaemonApi {
         Ok(association.id() == Some(wanted))
     }
 
-    /// Refresh at most a few targeted channels, recording failures instead of aborting.
+    /// Refresh at most a few targeted channels within one total `budget`, recording
+    /// failures and channels left untried instead of aborting.
     async fn refresh_inbox_channels(
         &self,
         me_id: &str,
         params: &InboxFilter,
+        budget: std::time::Duration,
     ) -> Result<crate::inbox_scan::RefreshReport, RpcError> {
         let channels = match (params.channel_id.as_deref(), params.guild_id.as_deref()) {
             (Some(channel), _) => vec![channel.to_owned()],
@@ -540,14 +544,29 @@ impl DaemonApi {
             )),
         };
         let mut report = crate::inbox_scan::RefreshReport::default();
+        let end = tokio::time::Instant::now() + budget;
+        let exhausted = |channel: String, attempted: bool| {
+            json!({
+                "channel_id": channel, "reason": "refresh_budget_exhausted",
+                "attempted": attempted, "rpc_code": null, "error": null,
+            })
+        };
         for channel in channels {
-            match self.fetch_messages(&channel, 100, None, None, None).await {
-                Ok(_) => report.refreshed_channels.push(channel),
-                Err(error) => report.failures.push(json!({
+            if tokio::time::Instant::now() >= end {
+                report.failures.push(exhausted(channel, false));
+                continue;
+            }
+            let fetch = self.fetch_messages(&channel, 100, None, None, None);
+            match tokio::time::timeout_at(end, fetch).await {
+                Ok(Ok(_)) => report.refreshed_channels.push(channel),
+                Ok(Err(error)) => report.failures.push(json!({
                     "channel_id": channel,
+                    "reason": "request_failed",
+                    "attempted": true,
                     "rpc_code": error.code,
                     "error": error.data.as_ref().map(|data| data["error"].clone()),
                 })),
+                Err(_) => report.failures.push(exhausted(channel, true)),
             }
         }
         Ok(report)
@@ -586,7 +605,10 @@ impl DaemonApi {
         }
         let channel_guild_confirmed = self.ensure_inbox_scope(params)?;
         let refresh = if params.refresh {
-            Some(self.refresh_inbox_channels(&me_id, params).await?)
+            Some(
+                self.refresh_inbox_channels(&me_id, params, INBOX_REFRESH_BUDGET)
+                    .await?,
+            )
         } else {
             None
         };
@@ -3721,12 +3743,72 @@ mod tests {
         let failures = result["checked"]["refresh_failures"].as_array().unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0]["channel_id"], "200");
+        assert_eq!(failures[0]["reason"], "request_failed");
+        assert_eq!(failures[0]["attempted"], true);
         assert_eq!(result["mentions"][0]["message"]["id"], "11");
         assert!(result["coverage"]["reasons"]
             .as_array()
             .unwrap()
             .contains(&json!("refresh_failed")));
         assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inbox_refresh_stops_at_its_total_budget_and_records_untried_channels() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                held.lock().unwrap().push(stream);
+            }
+        });
+        let (api, store) = api_for(&base);
+        for (id, last) in [("200", "900"), ("201", "800"), ("202", "700")] {
+            store
+                .upsert_channel(
+                    &serde_json::from_value(
+                        json!({"id":id,"type":0,"guild_id":"42","last_message_id":last}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let report = api
+            .refresh_inbox_channels(
+                "7",
+                &InboxFilter {
+                    guild_id: Some("42".into()),
+                    ..InboxFilter::default()
+                },
+                std::time::Duration::from_millis(300),
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(report.refreshed_channels.is_empty());
+        let failures: Vec<_> = report
+            .failures
+            .iter()
+            .map(|failure| {
+                (
+                    failure["channel_id"].as_str().unwrap(),
+                    failure["reason"].as_str().unwrap(),
+                    failure["attempted"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                ("200", "refresh_budget_exhausted", true),
+                ("201", "refresh_budget_exhausted", false),
+                ("202", "refresh_budget_exhausted", false),
+            ]
+        );
+        assert_eq!(accepted.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -29,9 +29,18 @@ and connector overhead are additional. Cache-lock contention returns retryable
 notification will be available within that time.
 
 Rows whose guild, channel, or (for a cached thread) parent channel is in the
-account's persisted exclusions are consumed as scanned candidates, counted in
-`excluded`, and never returned. They still use the 200-candidate scan budget,
-so a page dominated by excluded rows can be empty with `has_more=true`.
+account's persisted exclusions are removed in SQL before the candidate limit,
+so they neither use the 200-candidate scan budget nor appear as `scanned`.
+They are not counted (the former `excluded` counter was dropped, because
+counting skipped rows would need an extra walk). One page walks at most
+`visit_limit` (250,000) index entries, excluded rows included, in short
+4,096-entry statements; the remaining index is read only (no metadata). If that
+budget stops the walk first, the page returns the candidates found so far with
+`visit_budget_exhausted=true`, `has_more=true` and `next_before_message_id` set
+to the oldest visited ID, so a backlog of millions of excluded rows costs a few
+pages rather than one page per 200 rows. Each probe uses the full
+`account_exclusions` key (separate guild and channel lookups); the index chunk
+count and its row read share one read transaction.
 
 `has_more` means candidates remain, not necessarily matches. Continue with
 `before_message_id = next_before_message_id`, preserving `since_message_id`
@@ -39,8 +48,9 @@ and both scope filters, even after an empty page. A matched candidate rejected
 by the count/byte budget is not consumed. All bounds are exclusive. Pages read
 a changing cache, not the immutable snapshots used by `list_mentions`.
 
-For polling, retain the first page's `newest_candidate_message_id` as a proposed
-next lower bound, finish the current round before advancing it, then omit
+For polling, retain the first page's `newest_candidate_message_id` (the newest
+row visited, excluded rows included, so an excluded backlog is not walked
+again next round) as a proposed next lower bound, finish the current round before advancing it, then omit
 `before_message_id` for the next round. A first poll can start at a chosen
 cutoff snowflake (for example an already observed recent message ID) to ignore
 the old backlog. This checkpoint is independent of Discord's read position.
@@ -76,12 +86,19 @@ another guild are not visited by a guild-only scan, so `messages_out_of_scope`
 is only populated for channel+guild scopes.
 
 Persisted account exclusions (guild IDs and channel IDs; a cached thread whose
-parent channel is excluded is excluded too) are applied in SQL. Excluded rows
-inside the window are counted in `checked.messages_excluded`, never classified
-or returned, and add the coverage reason `account_exclusions_applied`. A
-requested `guild_id`/`channel_id` that is itself excluded (or whose cached
-guild/parent is) short-circuits: no rows are read, `checked.scope_excluded=true`
-and coverage carries `scope_excluded`.
+parent channel is excluded is excluded too) are applied in SQL before each
+batch limit (`AND NOT EXISTS` against `account_exclusions`). Excluded rows are
+never classified or returned and do not count toward `rows_examined`,
+`rows_visited` or the key-ordered batch size. `checked.messages_excluded`
+counts excluded rows whose message ID lies in the window's snowflake range,
+from index arithmetic (index entries of a chunk minus the non-excluded rows
+read), plus excluded rows found by the older residual timestamp walk, which
+labels them within its own row limit. Excluded rows of the newer residual walk
+(IDs above the window) are skipped uncounted. A non-zero count adds the
+coverage reason `account_exclusions_applied`. A requested
+`guild_id`/`channel_id` that is itself excluded (or whose cached guild/parent
+is) short-circuits: no rows are read, `checked.scope_excluded=true` and
+coverage carries `scope_excluded`.
 
 `after` and `before` are RFC3339 instants, with timezone offsets and subseconds
 preserved in comparisons. Both boundaries are inclusive. Equal bounds select
@@ -95,10 +112,15 @@ startup); otherwise the tools return `IDENTITY_NOT_INITIALIZED`.
 `refresh=true` requires `channel_id` or `guild_id` (an unscoped refresh is
 `invalid_params`). It fetches up to 100 recent messages for the requested
 channel, or for at most the 10 most recently active non-excluded listed
-channels of the guild, before the cached scan. A failed channel refresh is
-recorded in `checked.refresh_failures` (`channel_id`, `rpc_code`, structured
-`error`) and adds the coverage reason `refresh_failed` instead of aborting the
-scan; successful ones are listed in `checked.refreshed_channels`. Only the
+channels of the guild, before the cached scan. All channel fetches share one
+20 s budget: a fetch still running when it ends is cancelled, and channels not
+tried are skipped. Each failed or skipped channel is recorded in
+`checked.refresh_failures` (`channel_id`, `reason` = `request_failed` or
+`refresh_budget_exhausted`, `attempted`, `rpc_code`, structured `error`) and
+adds the coverage reason `refresh_failed` instead of aborting the scan;
+successful ones are listed in `checked.refreshed_channels`. The cached scan
+then runs with its own budgets below, so a refresh call stays well inside the
+RPC deadline and always returns partial results. Only the
 refresh path may resolve the identity with a live GET. This is bounded
 retrieval, not a requested-time backfill.
 
@@ -106,7 +128,13 @@ retrieval, not a requested-time backfill.
 
 Mention classification uses confirmed matches in order: `direct`, `reply`,
 `role`, `everyone`, then incoming `dm` or `group_dm`. Replies require the referenced author's identity; cached
-target authors can supply that evidence. Unknown authors remain unresolved.
+target authors (the referenced row in the same channel) can supply that
+evidence. An embedded target is used only when its ID matches the reference
+(and its channel, when present, is the message's channel), and a reference
+that names another channel proves nothing. Reply hits report it in `classification_evidence.reply_target_author_id`
+and `reply_target_author_source` (`embedded_reference` or `cached_target_row`);
+`message.reply_to.referenced` stays as observed and can be `null` for a hit
+proven from the cached target row. Unknown authors remain unresolved.
 An explicitly deleted reference is not an unresolved author lookup, and
 forwarded references are not classified as replies. `list_replies` considers
 only replies. Self-authored messages are not categorically excluded.
@@ -129,6 +157,14 @@ snapshot of every match found by the (budgeted) scan.
 `next_cursor` is an opaque snapshot/offset cursor when more matches exist;
 pass it unchanged with the same scope, window and list mode. Continuation rejects
 `refresh=true` and another account. The cursor is not a Discord message ID.
+Each snapshot records `checked.account_exclusions_generation`, the number of
+the account's persisted exclusions read before the scan touched any row
+(exclusions are append-only). Continuation compares it with the current count,
+so after a new exclusion (for example through `start_account_sync`), even one
+added while the scan was running, a cursor fails with `invalid_params`
+("account exclusions changed since this inbox snapshot; start a new scan")
+instead of replaying excluded matches. `get_read_state` snapshots are not
+affected.
 
 `checked` separates:
 
@@ -142,8 +178,10 @@ pass it unchanged with the same scope, window and list mode. Continuation reject
 | `messages_out_of_scope` | Rows excluded because their observed guild differs |
 | `refetch_channels` | Per-channel unknown metadata counts (first 100; `refetch_channels_total` has the full count) |
 | `messages_prefiltered` | Rows proven non-matching in SQL; included in `messages_classified` |
-| `messages_excluded` | Rows withheld by persisted account exclusions; not classified |
-| `rows_examined` / `rows_visited` | Non-excluded rows read / index entries visited, any timestamp |
+| `messages_excluded` | Excluded rows skipped inside the window's snowflake ID range; not classified |
+| `rows_examined` / `rows_visited` | Non-excluded rows read / non-excluded index entries visited, any timestamp |
+| `enrichment_truncated` / `mentions_unenriched` | The total time budget ended before every hit got read, workflow and delivery evidence |
+| `response_truncated` / `mentions_dropped` | The oldest hits dropped so the snapshot fits its byte budget |
 
 `channels_scanned` counts channels with available messages classified in the
 window; `channels_skipped` counts coverage-evidence channels without such
@@ -158,8 +196,13 @@ all classification dependencies.
 
 The scan walks the v6 recent-message indexes (`messages_recent_idx`,
 `messages_guild_recent_idx`, `messages_channel_recent_idx`) newest-first by
-zero-padded message ID, 1000 index entries per batch, each batch under a short
-store lock inside a blocking worker. Window filtering stays exact: every
+zero-padded message ID, each batch under a short store lock inside a blocking
+worker. A batch reads one chunk of 1000 index entries (counted from the index
+alone), then the non-excluded rows of that chunk, both in one read
+transaction; chunks made only of excluded rows are skipped, up to 50,000
+excluded entries or 64 chunk statements per batch call, before control returns
+to the budget checks. The older residual walk labels excluded rows within its
+1000-row limit (they do not count as visited). Window filtering stays exact: every
 visited row is checked against the RFC3339 bounds in Rust. Snowflake bounds
 only skip rows: the main walk covers IDs whose snowflake time lies inside the
 window, and two residual walks visit rows outside that ID range whose stored
@@ -181,14 +224,26 @@ reply, role, everyone or DM match, or an unresolved classification; it is
 counted as classified without a hit (`messages_prefiltered`). The prefilter
 relies on metadata being written by the daemon's compact serializer.
 
-Budgets per scan: 50,000 examined rows, 2,000,000 visited index entries,
-64 MiB of parsed metadata, 1,000 matches and 15 s of wall clock. When a budget
+Budgets per scan: 50,000 examined rows, 2,000,000 visited non-excluded index
+entries, 64 MiB of parsed metadata, 1,000 matches and 15 s of wall clock for
+the walk. The whole list path has a 20 s budget: hits whose read, workflow and
+delivery evidence would be loaded after it are still returned, marked
+`enriched=false` with `read_status="unknown"`,
+`read_status_reason="enrichment_time_budget"`, `notification_status` and
+`completion_status` `unknown` and null workflow fields, and
+`checked.enrichment_truncated=true`. Coverage evaluation and the snapshot write
+run after that deadline; their size is bounded by the evidence caps below, not
+by the clock. The serialized snapshot, with room reserved for the paging
+fields, is capped at 2 MiB: the oldest hits are dropped to fit, `checked.response_truncated=true`
+and `mentions_dropped` report it, and coverage gets `complete=false` with
+reason `response_size_budget`. When a budget
 stops the scan with rows possibly remaining, the response keeps every match
 found so far (newest first) and sets `checked.scan_truncated=true`,
 `checked.truncated_reason` (`rows_budget`, `time_budget`, `hits_budget` or
 `metadata_budget`) and `checked.oldest_examined_message_id`; coverage carries
 `scan_budget_exhausted` and `complete=false`. Unexamined rows are never counted.
-`checked.budgets` echoes the limits. Narrow the window or scope to finish.
+`checked.budgets` echoes the limits (`time_ms`, `total_time_ms`,
+`response_bytes` included). Narrow the window or scope to finish.
 
 Coverage evidence (`cached_history`, `channels_total_known`) is evaluated only
 for channels that had in-window examined rows, plus the requested channel, or
@@ -203,7 +258,12 @@ milliseconds; no IDs or contents.
 The `coverage` object contains `requested_window`, `requested_id_window`,
 `checked_ranges`, `uncovered_ranges`, `cached_history`, `channels_checked`,
 `channels_total_known`, `complete`, `history_complete`, `observation_scope`,
-and `reasons`.
+and `reasons`. Listed evidence is bounded: at most 1,000 `checked_ranges` and
+1,000 `uncovered_ranges` entries, at most 200 `cached_history` channels, and 10
+stored ranges per channel (`ranges_total` has the count). The totals
+`checked_ranges_total`, `uncovered_ranges_total` and `cached_history_total`
+and `evidence_truncated` report the cut; completeness and reasons are still
+evaluated over every channel.
 
 `requested_window` records normalized UTC bounds, inclusive boundary flags,
 and `scope` (`time_window` or `cached_history` for two omitted bounds).
@@ -241,7 +301,8 @@ Reasons include `open_window_bound`, `unknown_channel_inventory`,
 `no_confirmed_coverage`, `uncovered_requested_range`,
 `metadata_requires_refetch`, `classification_unresolved`,
 `guild_unverified`, the scan-level `scan_budget_exhausted`,
-`account_exclusions_applied`, `scope_excluded` and `refresh_failed`, plus `window_outside_snowflake_horizon` for later-than-
+`account_exclusions_applied`, `scope_excluded`, `refresh_failed` and
+`response_size_budget`, plus `window_outside_snowflake_horizon` for later-than-
 representable timestamps. A complete retrieval interval can still have classification
 uncertainty: empty `uncovered_ranges` alone does not imply `complete=true`.
 
@@ -283,7 +344,7 @@ rate limits, edits/deletions, and restart behavior, needs separate live testing.
 old exclusive message-ID cursor. Keep scope, window and list mode unchanged;
 refresh-on-resume fails. Entries, coverage, read evidence and explicit local
 workflow are frozen at capture; edits/new messages do not change subsequent pages.
-Snapshots survive restart and currently have no automatic pruning.
+Snapshots survive restart and have no time-based pruning; a new account exclusion deletes that account's snapshots.
 Incoming confirmed DM/group DM messages are classified as `dm`/`group_dm` when
 there is no stronger direct/reply match. Unknown channel kind is not guessed.
 Fresh independently observed Gateway ACK positions can supply read comparison;

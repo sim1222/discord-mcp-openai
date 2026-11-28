@@ -239,7 +239,8 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 `patch_inbox_state` はrevision付き部分更新、`notification_outbox` は永続dedup・claim・配送結果の記録を提供します。
 どちらもDiscordへの送信を行いません。
 取得対象を証明できない間はアカウント全体の complete は false です。
-`list_mentions` のページは永続スナップショットで固定されます。
+`list_mentions` のページは永続スナップショットで固定されます。スナップショットは走査開始時の除外設定の件数を記録し、
+その後に除外が追加されると古い `next_cursor` は `invalid_params` になります。
 `record_inbox_state` は通知・保留・対応・完了の明示的なローカル確認を、Discord既読と
 独立して記録します。Discordへの通知送信やACKは行いません。
 
@@ -271,9 +272,9 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 | `get_message_raw` | `channel_id`, `message_id` | 元 API レスポンスの原文 + 正規化結果 (空本文調査用) |
 | `get_attachment` | `channel_id`, `message_id` | 添付ファイルのメタデータと取得 URL |
 | `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント |
-| `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別) |
-| `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、最大200候補走査、本文プレビュー、JSON最大12 KiB、MCP待機最大3秒 |
-| `list_replies` | 同上 | 自分への返信の一覧 |
+| `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別)。除外対象はSQLで走査前に除かれる。`refresh=true` は合計20秒まで、未試行チャンネルは `refresh_budget_exhausted` として記録。走査15秒・全体20秒・スナップショット最大2 MiB (超過分は古いヒットから落とし `response_truncated` で報告) |
+| `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、除外対象を除いた最大200候補走査 (除外行込みで1ページ最大250,000索引エントリ)、本文プレビュー、JSON最大12 KiB、MCP待機最大3秒 |
+| `list_replies` | 同上 | 自分への返信の一覧。キャッシュ済み返信先の作者で証明した場合は `classification_evidence.reply_target_author_source="cached_target_row"` (`reply_to.referenced` は観測どおり null のまま) |
 | `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象) |
 | `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定) |
 | `read_thread` | `thread_id`, `limit=100` | スレッド読み取り |

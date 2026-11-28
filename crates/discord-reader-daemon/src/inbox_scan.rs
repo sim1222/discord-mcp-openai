@@ -26,12 +26,17 @@ const REFETCH_CHANNELS_LISTED: usize = 100;
 pub(crate) struct Budgets {
     /// Non-excluded rows read from the cache.
     pub rows_examined: u64,
-    /// Index entries visited, including excluded rows and rows outside the window.
+    /// Non-excluded index entries visited, including rows outside the window.
     pub rows_visited: u64,
     /// Total metadata JSON bytes parsed.
     pub metadata_bytes: u64,
     pub hits: usize,
+    /// Wall clock for the cached walk.
     pub time: Duration,
+    /// Wall clock for the whole list path; per-hit enrichment stops once it is spent.
+    pub total_time: Duration,
+    /// Serialized snapshot size; the oldest hits are dropped to fit.
+    pub max_response_bytes: usize,
     pub batch_rows: u32,
     /// Larger rows are reported as requiring refetch instead of being parsed.
     pub max_row_metadata_bytes: u32,
@@ -45,6 +50,8 @@ impl Default for Budgets {
             metadata_bytes: 64 * 1024 * 1024,
             hits: 1_000,
             time: Duration::from_secs(15),
+            total_time: Duration::from_secs(20),
+            max_response_bytes: 2 * 1024 * 1024,
             batch_rows: 1_000,
             max_row_metadata_bytes: 256 * 1024,
         }
@@ -160,6 +167,12 @@ fn snapshot_page(
     Ok(response)
 }
 
+/// Persisted exclusions are only ever added, so their count identifies the set a scan used.
+fn exclusions_generation(store: &Store, account_user_id: &str) -> Result<u64, ScanError> {
+    let (guilds, channels) = store.account_exclusions(account_user_id)?;
+    Ok((guilds.len() + channels.len()) as u64)
+}
+
 /// Return a later page of a frozen inbox snapshot.
 pub(crate) fn resume(
     store: &Store,
@@ -186,6 +199,13 @@ pub(crate) fn resume(
     }
     let mut response: Value = serde_json::from_str(&snapshot.response_json)
         .map_err(|_| invalid_data("invalid inbox snapshot"))?;
+    if response["checked"]["account_exclusions_generation"].as_u64()
+        != Some(exclusions_generation(store, account_user_id)?)
+    {
+        return Err(ScanError::InvalidParams(
+            "account exclusions changed since this inbox snapshot; start a new scan".into(),
+        ));
+    }
     response["snapshot_created_at"] = json!(snapshot.created_at);
     snapshot_page(response, snapshot_id, offset, filter.limit)
 }
@@ -228,6 +248,8 @@ struct Hit {
     channel_id: String,
     channel_kind: Option<u8>,
     key: u64,
+    /// The reply target's author and where it came from, for reply hits.
+    reply_author: Option<(String, &'static str)>,
 }
 
 #[derive(Default)]
@@ -263,6 +285,7 @@ struct Classification {
     matched: Option<(&'static str, Vec<String>)>,
     unresolved: Option<&'static str>,
     role_observed_at: Option<String>,
+    reply_author: Option<(String, &'static str)>,
 }
 
 struct Scanner<'a> {
@@ -315,6 +338,7 @@ impl Scanner<'_> {
             matched: None,
             unresolved: None,
             role_observed_at: None,
+            reply_author: None,
         };
         if !replies_only && view.mentions.iter().any(|user| user.id == me) {
             outcome.matched = Some(("direct", Vec::new()));
@@ -325,13 +349,22 @@ impl Scanner<'_> {
                 && view.message_snapshots.is_empty()
                 && reference.status != "deleted"
         }) {
-            let author = match reference.referenced.as_deref() {
-                Some(target) => Some(target.author.id.as_str()),
-                None => reply_author_id,
+            let same_channel = reference
+                .channel_id
+                .as_deref()
+                .is_none_or(|channel| channel == view.channel_id);
+            let embedded = reference.referenced.as_deref().filter(|target| {
+                target.id == reference.message_id
+                    && (target.channel_id.is_empty() || target.channel_id == view.channel_id)
+            });
+            let author = match embedded {
+                Some(target) => Some((target.author.id.as_str(), "embedded_reference")),
+                None => reply_author_id.map(|id| (id, "cached_target_row")),
             }
-            .filter(|id| !id.is_empty());
-            if author == Some(me.as_str()) {
+            .filter(|(id, _)| same_channel && !id.is_empty());
+            if let Some((id, source)) = author.filter(|(id, _)| *id == me) {
                 outcome.matched = Some(("reply", Vec::new()));
+                outcome.reply_author = Some((id.to_owned(), source));
                 return Ok(outcome);
             }
             if author.is_none() {
@@ -426,6 +459,7 @@ impl Scanner<'_> {
             let batch = self.store.next_inbox_batch(&mut walk, remaining)?;
             self.tally.store_time += started.elapsed();
             self.tally.rows_visited += batch.visited as u64;
+            self.tally.excluded += batch.excluded as u64;
             let mut rows = batch.rows.into_iter().peekable();
             while let Some(row) = rows.next() {
                 self.consume(row)?;
@@ -441,12 +475,6 @@ impl Scanner<'_> {
     }
 
     fn consume(&mut self, row: InboxCandidateRow) -> Result<(), ScanError> {
-        if row.content == InboxRowContent::Excluded {
-            if self.window.contains(&row.timestamp)? {
-                self.tally.excluded += 1;
-            }
-            return Ok(());
-        }
         self.tally.rows_examined += 1;
         self.tally.oldest_examined = Some(row.id.clone());
         if !self.window.contains(&row.timestamp)? {
@@ -534,13 +562,64 @@ impl Scanner<'_> {
                 guild_id: actual_guild,
                 channel_id: row.channel_id,
                 channel_kind: row.channel_kind,
+                reply_author: outcome.reply_author,
             });
         }
         Ok(())
     }
 }
 
-fn render_hits(store: &Store, me: &str, hits: &[Hit]) -> Result<Vec<Value>, ScanError> {
+/// The classification part of a hit entry, which needs no further cache reads.
+fn hit_entry(me: &str, hit: &Hit) -> Value {
+    let message_url = hit
+        .guild_id
+        .as_deref()
+        .or_else(|| matches!(hit.channel_kind, Some(1 | 3)).then_some("@me"))
+        .map(|guild| {
+            format!(
+                "https://discord.com/channels/{}/{}/{}",
+                guild, hit.channel_id, hit.view.id
+            )
+        });
+    json!({
+        "message": hit.view,
+        "matched_by": hit.matched_by,
+        "matched_role_ids": hit.matched_role_ids,
+        "guild_id": hit.guild_id,
+        "channel_id": hit.channel_id,
+        "message_url": message_url,
+        "attention_candidates": crate::attention::candidates(&hit.view),
+        "workflow_source": "explicit_local_confirmation",
+        "discord_mention_notification_count": null,
+        "reply_notification_status": "unknown",
+        "reply_notification_reason": "notification_settings_and_delivery_not_observed",
+        "reply_mentions_authenticated_user": hit.view.reply_to.as_ref().map(|_| hit.view.mentions.iter().any(|user| user.id == me)),
+        "deletion_status": "unknown",
+        "deletion_status_reason": "retained_message_without_current_deletion_verification",
+        "classification_evidence": {
+            "authenticated_user_id": me,
+            "matched_user_ids": hit.view.mentions.iter().filter(|user| user.id == me).map(|user| user.id.clone()).collect::<Vec<_>>(),
+            "matched_role_ids": hit.matched_role_ids,
+            "role_membership_observed_at": hit.role_observed_at,
+            "role_membership_source": hit.role_observed_at.as_ref().map(|_| "member_observation_cache"),
+            "reply_target_author_id": hit.reply_author.as_ref().map(|(id, _)| id),
+            "reply_target_author_source": hit.reply_author.as_ref().map(|(_, source)| source),
+        },
+    })
+}
+
+/// Hits rendered with read, workflow and delivery evidence until `deadline`.
+struct RenderedHits {
+    entries: Vec<Value>,
+    unenriched: usize,
+}
+
+fn render_hits(
+    store: &Store,
+    me: &str,
+    hits: &[Hit],
+    deadline: Instant,
+) -> Result<RenderedHits, ScanError> {
     let observation = store.load_account_observation(me)?;
     let read_states: HashMap<&str, &ReadStateObservation> = observation
         .iter()
@@ -548,11 +627,33 @@ fn render_hits(store: &Store, me: &str, hits: &[Hit]) -> Result<Vec<Value>, Scan
         .map(|state| (state.channel_id.as_str(), state))
         .collect();
     let as_of = Utc::now();
-    hits.iter()
-        .map(|hit| {
+    let mut rendered = RenderedHits {
+        entries: Vec::with_capacity(hits.len()),
+        unenriched: 0,
+    };
+    for hit in hits {
+        let mut entry = hit_entry(me, hit);
+        let fields = if Instant::now() >= deadline {
+            rendered.unenriched += 1;
+            let read = json!({"status":"unknown","reason":"enrichment_time_budget"});
+            json!({
+                "enriched": false,
+                "read_status": read["status"],
+                "read_status_reason": read["reason"],
+                "read_evidence": read,
+                "notification_status": "unknown",
+                "notification_delivery_evidence": null,
+                "action_required": null,
+                "action_evidence": null,
+                "completion_status": "unknown",
+                "workflow": null,
+                "workflow_version": null,
+            })
+        } else {
             let revision = store.inbox_workflow_revision(me, &hit.channel_id, &hit.view.id)?;
             let workflow = revision.as_ref().map(|state| &state.workflow);
-            let delivery = store.notification_delivery_summary(me, &hit.channel_id, &hit.view.id)?;
+            let delivery =
+                store.notification_delivery_summary(me, &hit.channel_id, &hit.view.id)?;
             let read = match &observation {
                 Some(snapshot) => crate::read_state::classify_observed_read(
                     &snapshot.observed_at,
@@ -562,23 +663,8 @@ fn render_hits(store: &Store, me: &str, hits: &[Hit]) -> Result<Vec<Value>, Scan
                 ),
                 None => json!({"status":"unknown","reason":"read_state_not_observed"}),
             };
-            let message_url = hit
-                .guild_id
-                .as_deref()
-                .or_else(|| matches!(hit.channel_kind, Some(1 | 3)).then_some("@me"))
-                .map(|guild| {
-                    format!(
-                        "https://discord.com/channels/{}/{}/{}",
-                        guild, hit.channel_id, hit.view.id
-                    )
-                });
-            Ok(json!({
-                "message": hit.view,
-                "matched_by": hit.matched_by,
-                "matched_role_ids": hit.matched_role_ids,
-                "guild_id": hit.guild_id,
-                "channel_id": hit.channel_id,
-                "message_url": message_url,
+            json!({
+                "enriched": true,
                 "read_status": read["status"],
                 "read_status_reason": read["reason"],
                 "read_evidence": read,
@@ -589,24 +675,50 @@ fn render_hits(store: &Store, me: &str, hits: &[Hit]) -> Result<Vec<Value>, Scan
                 "completion_status": if workflow.and_then(|state| state.completed_at.as_ref()).is_some() {"confirmed_complete"} else {"not_confirmed"},
                 "workflow": workflow,
                 "workflow_version": revision.as_ref().map_or(0, |state| state.version),
-                "attention_candidates": crate::attention::candidates(&hit.view),
-                "workflow_source": "explicit_local_confirmation",
-                "discord_mention_notification_count": null,
-                "reply_notification_status": "unknown",
-                "reply_notification_reason": "notification_settings_and_delivery_not_observed",
-                "reply_mentions_authenticated_user": hit.view.reply_to.as_ref().map(|_| hit.view.mentions.iter().any(|user| user.id == me)),
-                "deletion_status": "unknown",
-                "deletion_status_reason": "retained_message_without_current_deletion_verification",
-                "classification_evidence": {
-                    "authenticated_user_id": me,
-                    "matched_user_ids": hit.view.mentions.iter().filter(|user| user.id == me).map(|user| user.id.clone()).collect::<Vec<_>>(),
-                    "matched_role_ids": hit.matched_role_ids,
-                    "role_membership_observed_at": hit.role_observed_at,
-                    "role_membership_source": hit.role_observed_at.as_ref().map(|_| "member_observation_cache"),
-                },
-            }))
-        })
-        .collect()
+            })
+        };
+        if let (Some(entry), Value::Object(fields)) = (entry.as_object_mut(), fields) {
+            entry.extend(fields);
+        }
+        rendered.entries.push(entry);
+    }
+    Ok(rendered)
+}
+
+/// Room for the truncation markers and the paging fields added after fitting.
+const RESPONSE_RESERVE_BYTES: usize = 512;
+
+/// Drop the oldest hits until the serialized response, with room for the paging fields,
+/// fits `max_bytes`; returns how many were dropped.
+fn fit_response(response: &mut Value, max_bytes: usize) -> Result<usize, ScanError> {
+    let size = |value: &Value| serde_json::to_vec(value).map(|bytes| bytes.len());
+    let serialization = |_| invalid_data("inbox response serialization failed");
+    let max_bytes = max_bytes.saturating_sub(RESPONSE_RESERVE_BYTES);
+    if size(response).map_err(serialization)? <= max_bytes {
+        return Ok(0);
+    }
+    let entries = std::mem::take(
+        response["mentions"]
+            .as_array_mut()
+            .ok_or_else(|| invalid_data("invalid inbox response"))?,
+    );
+    let total = entries.len();
+    let mut used = size(response).map_err(serialization)?;
+    if used > max_bytes {
+        return Err(invalid_data("inbox evidence exceeds the response budget"));
+    }
+    let mut kept = Vec::new();
+    for entry in entries {
+        let entry_size = size(&entry).map_err(serialization)? + 1;
+        if used + entry_size > max_bytes {
+            break;
+        }
+        used += entry_size;
+        kept.push(entry);
+    }
+    let dropped = total - kept.len();
+    response["mentions"] = Value::Array(kept);
+    Ok(dropped)
 }
 
 fn coverage(
@@ -680,6 +792,8 @@ pub(crate) fn list(
     let started = Instant::now();
     let filter = &request.filter;
     let window = InboxWindow::from_filter(filter)?;
+    // Read before any row so an exclusion added during the scan invalidates its cursors.
+    let generation = exclusions_generation(store, &request.account_user_id)?;
     let scope_excluded = store.inbox_scope_excluded(
         &request.account_user_id,
         filter.guild_id.as_deref(),
@@ -701,7 +815,12 @@ pub(crate) fn list(
     };
     let scanned_at = Instant::now();
     tally.hits.sort_by_key(|hit| std::cmp::Reverse(hit.key));
-    let entries = render_hits(store, &request.account_user_id, &tally.hits)?;
+    let rendered = render_hits(
+        store,
+        &request.account_user_id,
+        &tally.hits,
+        started + budgets.total_time,
+    )?;
     let mut scan_reasons = Vec::new();
     if scope_excluded {
         scan_reasons.push("scope_excluded");
@@ -729,14 +848,14 @@ pub(crate) fn list(
             json!({"channel_id": channel_id, "messages_requiring_refetch": channel.requiring_refetch})
         })
         .collect();
-    let evidence_channels = coverage["cached_history"].as_array().map_or(0, Vec::len);
+    let evidence_channels = coverage["cached_history_total"].as_u64().unwrap_or(0) as usize;
     let channels_scanned = tally
         .channels
         .values()
         .filter(|channel| channel.known_metadata > 0)
         .count();
     let mut response = json!({
-        "mentions": entries,
+        "mentions": rendered.entries,
         "checked": {
             "channels_scanned": channels_scanned,
             "channels_skipped": evidence_channels.saturating_sub(channels_scanned),
@@ -753,16 +872,23 @@ pub(crate) fn list(
             "messages_prefiltered": tally.prefiltered,
             "messages_excluded": tally.excluded,
             "scope_excluded": scope_excluded,
+            "account_exclusions_generation": generation,
             "rows_examined": tally.rows_examined,
             "rows_visited": tally.rows_visited,
             "scan_truncated": tally.truncated.is_some(),
             "truncated_reason": tally.truncated.map(Truncation::reason),
             "oldest_examined_message_id": tally.oldest_examined,
+            "enrichment_truncated": rendered.unenriched > 0,
+            "mentions_unenriched": rendered.unenriched,
+            "response_truncated": false,
+            "mentions_dropped": 0,
             "budgets": {
                 "rows_examined": budgets.rows_examined,
                 "rows_visited": budgets.rows_visited,
                 "hits": budgets.hits,
                 "time_ms": elapsed_ms(budgets.time),
+                "total_time_ms": elapsed_ms(budgets.total_time),
+                "response_bytes": budgets.max_response_bytes,
             },
             "refreshed_channels": request.refresh.as_ref().map(|refresh| &refresh.refreshed_channels),
             "refresh_failures": request.refresh.as_ref().map(|refresh| &refresh.failures),
@@ -770,6 +896,15 @@ pub(crate) fn list(
         "coverage": coverage,
         "snapshot_observed_at": discord_store::sqlite::now_iso(),
     });
+    let dropped = fit_response(&mut response, budgets.max_response_bytes)?;
+    if dropped > 0 {
+        response["checked"]["response_truncated"] = json!(true);
+        response["checked"]["mentions_dropped"] = json!(dropped);
+        response["coverage"]["complete"] = json!(false);
+        if let Some(reasons) = response["coverage"]["reasons"].as_array_mut() {
+            reasons.push(json!("response_size_budget"));
+        }
+    }
     let snapshot_id = store.save_inbox_snapshot(
         &request.account_user_id,
         &snapshot_query(filter, request.replies_only),
@@ -789,6 +924,8 @@ pub(crate) fn list(
         rows_examined = tally.rows_examined,
         rows_visited = tally.rows_visited,
         hits = tally.hits.len(),
+        unenriched = rendered.unenriched,
+        dropped,
         truncated_reason = tally.truncated.map(Truncation::reason).unwrap_or("none"),
         candidates_ms = elapsed_ms(tally.store_time),
         classify_ms = elapsed_ms(classify_time.saturating_sub(tally.store_time)),
@@ -1067,5 +1204,208 @@ mod tests {
             ]
         );
         assert_eq!(response["checked"]["messages_classified"], 2);
+    }
+
+    #[test]
+    fn excluded_rows_use_neither_the_visit_budget_nor_hide_older_hits() {
+        let store = store();
+        insert(&store, BASE, json!({"mentions": [{"id": "7"}]}));
+        for offset in 1..=300 {
+            insert(
+                &store,
+                BASE + offset,
+                json!({"guild_id": "66", "mentions": [{"id": "7"}]}),
+            );
+        }
+        store
+            .persist_account_exclusions("7", &["66".into()], &[], "2026-01-01")
+            .unwrap();
+        let budgets = Budgets {
+            rows_visited: 10,
+            batch_rows: 5,
+            ..Budgets::default()
+        };
+        let response = list(&store, &request(InboxFilter::default()), &budgets).unwrap();
+        assert_eq!(hit_ids(&response), [BASE.to_string()]);
+        assert_eq!(response["checked"]["scan_truncated"], false);
+        assert_eq!(response["checked"]["rows_visited"], 1);
+        assert_eq!(response["checked"]["messages_excluded"], 300);
+    }
+
+    #[test]
+    fn cursors_saved_before_a_new_exclusion_are_rejected() {
+        let store = store();
+        for offset in 0..3 {
+            insert(&store, BASE + offset, json!({"mentions": [{"id": "7"}]}));
+        }
+        let filter = InboxFilter {
+            limit: 1,
+            ..InboxFilter::default()
+        };
+        let mut first_request = request(InboxFilter::default());
+        first_request.filter.limit = 1;
+        let first = list(&store, &first_request, &Budgets::default()).unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        assert!(resume(&store, "7", &filter, false, &cursor).is_ok());
+        store
+            .persist_account_exclusions("7", &["42".into()], &[], "2026-01-01")
+            .unwrap();
+        match resume(&store, "7", &filter, false, &cursor) {
+            Err(ScanError::InvalidParams(message)) => {
+                assert!(message.contains("exclusions"), "{message}")
+            }
+            other => panic!("stale cursor accepted: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enrichment_stops_at_the_total_deadline_and_is_reported() {
+        let store = store();
+        for offset in 0..3 {
+            insert(&store, BASE + offset, json!({"mentions": [{"id": "7"}]}));
+        }
+        let response = list(
+            &store,
+            &request(InboxFilter::default()),
+            &Budgets {
+                total_time: Duration::ZERO,
+                ..Budgets::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hit_ids(&response).len(), 3);
+        assert_eq!(response["checked"]["scan_truncated"], false);
+        assert_eq!(response["checked"]["enrichment_truncated"], true);
+        assert_eq!(response["checked"]["mentions_unenriched"], 3);
+        let hit = &response["mentions"][0];
+        assert_eq!(hit["enriched"], false);
+        assert_eq!(hit["matched_by"], "direct");
+        assert_eq!(hit["read_status"], "unknown");
+        assert_eq!(hit["read_status_reason"], "enrichment_time_budget");
+        assert!(hit["workflow"].is_null());
+        let complete = list(
+            &store,
+            &request(InboxFilter::default()),
+            &Budgets::default(),
+        )
+        .unwrap();
+        assert_eq!(complete["checked"]["enrichment_truncated"], false);
+        assert_eq!(complete["mentions"][0]["enriched"], true);
+    }
+
+    #[test]
+    fn oversized_responses_drop_the_oldest_hits_and_report_it() {
+        let store = store();
+        for offset in 0..20 {
+            insert(
+                &store,
+                BASE + offset,
+                json!({"content": "x".repeat(1_000), "mentions": [{"id": "7"}]}),
+            );
+        }
+        let budgets = Budgets {
+            max_response_bytes: 16 * 1024,
+            ..Budgets::default()
+        };
+        let mut paged = request(InboxFilter::default());
+        paged.filter.limit = 100;
+        let response = list(&store, &paged, &budgets).unwrap();
+        let kept = hit_ids(&response);
+        assert!(!kept.is_empty() && kept.len() < 20, "{}", kept.len());
+        assert_eq!(kept[0], (BASE + 19).to_string());
+        let checked = &response["checked"];
+        assert_eq!(checked["response_truncated"], true);
+        assert_eq!(
+            checked["mentions_dropped"].as_u64().unwrap() as usize + kept.len(),
+            20
+        );
+        assert_eq!(response["coverage"]["complete"], false);
+        assert!(response["coverage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("response_size_budget")));
+        let snapshot = store
+            .load_inbox_snapshot(response["snapshot_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.response_json.len() <= 16 * 1024);
+    }
+
+    #[test]
+    fn replies_proven_by_the_cached_target_report_that_evidence() {
+        let store = store();
+        insert(&store, BASE, json!({"author": {"id": "7"}}));
+        insert(
+            &store,
+            BASE + 1,
+            json!({"message_reference": {"message_id": BASE.to_string()}}),
+        );
+        let mut replies = request(InboxFilter::default());
+        replies.replies_only = true;
+        let response = list(&store, &replies, &Budgets::default()).unwrap();
+        assert_eq!(hit_ids(&response), [(BASE + 1).to_string()]);
+        let hit = &response["mentions"][0];
+        assert!(hit["message"]["reply_to"]["referenced"].is_null());
+        let evidence = &hit["classification_evidence"];
+        assert_eq!(evidence["reply_target_author_id"], "7");
+        assert_eq!(evidence["reply_target_author_source"], "cached_target_row");
+    }
+
+    #[test]
+    fn reply_targets_must_match_the_reference_and_its_channel() {
+        let store = store();
+        insert(&store, BASE, json!({"author": {"id": "7"}}));
+        insert(
+            &store,
+            BASE + 1,
+            json!({"message_reference": {"message_id": BASE.to_string(), "channel_id": "201"}}),
+        );
+        insert(
+            &store,
+            BASE + 2,
+            json!({
+                "message_reference": {"message_id": "404"},
+                "referenced_message": {
+                    "id": "405", "channel_id": "200", "author": {"id": "7"},
+                    "content": "", "timestamp": "2026-10-07T08:00:00Z"
+                }
+            }),
+        );
+        let mut replies = request(InboxFilter::default());
+        replies.replies_only = true;
+        let response = list(&store, &replies, &Budgets::default()).unwrap();
+        assert!(hit_ids(&response).is_empty());
+        assert_eq!(
+            response["checked"]["unresolved_reasons"]["reply_target_not_cached"],
+            2
+        );
+    }
+
+    #[test]
+    fn page_fields_stay_within_the_response_budget() {
+        let store = store();
+        for offset in 0..20 {
+            insert(
+                &store,
+                BASE + offset,
+                json!({"content": "x".repeat(1_000), "mentions": [{"id": "7"}]}),
+            );
+        }
+        let max = 16 * 1024;
+        let response = list(
+            &store,
+            &request(InboxFilter::default()),
+            &Budgets {
+                max_response_bytes: max,
+                ..Budgets::default()
+            },
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&response).unwrap().len() <= max);
+        assert!(
+            response["checked"]["channels_skipped"].as_u64().is_some(),
+            "{}",
+            response["checked"]
+        );
     }
 }
