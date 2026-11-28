@@ -272,7 +272,7 @@ impl GuildInventorySource for DiscordAccountSource {
         };
         let raw = self
             .client
-            .execute_for(&request)
+            .execute_for_background(&request)
             .await
             .map_err(|error| json!(error))?;
         serde_json::from_value(raw).map_err(|_|json!({"code":"invalid_response","retryable":false,"operation":request.bucket_key()}))
@@ -356,7 +356,7 @@ impl AccountSource for DiscordAccountSource {
         let request = message_page_request(target, limit);
         let raw = self
             .client
-            .execute_for(&request)
+            .execute_for_background(&request)
             .await
             .map_err(|error| json!(error))?;
         let array=raw.as_array().ok_or_else(||json!({"code":"invalid_response","retryable":false,"message":"message page is not an array"}))?;
@@ -762,7 +762,7 @@ async fn fetch_channels(
     request: DiscordRequest,
 ) -> Result<Vec<Channel>, Value> {
     let raw = client
-        .execute_for(&request)
+        .execute_for_background(&request)
         .await
         .map_err(|error| json!(error))?;
     serde_json::from_value(raw).map_err(
@@ -866,7 +866,7 @@ impl InventorySource for DiscordAccountSource {
         if matches!(request, DiscordRequest::GetChannel { .. }) {
             let raw = self
                 .client
-                .execute_for(&request)
+                .execute_for_background(&request)
                 .await
                 .map_err(|error| json!(error))?;
             serde_json::from_value(raw)

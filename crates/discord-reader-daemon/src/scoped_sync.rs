@@ -457,7 +457,7 @@ async fn refetch(
     job: &JobHandle,
 ) -> JobStatus {
     let cache = SqliteRefetchCache::with_execution_policy(store, plan.execution_user.clone());
-    let lookup = DiscordMessageLookup::new(client);
+    let lookup = DiscordMessageLookup::background(client);
     let report = run_refetch(
         &cache,
         &lookup,
@@ -576,7 +576,11 @@ async fn crawl_recent(
                     after: None,
                     around: None,
                 };
-                let Some(response) = job.signal().run(client.execute_for(&request)).await else {
+                let Some(response) = job
+                    .signal()
+                    .run(client.execute_for_background(&request))
+                    .await
+                else {
                     break;
                 };
                 response
