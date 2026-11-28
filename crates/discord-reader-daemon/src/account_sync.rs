@@ -200,7 +200,14 @@ trait AccountSource: Send + Sync {
 }
 
 trait AccountSyncState: Send + Sync {
-    fn targets(&self, user: &str, at: &str, limit: u32) -> Result<Vec<AccountTarget>, StoreError>;
+    /// Due targets within `scope`, in schedule order.
+    fn targets(
+        &self,
+        user: &str,
+        at: &str,
+        limit: u32,
+        scope: &AccountScope,
+    ) -> Result<Vec<AccountTarget>, StoreError>;
     fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
@@ -221,8 +228,15 @@ struct SqliteAccountState {
     store: Arc<Store>,
 }
 impl AccountSyncState for SqliteAccountState {
-    fn targets(&self, user: &str, at: &str, limit: u32) -> Result<Vec<AccountTarget>, StoreError> {
-        self.store.due_account_targets(user, at, limit)
+    fn targets(
+        &self,
+        user: &str,
+        at: &str,
+        limit: u32,
+        scope: &AccountScope,
+    ) -> Result<Vec<AccountTarget>, StoreError> {
+        self.store
+            .due_account_targets_matching(user, at, limit, |target| scope.target(target))
     }
     fn withheld(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
         Ok(self.store.target_sync_withheld(user, channel)?
@@ -513,7 +527,7 @@ async fn run_round(
     });
     let at = now_iso();
     let targets: Vec<_> = state
-        .targets(&job.account_user_id, &at, u32::MAX)?
+        .targets(&job.account_user_id, &at, u32::MAX, &options.scope)?
         .into_iter()
         .filter(|target| options.scope.target(target))
         .collect();
@@ -1318,7 +1332,13 @@ mod tests {
         save_failure: bool,
     }
     impl AccountSyncState for State {
-        fn targets(&self, _: &str, _: &str, _: u32) -> Result<Vec<AccountTarget>, StoreError> {
+        fn targets(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &AccountScope,
+        ) -> Result<Vec<AccountTarget>, StoreError> {
             Ok(vec![self.target.clone()])
         }
         fn attempt(&self, _: &str, _: &str, _: &str) -> Result<(), StoreError> {
@@ -1600,8 +1620,9 @@ mod tests {
             user: &str,
             at: &str,
             limit: u32,
+            scope: &AccountScope,
         ) -> Result<Vec<AccountTarget>, StoreError> {
-            self.state.targets(user, at, limit)
+            self.state.targets(user, at, limit, scope)
         }
         fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
             self.state.attempt(user, channel, at)
@@ -1722,7 +1743,9 @@ mod tests {
         let state = SqliteAccountState {
             store: Arc::clone(&store),
         };
-        let candidates = state.targets("9", &now_iso(), 100).unwrap();
+        let candidates = state
+            .targets("9", &now_iso(), 100, &AccountScope::default())
+            .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(state.withheld("9", "2").unwrap());
         let source = RestrictionDuringRoundSource {
@@ -1748,6 +1771,51 @@ mod tests {
         assert!(source.calls.lock().unwrap().is_empty());
         assert_eq!(report["attempted"], 0);
         assert_eq!(report["withheld_count"], 1);
+    }
+
+    #[test]
+    fn scoped_candidates_alternate_lanes_within_the_scope() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = [
+            ("1", "40", Some("900")),
+            ("2", "41", Some("5")),
+            ("3", "41", None),
+        ]
+        .into_iter()
+        .map(|(id, guild, last)| Channel {
+            id: id.into(),
+            guild_id: Some(guild.into()),
+            kind: 0,
+            last_message_id: last.map(Into::into),
+            ..Default::default()
+        })
+        .collect();
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01")
+            .unwrap();
+        store
+            .record_account_attempt("9", "2", "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState {
+            store: Arc::clone(&store),
+        };
+        let scope = AccountScope {
+            guild_ids: Some(vec!["41".into()]),
+            ..Default::default()
+        };
+        let ids: Vec<_> = state
+            .targets("9", "2026-01-03", u32::MAX, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|target| target.channel_id)
+            .collect();
+        assert_eq!(ids, vec!["3", "2"]);
     }
 
     #[tokio::test]
@@ -1798,7 +1866,7 @@ mod tests {
         assert!(blocked.last_attempt_at.is_none());
         assert!(blocked.last_checked_at.is_none());
         assert!(state
-            .targets("9", &now_iso(), 100)
+            .targets("9", &now_iso(), 100, &AccountScope::default())
             .unwrap()
             .iter()
             .all(|target| target.channel_id != "2"));

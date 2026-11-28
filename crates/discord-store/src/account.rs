@@ -266,6 +266,32 @@ fn target(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountTarget> {
     })
 }
 
+/// Alternate between `priority` order and the `fair` permutation of it, skipping
+/// targets the other lane already took.
+fn interleave_lanes(
+    priority: Vec<AccountTarget>,
+    fair: &[usize],
+    priority_first: bool,
+    limit: u32,
+) -> Vec<AccountTarget> {
+    let total = priority.len().min(limit as usize);
+    let mut slots: Vec<Option<AccountTarget>> = priority.into_iter().map(Some).collect();
+    let mut priority_lane = 0..slots.len();
+    let mut fair_lane = fair.iter().copied();
+    let mut scheduled = Vec::with_capacity(total);
+    // Both lanes order every target, so each still holds an untaken one until `total`.
+    while scheduled.len() < total {
+        let next = if (scheduled.len() % 2 == 0) == priority_first {
+            priority_lane.find_map(|index| slots[index].take())
+        } else {
+            fair_lane.find_map(|index| slots[index].take())
+        };
+        scheduled.extend(next);
+    }
+    scheduled
+}
+
+const TARGET_COLUMN_COUNT: usize = 16;
 const TARGET_COLUMNS: &str = "account_user_id,channel_id,guild_id,parent_id,kind,generation,first_discovered_at,last_seen_at,last_attempt_at,last_checked_at,next_check_at,backfill_before,increment_after,history_status,last_error_json,next_direction";
 
 const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
@@ -646,21 +672,52 @@ impl Store {
         Ok(ranges)
     }
 
-    /// Schedule direct messages first, then the most recently active targets, then untouched
-    /// targets and oldest attempts. Targets attempted within the last 15 minutes yield to all
-    /// others so priority cannot starve the fair rotation; blocked targets need intervention.
+    /// Due targets in schedule order; see [`Store::due_account_targets_matching`].
     pub fn due_account_targets(
         &self,
         user: &str,
         at: &str,
         limit: u32,
     ) -> Result<Vec<AccountTarget>, StoreError> {
+        self.due_account_targets_matching(user, at, limit, |_| true)
+    }
+
+    /// Due targets accepted by `include`, alternating two lanes slot by slot.
+    ///
+    /// * Priority lane: direct messages first, then the most recently active targets.
+    ///   Targets attempted within the last 15 minutes yield to all others.
+    /// * Fair lane: never-attempted targets first, then the oldest attempts.
+    ///
+    /// The leading lane flips with every recorded attempt, so even one-target rounds
+    /// alternate and priority cannot starve quiet targets. `include` is applied before
+    /// the lanes are interleaved, so a caller's scope does not skew the alternation.
+    /// Blocked and withheld targets need intervention and are never due.
+    pub fn due_account_targets_matching(
+        &self,
+        user: &str,
+        at: &str,
+        limit: u32,
+        include: impl Fn(&AccountTarget) -> bool,
+    ) -> Result<Vec<AccountTarget>, StoreError> {
         let conn = self.conn.lock().expect("store lock");
-        let mut stmt=conn.prepare(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT {TARGET_COLUMNS} FROM account_targets WHERE account_user_id=?1 AND history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=account_targets.channel_id) AND (next_check_at IS NULL OR next_check_at<=?2) ORDER BY COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0),kind NOT IN (1,3),(SELECT CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER) FROM (SELECT 1) LEFT JOIN channels c ON c.id=account_targets.channel_id LEFT JOIN channel_sync s ON s.channel_id=account_targets.channel_id) DESC NULLS LAST,last_attempt_at IS NOT NULL,attempt_sequence,channel_id LIMIT ?3"))?;
-        let targets = stmt
-            .query_map(params![user, at, limit], target)?
+        let attempts: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(attempt_sequence),0) FROM account_targets WHERE account_user_id=?1",
+            params![user],
+            |row| row.get(0),
+        )?;
+        let mut stmt=conn.prepare(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id) FROM account_targets WHERE account_user_id=?1 AND history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=account_targets.channel_id) AND (next_check_at IS NULL OR next_check_at<=?2) ORDER BY COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0),kind NOT IN (1,3),(SELECT CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER) FROM (SELECT 1) LEFT JOIN channels c ON c.id=account_targets.channel_id LEFT JOIN channel_sync s ON s.channel_id=account_targets.channel_id) DESC NULLS LAST,last_attempt_at IS NOT NULL,attempt_sequence,channel_id"))?;
+        let ranked = stmt
+            .query_map(params![user, at], |row| {
+                Ok((target(row)?, row.get::<_, i64>(TARGET_COLUMN_COUNT)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(targets)
+        let (priority, fair_ranks): (Vec<_>, Vec<_>) = ranked
+            .into_iter()
+            .filter(|(target, _)| include(target))
+            .unzip();
+        let mut fair: Vec<usize> = (0..priority.len()).collect();
+        fair.sort_by_key(|&index| fair_ranks[index]);
+        Ok(interleave_lanes(priority, &fair, attempts % 2 == 0, limit))
     }
 
     /// Rotate a target in the fair schedule before attempting network retrieval.
@@ -1738,7 +1795,8 @@ mod tests {
             .into_iter()
             .map(|target| target.channel_id)
             .collect();
-        assert_eq!(due, vec!["4", "3", "2", "5", "1"]);
+        // One attempt recorded: this round leads with the fair lane.
+        assert_eq!(due, vec!["2", "4", "3", "5", "1"]);
         store
             .record_account_attempt("me", "4", "2026-01-03T00:00:00Z")
             .unwrap();
@@ -1747,6 +1805,75 @@ mod tests {
             .unwrap();
         assert_eq!(rotated.last().unwrap().channel_id, "4");
         assert_eq!(rotated[0].channel_id, "3");
+    }
+
+    #[test]
+    fn single_target_rounds_alternate_priority_and_fair_lanes_without_starvation() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let targets = [
+            listed("10", None, 1, Some("900")),
+            listed("20", Some("42"), 0, Some("800")),
+            listed("30", Some("42"), 0, Some("5")),
+            listed("40", Some("42"), 0, None),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01T00:00:00Z")
+            .unwrap();
+        // Rounds 20 minutes apart: every target is due and none counts as recently attempted.
+        let mut picked = Vec::new();
+        for round in 0..6 {
+            let at = format!(
+                "2026-01-01T{:02}:{:02}:00Z",
+                round * 20 / 60 + 1,
+                round * 20 % 60
+            );
+            let due = store.due_account_targets("me", &at, 1).unwrap();
+            let channel = due[0].channel_id.clone();
+            store.record_account_attempt("me", &channel, &at).unwrap();
+            picked.push(channel);
+        }
+        assert_eq!(picked, vec!["10", "20", "10", "30", "10", "40"]);
+    }
+
+    #[test]
+    fn lanes_alternate_after_the_caller_filter_is_applied() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let targets = [
+            listed("10", None, 1, Some("900")),
+            listed("20", Some("42"), 0, Some("800")),
+            listed("30", Some("41"), 0, Some("5")),
+            listed("40", Some("41"), 0, None),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01")
+            .unwrap();
+        store
+            .record_account_attempt("me", "30", "2026-01-01")
+            .unwrap();
+        let in_guild = |target: &AccountTarget| target.guild_id.as_deref() == Some("41");
+        let due: Vec<_> = store
+            .due_account_targets_matching("me", "2026-01-03", 10, in_guild)
+            .unwrap()
+            .into_iter()
+            .map(|target| target.channel_id)
+            .collect();
+        assert_eq!(due, vec!["40", "30"]);
+        let due = store
+            .due_account_targets_matching("me", "2026-01-03", 1, |_| false)
+            .unwrap();
+        assert!(due.is_empty());
     }
 
     #[test]
