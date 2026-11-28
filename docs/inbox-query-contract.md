@@ -211,8 +211,15 @@ all (any of them may be excluded now; `checked.mentions_withheld` counts them),
 no snapshot (`snapshot_unavailable=true`), coverage reason
 `exclusions_changed_during_scan` and `complete=false`. A response returned
 without a snapshot because the write could not run in time is checked the same
-way through a read connection first; if that check cannot finish before the
-deadline either, the scan-start generation is trusted. Continuation compares
+way through a read connection first, with three outcomes. Same: the first page
+is returned (`snapshot_unavailable=true`). Changed: as above, no matches and
+reason `exclusions_changed_during_scan`. Unverified (the re-check could not
+finish before the deadline, e.g. all readers were busy, or the scan-start
+generation was never read): no matches (`checked.mentions_withheld` counts
+them), no per-channel evidence (`coverage.cached_history`, `checked_ranges`,
+`uncovered_ranges` and `checked.refetch_channels` are empty and
+`coverage.evidence_withheld=true`), `complete=false` and coverage reason
+`exclusion_generation_unverified`. Retrying later is safe. Continuation compares
 the recorded generation with the current count, so after a new exclusion (for
 example through `start_account_sync`) a cursor fails with `invalid_params`
 ("account exclusions changed since this inbox snapshot; start a new scan")
@@ -357,8 +364,8 @@ Reasons include `open_window_bound`, `unknown_channel_inventory`,
 `metadata_requires_refetch`, `classification_unresolved`,
 `guild_unverified`, the scan-level `scan_budget_exhausted`,
 `account_exclusions_applied`, `scope_excluded`, `refresh_failed`,
-`response_size_budget`, `coverage_time_budget`, `snapshot_unavailable` and
-`exclusions_changed_during_scan`, plus `window_outside_snowflake_horizon` for later-than-
+`response_size_budget`, `coverage_time_budget`, `snapshot_unavailable`,
+`exclusions_changed_during_scan` and `exclusion_generation_unverified`, plus `window_outside_snowflake_horizon` for later-than-
 representable timestamps. A complete retrieval interval can still have classification
 uncertainty: empty `uncovered_ranges` alone does not imply `complete=true`.
 
