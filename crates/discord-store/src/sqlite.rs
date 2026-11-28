@@ -7,6 +7,8 @@
 pub mod account;
 #[path = "cached_reads.rs"]
 pub mod cached_reads;
+#[path = "inbox_candidates.rs"]
+pub mod inbox_candidates;
 #[path = "member.rs"]
 pub mod member;
 #[path = "observations.rs"]

@@ -7,6 +7,7 @@ pub(crate) mod attention;
 pub(crate) mod cached_reads;
 pub(crate) mod cancellation;
 pub(crate) mod inbox_coverage;
+pub(crate) mod inbox_scan;
 pub mod local_state;
 pub(crate) mod message_lookup;
 pub(crate) mod metadata_refetch;

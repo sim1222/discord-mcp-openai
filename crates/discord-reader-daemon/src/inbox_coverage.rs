@@ -24,11 +24,15 @@ pub(crate) enum CoverageError {
     InvalidWindow,
 }
 
+/// Assess a requested window. `scan_reasons` are incompleteness reasons the caller
+/// established itself (for example an exhausted scan budget); any of them makes the
+/// result incomplete.
 pub(crate) fn evaluate(
     after: Option<DateTime<Utc>>,
     before: Option<DateTime<Utc>>,
     channels: &[ChannelEvidence],
     explicit_channel_scope: bool,
+    scan_reasons: &[&'static str],
 ) -> Result<Value, CoverageError> {
     if after
         .zip(before)
@@ -44,7 +48,7 @@ pub(crate) fn evaluate(
             .map(|boundary| boundary.start | SNOWFLAKE_SEQUENCE_BITS)
             .unwrap_or(u64::MAX as u128),
     };
-    let mut reasons = BTreeSet::new();
+    let mut reasons: BTreeSet<&'static str> = scan_reasons.iter().copied().collect();
     if after_boundary.is_some_and(|boundary| boundary.beyond_horizon)
         || before_boundary.is_some_and(|boundary| boundary.beyond_horizon)
     {
@@ -258,7 +262,7 @@ mod tests {
     #[test]
     fn bounded_known_zero_is_complete_when_every_possible_id_is_covered() {
         let channel = evidence(&[(0, (20 << 22) | BITS)]);
-        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true).unwrap();
+        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true, &[]).unwrap();
         assert_eq!(result["complete"], true);
         assert_eq!(result["history_complete"], false);
         assert_eq!(result["observation_scope"], "cached_observations");
@@ -273,7 +277,7 @@ mod tests {
     #[test]
     fn disjoint_cached_history_does_not_count_as_requested_window_checked() {
         let channel = evidence(&[(0, (9 << 22) | BITS)]);
-        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true).unwrap();
+        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true, &[]).unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["channels_checked"], 0);
         assert!(result["checked_ranges"].as_array().unwrap().is_empty());
@@ -290,7 +294,7 @@ mod tests {
         let from = 10_u64 << 22;
         let to = (20_u64 << 22) | BITS;
         let channel = evidence(&[(0, from + 5), (from + 9, to + 10)]);
-        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true).unwrap();
+        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true, &[]).unwrap();
         assert_eq!(result["checked_ranges"].as_array().unwrap().len(), 2);
         assert_eq!(result["checked_ranges"][0]["from_id"], from.to_string());
         assert_eq!(result["checked_ranges"][1]["to_id"], to.to_string());
@@ -325,6 +329,7 @@ mod tests {
                 Some(time(20)),
                 &[channel],
                 reason != "unknown_channel_inventory",
+                &[],
             )
             .unwrap();
             assert_eq!(result["complete"], false, "{reason}");
@@ -338,7 +343,7 @@ mod tests {
     #[test]
     fn open_windows_are_never_complete() {
         for (after, before) in [(None, None), (Some(time(10)), None), (None, Some(time(20)))] {
-            let result = evaluate(after, before, &[evidence(&[(0, u64::MAX)])], true).unwrap();
+            let result = evaluate(after, before, &[evidence(&[(0, u64::MAX)])], true, &[]).unwrap();
             assert_eq!(result["complete"], false);
             assert!(result["reasons"]
                 .as_array()
@@ -360,6 +365,7 @@ mod tests {
             Some(before),
             &[evidence(&[(0, (20 << 22) | BITS)])],
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(result["complete"], true);
@@ -376,6 +382,7 @@ mod tests {
             Some(before),
             &[evidence(&[((10 << 22) + 1, (20 << 22) | BITS)])],
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(result["complete"], false);
@@ -387,7 +394,7 @@ mod tests {
         let to = (20_u64 << 22) | BITS;
         let mut first = evidence(&[(from + 10, to), (from, from + 9), (from + 5, from + 11)]);
         first.messages_classified = 2;
-        let result = evaluate(Some(time(10)), Some(time(20)), &[first], true).unwrap();
+        let result = evaluate(Some(time(10)), Some(time(20)), &[first], true, &[]).unwrap();
         assert_eq!(result["complete"], true);
         assert_eq!(result["checked_ranges"].as_array().unwrap().len(), 1);
         assert_eq!(result["cached_history"][0]["messages_classified"], 2);
@@ -398,6 +405,7 @@ mod tests {
             Some(time(20)),
             &[evidence(&[(from, to)]), second],
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(result["complete"], false);
@@ -407,7 +415,7 @@ mod tests {
 
     #[test]
     fn no_channel_evidence_is_not_complete_even_for_explicit_scope() {
-        let result = evaluate(Some(time(10)), Some(time(20)), &[], true).unwrap();
+        let result = evaluate(Some(time(10)), Some(time(20)), &[], true, &[]).unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["channels_checked"], 0);
         assert!(result["reasons"]
@@ -422,8 +430,14 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         for after in [Some(time(10)), Some(future)] {
-            let result =
-                evaluate(after, Some(future), &[evidence(&[(0, u64::MAX)])], true).unwrap();
+            let result = evaluate(
+                after,
+                Some(future),
+                &[evidence(&[(0, u64::MAX)])],
+                true,
+                &[],
+            )
+            .unwrap();
             assert_eq!(result["complete"], false);
             assert_eq!(result["requested_window"]["before"], future.to_rfc3339());
             assert_eq!(result["requested_id_window"]["to_id"], u64::MAX.to_string());
@@ -440,6 +454,7 @@ mod tests {
             Some(future),
             &[evidence(&[(0, u64::MAX)])],
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -454,11 +469,11 @@ mod tests {
         let mut channel = evidence(&[]);
         channel.ranges.push(("bad".into(), "20".into()));
         assert!(matches!(
-            evaluate(Some(time(10)), Some(time(20)), &[channel], true),
+            evaluate(Some(time(10)), Some(time(20)), &[channel], true, &[]),
             Err(CoverageError::InvalidRange)
         ));
         assert!(matches!(
-            evaluate(Some(time(20)), Some(time(10)), &[], true),
+            evaluate(Some(time(20)), Some(time(10)), &[], true, &[]),
             Err(CoverageError::InvalidWindow)
         ));
         let result = evaluate(
@@ -466,6 +481,7 @@ mod tests {
             Some(time(20)),
             &[evidence(&[(0, (20 << 22) | BITS)])],
             true,
+            &[],
         )
         .unwrap();
         assert_eq!(result["requested_id_window"]["from_id"], "0");

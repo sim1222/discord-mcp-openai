@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 use discord_api::account_observation::AccountObserver;
 use discord_api::types::{
     AttachmentView, Channel, ChannelView, DmView, Guild, GuildView, Message, MessageSnapshotView,
-    MessageView, Role, User,
+    MessageView, User,
 };
 use discord_api::{ApiError, DiscordRequest, ErrorSource, SharedDiscordClient};
 use discord_store::{SearchQuery, Store};
@@ -96,6 +96,25 @@ fn sync_job_running(running_job_id: &str) -> RpcError {
     )
 }
 
+const INBOX_REFRESH_CHANNELS: u32 = 10;
+
+fn identity_not_initialized() -> RpcError {
+    RpcError::structured(
+        -32005,
+        json!({"error":{
+            "error_source":"daemon", "code":"IDENTITY_NOT_INITIALIZED", "retryable":false,
+            "message":"Call get_me first to initialize the current account identity"
+        }}),
+    )
+}
+
+fn inbox_scan_error(error: crate::inbox_scan::ScanError) -> RpcError {
+    match error {
+        crate::inbox_scan::ScanError::InvalidParams(message) => RpcError::invalid_params(message),
+        crate::inbox_scan::ScanError::Cache(error) => store_error(error),
+    }
+}
+
 fn recent_mentions_timeout() -> RpcError {
     RpcError::structured(
         -32005,
@@ -122,97 +141,6 @@ fn rpc_error_from_api(api: ApiError, context: Option<Value>) -> RpcError {
     };
     let payload = json!({"error": api, "context": context});
     RpcError::structured(code, payload)
-}
-
-/// One classified inbox hit (mention / reply).
-#[derive(Debug, Clone)]
-struct InboxHit {
-    view: MessageView,
-    matched_by: &'static str,
-    matched_role_ids: Vec<String>,
-    guild_id: Option<String>,
-    channel_id: String,
-    channel_kind: Option<u8>,
-    /// Numeric snowflake key for newest-first ordering.
-    key: u128,
-}
-
-struct InboxWindow {
-    after: Option<DateTime<FixedOffset>>,
-    before: Option<DateTime<FixedOffset>>,
-}
-
-impl InboxWindow {
-    fn from_filter(filter: &InboxFilter) -> Result<Self, RpcError> {
-        let window = Self {
-            after: filter
-                .after
-                .as_deref()
-                .map(DateTime::parse_from_rfc3339)
-                .transpose()
-                .map_err(|_| RpcError::invalid_params("after must be RFC3339"))?,
-            before: filter
-                .before
-                .as_deref()
-                .map(DateTime::parse_from_rfc3339)
-                .transpose()
-                .map_err(|_| RpcError::invalid_params("before must be RFC3339"))?,
-        };
-        if let (Some(after), Some(before)) = (window.after, window.before) {
-            if after > before {
-                return Err(RpcError::invalid_params(
-                    "after must not be later than before",
-                ));
-            }
-        }
-        Ok(window)
-    }
-
-    fn contains(&self, timestamp: &str) -> Result<bool, RpcError> {
-        let instant = DateTime::parse_from_rfc3339(timestamp).map_err(|_| {
-            store_error(discord_store::StoreError::Data(
-                "invalid cached message timestamp".into(),
-            ))
-        })?;
-        Ok(self.after.is_none_or(|after| instant >= after)
-            && self.before.is_none_or(|before| instant <= before))
-    }
-}
-
-fn inbox_query(params: &InboxFilter, replies_only: bool) -> String {
-    json!({"guild_id":params.guild_id,"channel_id":params.channel_id,
-        "after":params.after,"before":params.before,"replies_only":replies_only})
-    .to_string()
-}
-
-fn inbox_snapshot_page(
-    mut response: Value,
-    snapshot_id: &str,
-    offset: usize,
-    limit: u32,
-) -> Result<Value, RpcError> {
-    let entries = response["mentions"].as_array().ok_or_else(|| {
-        store_error(discord_store::StoreError::Data(
-            "invalid inbox snapshot".into(),
-        ))
-    })?;
-    if offset > entries.len() {
-        return Err(RpcError::invalid_params("inbox cursor offset out of range"));
-    }
-    let end = offset
-        .saturating_add(limit.clamp(1, 100) as usize)
-        .min(entries.len());
-    let has_more = end < entries.len();
-    let page = entries[offset..end].to_vec();
-    response["mentions"] = json!(page);
-    response["snapshot_id"] = json!(snapshot_id);
-    response["has_more"] = json!(has_more);
-    response["next_cursor"] = if has_more {
-        json!(format!("{snapshot_id}:{end}"))
-    } else {
-        Value::Null
-    };
-    Ok(response)
 }
 
 impl DaemonApi {
@@ -435,35 +363,6 @@ impl DaemonApi {
         Ok((user, me))
     }
 
-    /// The current user's role ids, or unknown when membership cannot be read.
-    async fn my_role_ids(&self, guild_id: &str) -> Option<Vec<String>> {
-        let req = DiscordRequest::GetOwnGuildMember {
-            guild_id: guild_id.to_string(),
-        };
-        let Ok(value) = self.client.execute_for(&req).await else {
-            return None;
-        };
-        let roles = value
-            .get("roles")
-            .and_then(|r| r.as_array())
-            .and_then(|a| {
-                a.iter()
-                    .map(|v| v.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-            })?;
-        // Cache role ids (names resolved later via `store.role_name`).
-        for role_id in &roles {
-            let role = Role {
-                id: role_id.clone(),
-                ..Role::default()
-            };
-            if let Err(error) = self.store.upsert_role(Some(guild_id), &role) {
-                tracing::warn!(%error, "failed to cache role");
-            }
-        }
-        Some(roles)
-    }
-
     /// Resolve reply previews: cache first, then live lookups within the call's budget.
     async fn resolve_reply_previews(&self, views: &mut [MessageView]) {
         cached_reads::resolve_replies(views, &ApiReplyTargets(self), cached_reads::REPLY_BUDGET)
@@ -601,108 +500,57 @@ impl DaemonApi {
         Ok(response)
     }
 
-    /// Enumerate the candidate channel ids for an inbox scan.
-    async fn inbox_candidate_channels(
-        &self,
-        guild_id: Option<&str>,
-        channel_id: Option<&str>,
-    ) -> Result<Vec<String>, RpcError> {
-        if let Some(channel_id) = channel_id {
-            if let Some(wanted) = guild_id {
-                let association = self.store.channel_guild(channel_id).map_err(store_error)?;
-                if association != discord_store::sqlite::ChannelGuild::Unknown
-                    && association.id() != Some(wanted)
-                {
-                    return Err(RpcError::structured(
-                        -32602,
-                        json!({"error":{
-                            "error_source":"client","code":"scope_mismatch","retryable":false,
-                            "operation":"inbox_scope","message":"channel does not belong to the requested guild",
-                            "channel_id":channel_id,"expected_guild_id":wanted,"actual_guild_id":association.id()
-                        }}),
-                    ));
-                }
-            }
-            return Ok(vec![channel_id.to_string()]);
+    /// Reject a channel known to belong to another guild; report whether it is known to match.
+    fn ensure_inbox_scope(&self, params: &InboxFilter) -> Result<bool, RpcError> {
+        let (Some(channel_id), Some(wanted)) =
+            (params.channel_id.as_deref(), params.guild_id.as_deref())
+        else {
+            return Ok(false);
+        };
+        let association = self.store.channel_guild(channel_id).map_err(store_error)?;
+        if association != discord_store::sqlite::ChannelGuild::Unknown
+            && association.id() != Some(wanted)
+        {
+            return Err(RpcError::structured(
+                -32602,
+                json!({"error":{
+                    "error_source":"client","code":"scope_mismatch","retryable":false,
+                    "operation":"inbox_scope","message":"channel does not belong to the requested guild",
+                    "channel_id":channel_id,"expected_guild_id":wanted,"actual_guild_id":association.id()
+                }}),
+            ));
         }
-        self.store.cached_channel_ids(guild_id).map_err(store_error)
+        Ok(association.id() == Some(wanted))
     }
 
-    /// Classify one message against the current user: `direct`, `reply`,
-    /// `role` or `everyone`, retaining uncertainty when a match cannot be checked.
-    async fn classify_inbox(
+    /// Refresh at most a few targeted channels, recording failures instead of aborting.
+    async fn refresh_inbox_channels(
         &self,
-        message: &Message,
         me_id: &str,
-        guild_id: Option<&str>,
-        role_memberships: &mut HashMap<String, Option<Vec<String>>>,
-        replies_only: bool,
-    ) -> Result<(Option<(&'static str, Vec<String>)>, bool), RpcError> {
-        if !replies_only && message.mentions.iter().any(|u| u.id == me_id) {
-            return Ok((Some(("direct", Vec::new())), false));
-        }
-        let mut unresolved = false;
-        // Reply: the referenced message was authored by me.
-        if let Some(reference) = &message.message_reference {
-            if reference.kind != Some(1)
-                && message.message_snapshots.is_empty()
-                && message.referenced_message_status.as_deref() != Some("deleted")
-            {
-                if let Some(ref_id) = reference.message_id.as_deref() {
-                    let authored_by_me = match message.referenced_message.as_deref() {
-                        Some(target) => target
-                            .author
-                            .as_ref()
-                            .filter(|a| !a.id.is_empty())
-                            .map(|a| a.id == me_id),
-                        None => self
-                            .store
-                            .get_message(ref_id)
-                            .map_err(store_error)?
-                            .and_then(|row| row.author_id)
-                            .filter(|id| !id.is_empty())
-                            .map(|id| id == me_id),
-                    };
-                    if authored_by_me == Some(true) {
-                        return Ok((Some(("reply", Vec::new())), false));
-                    }
-                    unresolved = authored_by_me.is_none();
-                }
+        params: &InboxFilter,
+    ) -> Result<crate::inbox_scan::RefreshReport, RpcError> {
+        let channels = match (params.channel_id.as_deref(), params.guild_id.as_deref()) {
+            (Some(channel), _) => vec![channel.to_owned()],
+            (None, Some(guild)) => self
+                .store
+                .inbox_guild_channels(me_id, guild, INBOX_REFRESH_CHANNELS)
+                .map_err(store_error)?,
+            (None, None) => return Err(RpcError::invalid_params(
+                "refresh=true requires channel_id or guild_id; omit refresh for a cache-only scan",
+            )),
+        };
+        let mut report = crate::inbox_scan::RefreshReport::default();
+        for channel in channels {
+            match self.fetch_messages(&channel, 100, None, None, None).await {
+                Ok(_) => report.refreshed_channels.push(channel),
+                Err(error) => report.failures.push(json!({
+                    "channel_id": channel,
+                    "rpc_code": error.code,
+                    "error": error.data.as_ref().map(|data| data["error"].clone()),
+                })),
             }
         }
-        if replies_only {
-            return Ok((None, unresolved));
-        }
-        // Role mention: intersection with my roles in the message's guild.
-        if !message.mention_roles.is_empty() {
-            let my_roles = match guild_id {
-                Some(guild_id) => {
-                    if !role_memberships.contains_key(guild_id) {
-                        role_memberships
-                            .insert(guild_id.to_string(), self.my_role_ids(guild_id).await);
-                    }
-                    role_memberships.get(guild_id).and_then(Option::as_ref)
-                }
-                None => None,
-            };
-            if let Some(my_roles) = my_roles {
-                let overlap: Vec<String> = message
-                    .mention_roles
-                    .iter()
-                    .filter(|r| my_roles.iter().any(|m| m == *r))
-                    .cloned()
-                    .collect();
-                if !overlap.is_empty() {
-                    return Ok((Some(("role", overlap)), false));
-                }
-            } else {
-                unresolved = true;
-            }
-        }
-        if message.mention_everyone == Some(true) {
-            return Ok((Some(("everyone", Vec::new())), false));
-        }
-        Ok((None, unresolved))
+        Ok(report)
     }
 
     /// Shared implementation for `list_mentions` / `list_replies`.
@@ -711,279 +559,50 @@ impl DaemonApi {
         params: &InboxFilter,
         replies_only: bool,
     ) -> Result<Value, RpcError> {
-        let window = InboxWindow::from_filter(params)?;
-        let me_id = self.me_user_id().await?;
-        let query = inbox_query(params, replies_only);
-        if let Some(cursor) = params.next_cursor.as_deref() {
-            if params.refresh {
-                return Err(RpcError::invalid_params(
-                    "refresh is not allowed when resuming an inbox snapshot",
-                ));
-            }
-            let (snapshot_id, offset) = cursor
-                .split_once(':')
-                .ok_or_else(|| RpcError::invalid_params("invalid inbox snapshot cursor"))?;
-            let offset = offset
-                .parse::<usize>()
-                .map_err(|_| RpcError::invalid_params("invalid inbox snapshot offset"))?;
-            let snapshot = self
-                .store
-                .load_inbox_snapshot(snapshot_id)
-                .map_err(store_error)?
-                .ok_or_else(|| {
-                    RpcError::invalid_params("inbox snapshot is unavailable; start a new scan")
-                })?;
-            if snapshot.account_user_id != me_id || snapshot.query_json != query {
-                return Err(RpcError::invalid_params(
-                    "inbox cursor account or query scope mismatch",
-                ));
-            }
-            let mut response: Value =
-                serde_json::from_str(&snapshot.response_json).map_err(|_| {
-                    store_error(discord_store::StoreError::Data(
-                        "invalid inbox snapshot".into(),
-                    ))
-                })?;
-            response["snapshot_created_at"] = json!(snapshot.created_at);
-            return inbox_snapshot_page(response, snapshot_id, offset, params.limit);
+        crate::inbox_scan::InboxWindow::from_filter(params).map_err(inbox_scan_error)?;
+        if params.refresh && params.next_cursor.is_some() {
+            return Err(RpcError::invalid_params(
+                "refresh is not allowed when resuming an inbox snapshot",
+            ));
         }
-        let channel_ids = self
-            .inbox_candidate_channels(params.guild_id.as_deref(), params.channel_id.as_deref())
-            .await?;
-
-        let read_observation = self
-            .store
-            .load_account_observation(&me_id)
-            .map_err(store_error)?;
-        let read_as_of = Utc::now();
-        let mut hits: Vec<InboxHit> = Vec::new();
-        let mut channels_scanned = 0u64;
-        let mut channels_skipped = 0u64;
-        let mut messages_requiring_refetch = 0u64;
-        let mut messages_classified = 0u64;
-        let mut messages_unresolved = 0u64;
-        let mut messages_with_known_metadata = 0u64;
-        let mut messages_out_of_scope = 0u64;
-        let mut messages_scope_unverified = 0u64;
-        let mut refetch_channels = Vec::new();
-        let mut role_memberships = HashMap::new();
-        let mut coverage_evidence = Vec::new();
-        let source = if params.refresh {
-            "discord+cache"
+        let me_id = if params.refresh {
+            self.me_user_id().await?
         } else {
-            "cache"
+            self.me_id
+                .lock()
+                .expect("me_id lock")
+                .clone()
+                .ok_or_else(identity_not_initialized)?
         };
-
-        for channel_id in &channel_ids {
-            let classified_before = messages_classified;
-            let unresolved_before = messages_unresolved;
-            let scope_unverified_before = messages_scope_unverified;
-            if params.refresh {
-                self.fetch_messages(channel_id, 100, None, None, None)
-                    .await?;
-            }
-            let snapshot = self
-                .store
-                .channel_snapshot(channel_id)
-                .map_err(store_error)?;
-            let guild_id = snapshot.guild.id().map(str::to_owned);
-            let mut guild_scope_confirmed =
-                params.guild_id.is_none() || guild_id.as_deref() == params.guild_id.as_deref();
-            let rows = snapshot.messages;
-            let mut messages: Vec<Message> = Vec::new();
-            let mut unknown = 0u64;
-            for row in &rows {
-                if !window.contains(&row.timestamp)? {
-                    continue;
-                }
-                let view = row.known_view();
-                let actual_guild = row
-                    .guild_id
-                    .as_deref()
-                    .or_else(|| view.as_ref().and_then(|view| view.guild_id.as_deref()))
-                    .or(guild_id.as_deref())
-                    .map(str::to_owned);
-                if let Some(wanted) = params.guild_id.as_deref() {
-                    match actual_guild.as_deref() {
-                        Some(actual) if actual != wanted => {
-                            messages_out_of_scope += 1;
-                            continue;
-                        }
-                        None => {
-                            messages_scope_unverified += 1;
-                            continue;
-                        }
-                        _ => {
-                            guild_scope_confirmed = true;
-                        }
-                    }
-                }
-                match view {
-                    Some(view) => {
-                        let mut message = message_from_view(view);
-                        message.guild_id = actual_guild;
-                        messages.push(message);
-                    }
-                    _ => unknown += 1,
-                }
-            }
-            messages_requiring_refetch += unknown;
-            if unknown > 0 {
-                refetch_channels
-                    .push(json!({"channel_id": channel_id, "messages_requiring_refetch": unknown}));
-            }
-            messages_with_known_metadata += messages.len() as u64;
-            if messages.is_empty() {
-                channels_skipped += 1;
-            } else {
-                channels_scanned += 1;
-            }
-            for message in &messages {
-                let (hit, unresolved) = self
-                    .classify_inbox(
-                        message,
-                        &me_id,
-                        message.guild_id.as_deref().or(guild_id.as_deref()),
-                        &mut role_memberships,
-                        replies_only,
-                    )
-                    .await?;
-                if unresolved {
-                    messages_unresolved += 1;
-                } else {
-                    messages_classified += 1;
-                }
-                let hit = hit.or_else(|| {
-                    if !replies_only
-                        && message
-                            .author
-                            .as_ref()
-                            .is_some_and(|author| author.id != me_id)
-                    {
-                        match snapshot.kind {
-                            Some(1) => Some(("dm", Vec::new())),
-                            Some(3) => Some(("group_dm", Vec::new())),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                });
-                let Some((matched_by, matched_role_ids)) = hit else {
-                    continue;
-                };
-                hits.push(InboxHit {
-                    view: MessageView::from(message),
-                    matched_by,
-                    matched_role_ids,
-                    guild_id: message.guild_id.clone().or_else(|| guild_id.clone()),
-                    channel_id: channel_id.clone(),
-                    channel_kind: snapshot.kind,
-                    key: snowflake_num(&message.id),
-                });
-            }
-            coverage_evidence.push(crate::inbox_coverage::ChannelEvidence {
-                channel_id: channel_id.clone(),
-                ranges: snapshot
-                    .coverage
-                    .into_iter()
-                    .map(|range| (range.from_id, range.to_id))
-                    .collect(),
-                messages_classified: messages_classified - classified_before,
-                messages_requiring_refetch: unknown,
-                messages_unresolved: messages_unresolved - unresolved_before,
-                guild_unverified: !guild_scope_confirmed
-                    || messages_scope_unverified > scope_unverified_before,
-            });
-        }
-
-        hits.sort_by_key(|hit| std::cmp::Reverse(hit.key));
-
-        let entries: Vec<Value> = hits
-            .iter()
-            .map(|h| {
-                let revision=self.store.inbox_workflow_revision(&me_id,&h.channel_id,&h.view.id).map_err(store_error)?;
-                let workflow=revision.as_ref().map(|state|&state.workflow);
-                let delivery=self.store.notification_delivery_summary(&me_id,&h.channel_id,&h.view.id).map_err(store_error)?;
-                let read=read_observation.as_ref().map(|snapshot|crate::read_state::classify_message_read(snapshot,&h.channel_id,&h.view.id,read_as_of)).unwrap_or(json!({"status":"unknown","reason":"read_state_not_observed"}));
-                Ok(json!({
-                    "message": h.view,
-                    "matched_by": h.matched_by,
-                    "matched_role_ids": h.matched_role_ids,
-                    "guild_id": h.guild_id,
-                    "channel_id": h.channel_id,
-                    "message_url": h.guild_id.as_deref().or_else(|| matches!(h.channel_kind, Some(1 | 3)).then_some("@me")).map(|guild| format!("https://discord.com/channels/{}/{}/{}", guild, h.channel_id, h.view.id)),
-                    "read_status": read["status"],
-                    "read_status_reason": read["reason"],
-                    "read_evidence": read,
-                    "notification_status":if workflow.as_ref().and_then(|state|state.notified_at.as_ref()).is_some(){"notified"}else{delivery.notification_status},
-                    "notification_delivery_evidence":delivery,
-                    "action_required":workflow.as_ref().and_then(|state|state.action_required),
-                    "action_evidence":workflow.as_ref().and_then(|state|state.action_evidence.as_deref()),
-                    "completion_status":if workflow.as_ref().and_then(|state|state.completed_at.as_ref()).is_some(){"confirmed_complete"}else{"not_confirmed"},
-                    "workflow":workflow,
-                    "workflow_version":revision.as_ref().map_or(0,|state|state.version),
-                    "attention_candidates":crate::attention::candidates(&h.view),
-                    "workflow_source":"explicit_local_confirmation",
-                    "discord_mention_notification_count": null,
-                    "reply_notification_status": "unknown",
-                    "reply_notification_reason": "notification_settings_and_delivery_not_observed",
-                    "reply_mentions_authenticated_user": h.view.reply_to.as_ref().map(|_| h.view.mentions.iter().any(|user| user.id == me_id)),
-                    "deletion_status": "unknown",
-                    "deletion_status_reason": "retained_message_without_current_deletion_verification",
-                    "classification_evidence": {"authenticated_user_id":me_id,"matched_user_ids":h.view.mentions.iter().filter(|user| user.id == me_id).map(|user| user.id.clone()).collect::<Vec<_>>(), "matched_role_ids":h.matched_role_ids},
-                }))
+        let store = Arc::clone(&self.store);
+        if let Some(cursor) = params.next_cursor.clone() {
+            let params = params.clone();
+            return tokio::task::spawn_blocking(move || {
+                crate::inbox_scan::resume(&store, &me_id, &params, replies_only, &cursor)
             })
-            .collect::<Result<Vec<_>,RpcError>>()?;
-
-        let coverage = crate::inbox_coverage::evaluate(
-            window.after.map(|time| time.with_timezone(&Utc)),
-            window.before.map(|time| time.with_timezone(&Utc)),
-            &coverage_evidence,
-            params.channel_id.is_some(),
-        )
-        .map_err(|error| match error {
-            crate::inbox_coverage::CoverageError::InvalidWindow => {
-                RpcError::invalid_params(error.to_string())
-            }
-            crate::inbox_coverage::CoverageError::InvalidRange => {
-                store_error(discord_store::StoreError::Data(error.to_string()))
-            }
-        })?;
-
-        let response = json!({
-            "mentions": entries,
-            "checked": {
-                "channels_scanned": channels_scanned,
-                "channels_skipped": channels_skipped,
-                "source": source,
-                "messages_classified": messages_classified,
-                "messages_with_known_metadata": messages_with_known_metadata,
-                "messages_out_of_scope":messages_out_of_scope,
-                "messages_scope_unverified":messages_scope_unverified,
-                "messages_unresolved": messages_unresolved,
-                "messages_requiring_refetch": messages_requiring_refetch,
-                "refetch_channels": refetch_channels,
-            },
-            "coverage": coverage,
-            "snapshot_observed_at": discord_store::sqlite::now_iso(),
-        });
-        let snapshot_id = self
-            .store
-            .save_inbox_snapshot(&me_id, &query, &response.to_string())
-            .map_err(store_error)?;
-        let snapshot = self
-            .store
-            .load_inbox_snapshot(&snapshot_id)
-            .map_err(store_error)?
-            .ok_or_else(|| {
-                store_error(discord_store::StoreError::Data(
-                    "saved inbox snapshot missing".into(),
-                ))
-            })?;
-        let mut response = response;
-        response["snapshot_created_at"] = json!(snapshot.created_at);
-        inbox_snapshot_page(response, &snapshot_id, 0, params.limit)
+            .await
+            .map_err(|_| RpcError::internal("inbox snapshot task failed"))?
+            .map_err(inbox_scan_error);
+        }
+        let channel_guild_confirmed = self.ensure_inbox_scope(params)?;
+        let refresh = if params.refresh {
+            Some(self.refresh_inbox_channels(&me_id, params).await?)
+        } else {
+            None
+        };
+        let request = crate::inbox_scan::ListRequest {
+            account_user_id: me_id,
+            filter: params.clone(),
+            replies_only,
+            channel_guild_confirmed,
+            refresh,
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::inbox_scan::list(&store, &request, &crate::inbox_scan::Budgets::default())
+        })
+        .await
+        .map_err(|_| RpcError::internal("inbox scan task failed"))?
+        .map_err(inbox_scan_error)
     }
 }
 
@@ -1023,67 +642,6 @@ impl ReplyTargets for ApiReplyTargets<'_> {
             }
         }
     }
-}
-
-/// Rebuild a minimal `Message` from a normalized `MessageView` (used to run
-/// inbox classification over cached rows without re-fetching).
-fn message_from_view(view: MessageView) -> Message {
-    let mut message = Message {
-        id: view.id.clone(),
-        channel_id: view.channel_id.clone(),
-        guild_id: view.guild_id.clone(),
-        author: Some(User {
-            id: view.author.id.clone(),
-            username: Some(view.author.name.clone()),
-            ..User::default()
-        }),
-        content: view.content.clone(),
-        timestamp: view.timestamp.clone(),
-        edited_timestamp: view.edited_timestamp.clone(),
-        mentions: view
-            .mentions
-            .iter()
-            .map(|a| User {
-                id: a.id.clone(),
-                username: Some(a.name.clone()),
-                ..User::default()
-            })
-            .collect(),
-        mention_roles: view.mention_roles.clone(),
-        mention_everyone: view.mention_everyone,
-        kind: view.message_type.unwrap_or(0),
-        pinned: view.pinned,
-        flags: view.flags,
-        webhook_id: view.webhook_id.clone(),
-        message_snapshots: view
-            .message_snapshots
-            .iter()
-            .map(|snapshot| discord_api::types::MessageSnapshot {
-                message_id: snapshot.message_id.clone(),
-                message: Some(Box::new(discord_api::types::SnapshotMessage {
-                    id: snapshot.message_id.clone(),
-                    content: snapshot.content.clone(),
-                    ..discord_api::types::SnapshotMessage::default()
-                })),
-            })
-            .collect(),
-        ..Message::default()
-    };
-    if let Some(reference) = &view.reply_to {
-        message.referenced_message_status = Some(reference.status.clone());
-        message.message_reference = Some(discord_api::types::MessageReference {
-            kind: reference.reference_type,
-            message_id: Some(reference.message_id.clone()),
-            channel_id: reference.channel_id.clone(),
-            guild_id: reference.guild_id.clone(),
-            fail_if_not_exists: None,
-        });
-        message.referenced_message = reference
-            .referenced
-            .as_deref()
-            .map(|target| Box::new(message_from_view(target.clone())));
-    }
-    message
 }
 
 /// Numeric snowflake value, saturating at 0 for malformed ids.
@@ -2008,12 +1566,12 @@ impl ReaderApi for DaemonApi {
         &self,
         params: crate::recent_mentions::Request,
     ) -> Result<Value, RpcError> {
-        let user = self.me_id.lock().expect("me_id lock").clone().ok_or_else(|| {
-            RpcError::structured(-32005, json!({"error":{
-                "error_source":"daemon", "code":"IDENTITY_NOT_INITIALIZED", "retryable":false,
-                "message":"Call get_me first to initialize the current account identity"
-            }}))
-        })?;
+        let user = self
+            .me_id
+            .lock()
+            .expect("me_id lock")
+            .clone()
+            .ok_or_else(identity_not_initialized)?;
         let store = Arc::clone(&self.store);
         let work = tokio::task::spawn_blocking(move || {
             crate::recent_mentions::page(store.as_ref(), &user, params)
@@ -2795,7 +2353,9 @@ mod tests {
         }
     }
     use super::*;
+    use crate::inbox_scan::InboxWindow;
     use crate::rpc::{BeforeParams, ChannelParams, ContextParams, MessageParams, SearchParams};
+    use discord_api::types::Role;
     use discord_api::{DiscordClient, Token, TokenKind};
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -4066,22 +3626,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_scoped_inbox_uses_message_guild_for_role_mentions() {
+    async fn channel_scoped_inbox_uses_cached_membership_for_role_mentions_without_network() {
         let mock = spawn_mock(VecDeque::from([(200, r#"{"roles":["555"]}"#.into())])).await;
         let (api, store) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         store.insert_message(&serde_json::from_value(json!({"id":"10","channel_id":"200","guild_id":"42", "author":{"id":"99"},"content":"mods","timestamp":"2026-10-07T08:30:00Z", "mention_roles":["555"]})).unwrap()).unwrap();
+        let filter = InboxFilter {
+            channel_id: Some("200".into()),
+            limit: 5,
+            ..InboxFilter::default()
+        };
+        let uncached = api.list_mentions(filter.clone()).await.unwrap();
+        assert!(uncached["mentions"].as_array().unwrap().is_empty());
+        assert_eq!(uncached["checked"]["messages_unresolved"], 1);
+        assert_eq!(
+            uncached["checked"]["unresolved_reasons"]["role_membership_not_cached"],
+            1
+        );
+        assert_eq!(uncached["coverage"]["complete"], false);
+        store
+            .save_member_observation("7", "42", &["555".into()], "2026-10-01T00:00:00Z")
+            .unwrap();
+        let result = api.list_mentions(filter).await.unwrap();
+        assert_eq!(result["mentions"][0]["matched_by"], "role");
+        assert_eq!(result["mentions"][0]["matched_role_ids"][0], "555");
+        assert_eq!(
+            result["mentions"][0]["classification_evidence"]["role_membership_observed_at"],
+            "2026-10-01T00:00:00Z"
+        );
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbox_requires_cached_identity_unless_refreshing() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        for replies_only in [false, true] {
+            let filter = InboxFilter {
+                limit: 5,
+                ..InboxFilter::default()
+            };
+            let error = if replies_only {
+                api.list_replies(filter).await
+            } else {
+                api.list_mentions(filter).await
+            }
+            .unwrap_err();
+            assert_eq!(
+                error.data.unwrap()["error"]["code"],
+                "IDENTITY_NOT_INITIALIZED"
+            );
+        }
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbox_refresh_requires_scope_and_records_channel_failures() {
+        let mock = spawn_mock(VecDeque::from([
+            (403, r#"{"message":"Missing Access","code":50001}"#.into()),
+            (200, r#"[{"id":"11","channel_id":"201","guild_id":"42","author":{"id":"99"},"content":"hi","timestamp":"2026-10-07T08:31:00Z","mentions":[{"id":"7"}]}]"#.into()),
+        ]))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let unscoped = api
+            .list_mentions(InboxFilter {
+                refresh: true,
+                ..InboxFilter::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unscoped.code, -32602);
+        assert!(mock.requests.lock().unwrap().is_empty());
+        for (id, last) in [("200", "900"), ("201", "800")] {
+            store
+                .upsert_channel(
+                    &serde_json::from_value(
+                        json!({"id":id,"type":0,"guild_id":"42","last_message_id":last}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
         let result = api
             .list_mentions(InboxFilter {
-                channel_id: Some("200".into()),
+                guild_id: Some("42".into()),
+                refresh: true,
                 limit: 5,
                 ..InboxFilter::default()
             })
             .await
             .unwrap();
-        assert_eq!(result["mentions"][0]["matched_by"], "role");
-        assert_eq!(result["mentions"][0]["matched_role_ids"][0], "555");
-        assert!(mock.requests.lock().unwrap()[0].contains("/users/@me/guilds/42/member"));
+        assert_eq!(result["checked"]["refreshed_channels"], json!(["201"]));
+        let failures = result["checked"]["refresh_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["channel_id"], "200");
+        assert_eq!(result["mentions"][0]["message"]["id"], "11");
+        assert!(result["coverage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("refresh_failed")));
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -5057,18 +4702,15 @@ mod tests {
 
     #[tokio::test]
     async fn list_mentions_classifies_direct_role_everyone_reply() {
-        // me_id will be "7" (from GetCurrentUser).
-        let me = r#"{"id":"7","username":"alice","global_name":"Alice"}"#;
-        // My membership in guild 42 carries role 555.
-        let member = r#"{"user":{"id":"7"},"roles":["555"],"nick":null,"joined_at":"2020-01-01T00:00:00.000000+00:00"}"#;
         // Channel 200 messages from cache: one direct mention, one role
-        // mention, one @everyone, one reply to me.
-        let mock = spawn_mock(VecDeque::from([
-            (200, me.to_string()),
-            (200, member.to_string()),
-        ]))
-        .await;
+        // mention, one @everyone, one reply to me. Role membership comes from
+        // the persisted member observation, never from a live request.
+        let mock = spawn_mock(VecDeque::new()).await;
         let (api, store) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        store
+            .save_member_observation("7", "42", &["555".into()], "2026-10-01T00:00:00Z")
+            .unwrap();
 
         // Seed the cache directly (list_mentions reads cache when not refresh).
         let direct: Message = serde_json::from_value(json!({
@@ -5165,5 +4807,6 @@ mod tests {
             .unwrap();
         assert_eq!(role_hit["matched_role_ids"][0], "555");
         assert!(!text.contains(SECRET));
+        assert!(mock.requests.lock().unwrap().is_empty());
     }
 }
