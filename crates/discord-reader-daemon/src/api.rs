@@ -1669,13 +1669,13 @@ impl ReaderApi for DaemonApi {
             .lock()
             .expect("jobs lock")
             .insert(id.clone(), json!({"durable_account_job":true}));
-        let store = Arc::clone(&self.store);
+        let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
         let client = Arc::clone(&self.client);
         let task_id = id.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ =
-                crate::account_sync::run_account_sync(client, store, task_id, user, options).await;
+                crate::account_sync::run_account_sync(client, cache, task_id, user, options).await;
         });
         Ok(json!({"job_id":id,"scope":"account","complete":false}))
     }
@@ -2045,7 +2045,7 @@ impl ReaderApi for DaemonApi {
         };
         tokio::spawn(run_scoped_sync(
             Arc::clone(&self.client),
-            Arc::clone(&self.store),
+            crate::job_cache::JobCache::new(Arc::clone(&self.store)),
             plan,
             job,
         ));

@@ -1,6 +1,6 @@
 //! Refresh retained metadata without inferring historical coverage.
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use discord_api::types::Message;
 use discord_store::{Store, StoreError};
@@ -8,21 +8,31 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::cancellation::CancelSignal;
+use crate::job_cache::JobCache;
 use crate::message_lookup::MessageLookup;
 
-/// Retained messages awaiting authentic metadata, ordered newest first.
+/// Retained rows read per bounded cache query while scanning a channel.
+const CHUNK_ROWS: u32 = 200;
+
+/// Retained messages awaiting authentic metadata, read one bounded chunk at a time.
+#[async_trait::async_trait]
 pub(crate) trait RefetchCache: Send + Sync {
-    fn withheld(&self, _channel: &str) -> Result<bool, StoreError> {
+    async fn withheld(&self, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
-    fn pending(
-        &self,
-        channel: &str,
-        before: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<String>, StoreError>;
-    fn save(&self, message: &Message) -> Result<(), StoreError>;
-    fn remaining(&self, channel: &str) -> Result<u64, StoreError>;
+    /// One chunk of retained rows strictly older than `before`, newest first.
+    async fn chunk(&self, channel: &str, before: Option<&str>)
+        -> Result<RetainedChunk, StoreError>;
+    async fn save(&self, message: &Message) -> Result<(), StoreError>;
+}
+
+/// Rows of one chunk that still require refetch, and where the next chunk starts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RetainedChunk {
+    /// Pending message IDs, newest first.
+    pub(crate) pending: Vec<String>,
+    /// Exclusive cursor of the next chunk; `None` once the channel is exhausted.
+    pub(crate) next_before: Option<String>,
 }
 
 /// Receives snapshots of a bounded metadata refresh.
@@ -45,90 +55,126 @@ pub(crate) struct RefetchReport {
 }
 
 pub(crate) struct SqliteRefetchCache {
-    store: Arc<Store>,
+    cache: JobCache,
     execution_policy: Option<Option<String>>,
 }
 
 impl SqliteRefetchCache {
     #[cfg(test)]
-    pub(crate) fn new(store: Arc<Store>) -> Self {
+    pub(crate) fn new(cache: JobCache) -> Self {
         Self {
-            store,
+            cache,
             execution_policy: None,
         }
     }
-}
 
-impl SqliteRefetchCache {
-    pub(crate) fn with_execution_policy(store: Arc<Store>, user: Option<String>) -> Self {
+    pub(crate) fn with_execution_policy(cache: JobCache, user: Option<String>) -> Self {
         Self {
-            store,
+            cache,
             execution_policy: Some(user),
         }
     }
 }
 
+#[async_trait::async_trait]
 impl RefetchCache for SqliteRefetchCache {
-    fn withheld(&self, channel: &str) -> Result<bool, StoreError> {
-        match &self.execution_policy {
-            None => Ok(false),
-            Some(None) => self.store.has_execution_restrictions(),
-            Some(Some(user)) => Ok(self.store.target_sync_withheld(user, channel)?
-                || (self.store.has_execution_restrictions()?
-                    && !self.store.target_execution_scope_known(user, channel)?)),
-        }
+    async fn withheld(&self, channel: &str) -> Result<bool, StoreError> {
+        let Some(user) = self.execution_policy.clone() else {
+            return Ok(false);
+        };
+        let channel = channel.to_owned();
+        self.cache
+            .read(move |store| match user {
+                None => store.has_execution_restrictions(),
+                Some(user) => Ok(store.target_sync_withheld(&user, &channel)?
+                    || (store.has_execution_restrictions()?
+                        && !store.target_execution_scope_known(&user, &channel)?)),
+            })
+            .await
     }
-    fn pending(
+
+    async fn chunk(
         &self,
         channel: &str,
         before: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<String>, StoreError> {
-        let mut cursor = before.map(str::to_owned);
-        let mut pending = Vec::new();
-        while pending.len() < limit as usize {
-            let rows = self
-                .store
-                .channel_messages(channel, 200, cursor.as_deref(), None)?;
-            let finished = rows.len() < 200;
-            cursor = rows.last().map(|row| row.id.clone());
-            for row in rows {
-                if row.known_view().is_none() {
-                    pending.push(row.id);
-                    if pending.len() == limit as usize {
-                        break;
-                    }
-                }
-            }
-            if finished {
-                break;
-            }
-        }
-        Ok(pending)
+    ) -> Result<RetainedChunk, StoreError> {
+        let (channel, before) = (channel.to_owned(), before.map(str::to_owned));
+        self.cache
+            .read(move |store| retained_chunk(store, &channel, before.as_deref()))
+            .await
     }
 
-    fn save(&self, message: &Message) -> Result<(), StoreError> {
-        self.store.insert_message(message)
-    }
-
-    fn remaining(&self, channel: &str) -> Result<u64, StoreError> {
-        let mut cursor = None;
-        let mut count = 0;
-        loop {
-            let rows = self
-                .store
-                .channel_messages(channel, 200, cursor.as_deref(), None)?;
-            let finished = rows.len() < 200;
-            cursor = rows.last().map(|row| row.id.clone());
-            count += rows.iter().filter(|row| row.known_view().is_none()).count() as u64;
-            if finished {
-                return Ok(count);
-            }
-        }
+    async fn save(&self, message: &Message) -> Result<(), StoreError> {
+        let message = message.clone();
+        self.cache
+            .write(move |store| store.insert_message(&message))
+            .await
     }
 }
 
-fn cache_failure(channel: &str, error: StoreError) -> Value {
+fn retained_chunk(
+    store: &Store,
+    channel: &str,
+    before: Option<&str>,
+) -> Result<RetainedChunk, StoreError> {
+    let rows = store.channel_messages(channel, CHUNK_ROWS, before, None)?;
+    let next_before = if rows.len() < CHUNK_ROWS as usize {
+        None
+    } else {
+        rows.last().map(|row| row.id.clone())
+    };
+    let pending = rows
+        .into_iter()
+        .filter(|row| row.known_view().is_none())
+        .map(|row| row.id)
+        .collect();
+    Ok(RetainedChunk {
+        pending,
+        next_before,
+    })
+}
+
+/// The newest pending row older than `before`; `None` when exhausted or cancelled.
+async fn next_pending(
+    cache: &dyn RefetchCache,
+    channel: &str,
+    before: Option<&str>,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, StoreError> {
+    let mut cursor = before.map(str::to_owned);
+    while !cancel.is_cancelled() {
+        let chunk = cache.chunk(channel, cursor.as_deref()).await?;
+        if let Some(id) = chunk.pending.into_iter().next() {
+            return Ok(Some(id));
+        }
+        match chunk.next_before {
+            Some(next) => cursor = Some(next),
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Rows of `channel` still requiring refetch; `None` when cancelled mid-count.
+async fn count_remaining(
+    cache: &dyn RefetchCache,
+    channel: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<u64>, StoreError> {
+    let mut cursor = None;
+    let mut count = 0;
+    while !cancel.is_cancelled() {
+        let chunk = cache.chunk(channel, cursor.as_deref()).await?;
+        count += chunk.pending.len() as u64;
+        match chunk.next_before {
+            Some(next) => cursor = Some(next),
+            None => return Ok(Some(count)),
+        }
+    }
+    Ok(None)
+}
+
+fn cache_failure(channel: &str, error: &StoreError) -> Value {
     json!({"channel_id": channel, "error": {
         "error_source": "cache", "code": error.code(), "message": error.to_string(),
         "operation": "metadata_refetch", "retryable": error.retryable()
@@ -137,8 +183,11 @@ fn cache_failure(channel: &str, error: StoreError) -> Value {
 
 /// Attempts each selected pending row once; refreshed rows persist as the resume state.
 ///
-/// Cancellation is checked before every attempt and races the in-flight lookup; a cancelled
-/// run reports `cancelled` with its continuation cursors and skips the remaining-row count.
+/// Cancellation is checked before every attempt and every cache chunk and races the
+/// in-flight lookup; a cancelled run reports `cancelled` with its continuation cursors
+/// and skips the remaining-row count. A retryable cache failure (busy cache, expired
+/// budget) pauses the run; any other cache failure fails it. A row whose save fails
+/// keeps its cursor, so resuming retries it.
 pub(crate) async fn run_refetch(
     cache: &dyn RefetchCache,
     lookup: &dyn MessageLookup,
@@ -161,7 +210,7 @@ pub(crate) async fn run_refetch(
         failures: Vec::new(),
     };
     progress.record(&report);
-    let mut cache_failed = false;
+    let mut cache_failed: Option<StoreError> = None;
     for channel in channels {
         let failures_before = report.failures.len();
         let mut channel_exhausted = false;
@@ -170,86 +219,89 @@ pub(crate) async fn run_refetch(
             if cancel.is_cancelled() {
                 break;
             }
-            match cache.withheld(channel) {
+            match cache.withheld(channel).await {
                 Ok(false) => {}
                 Ok(true) => {
                     report.failures.push(json!({"channel_id":channel,"error":{"code":"execution_withheld","layer":"orchestration_approval","retryable":false,"http_status":null,"discord_code":null}}));
                     break;
                 }
                 Err(error) => {
-                    report.failures.push(cache_failure(channel, error));
-                    cache_failed = true;
+                    report.failures.push(cache_failure(channel, &error));
+                    cache_failed = Some(error);
                     break;
                 }
             }
-            let pending = match cache.pending(channel, before.as_deref(), 1) {
+            let pending = match next_pending(cache, channel, before.as_deref(), cancel).await {
                 Ok(pending) => pending,
                 Err(error) => {
-                    report.failures.push(cache_failure(channel, error));
-                    cache_failed = true;
+                    report.failures.push(cache_failure(channel, &error));
+                    cache_failed = Some(error);
                     break;
                 }
             };
-            let Some(id) = pending.into_iter().next() else {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Some(id) = pending else {
                 channel_exhausted = true;
                 break;
             };
             let Some(outcome) = cancel.run(lookup.lookup(channel, &id)).await else {
                 break;
             };
-            before = Some(id.clone());
-            report
-                .next_refetch_before
-                .insert(channel.clone(), id.clone());
             report.attempted += 1;
             match outcome {
-                Ok(located) => match cache.save(&located.message) {
+                Ok(located) => match cache.save(&located.message).await {
                     Ok(()) => report.refetched += 1,
                     Err(error) => {
-                        report.failures.push(cache_failure(channel, error));
-                        cache_failed = true;
+                        report.failures.push(cache_failure(channel, &error));
+                        cache_failed = Some(error);
                         break;
                     }
                 },
                 Err(error) => report.failures.push(json!({"channel_id": channel, "message_id": id, "error": error.error_payload()})),
             }
+            before = Some(id.clone());
+            report.next_refetch_before.insert(channel.clone(), id);
             progress.record(&report);
         }
         if channel_exhausted && report.failures.len() == failures_before {
             report.channels_done += 1;
         }
-        if cache_failed || cancel.is_cancelled() {
+        if cache_failed.is_some() || cancel.is_cancelled() {
             break;
         }
     }
-    if cancel.is_cancelled() && !cache_failed {
+    if cancel.is_cancelled() && cache_failed.is_none() {
         report.status = "cancelled";
         progress.record(&report);
         return report;
     }
     let mut remaining = 0;
-    for channel in channels {
-        if cancel.is_cancelled() {
-            report.remaining_channels.clear();
-            report.status = "cancelled";
-            progress.record(&report);
-            return report;
-        }
-        match cache.remaining(channel) {
-            Ok(count) => {
-                remaining += count;
-                report
-                    .remaining_channels
-                    .push(json!({"channel_id": channel, "messages_requiring_refetch": count}));
-            }
-            Err(error) => {
-                report.failures.push(cache_failure(channel, error));
-                cache_failed = true;
-                break;
+    if cache_failed.is_none() {
+        for channel in channels {
+            match count_remaining(cache, channel, cancel).await {
+                Ok(Some(count)) => {
+                    remaining += count;
+                    report
+                        .remaining_channels
+                        .push(json!({"channel_id": channel, "messages_requiring_refetch": count}));
+                }
+                Ok(None) => {
+                    report.remaining_channels.clear();
+                    report.status = "cancelled";
+                    progress.record(&report);
+                    return report;
+                }
+                Err(error) => {
+                    report.failures.push(cache_failure(channel, &error));
+                    cache_failed = Some(error);
+                    break;
+                }
             }
         }
     }
-    if !cache_failed {
+    if cache_failed.is_none() {
         report.remaining = Some(remaining);
         report.channels_done = report
             .remaining_channels
@@ -263,14 +315,12 @@ pub(crate) async fn run_refetch(
             })
             .count();
     }
-    report.status = if cache_failed {
-        "failed"
-    } else if remaining > 0 && report.attempted >= u64::from(max_messages) {
-        "paused"
-    } else if !report.failures.is_empty() || remaining > 0 {
-        "done_with_gaps"
-    } else {
-        "done"
+    report.status = match &cache_failed {
+        Some(error) if error.retryable() => "paused",
+        Some(_) => "failed",
+        None if remaining > 0 && report.attempted >= u64::from(max_messages) => "paused",
+        None if !report.failures.is_empty() || remaining > 0 => "done_with_gaps",
+        None => "done",
     };
     progress.record(&report);
     report
@@ -282,7 +332,7 @@ mod tests {
     use crate::cancellation::CancelSignal;
     use crate::message_lookup::{LocatedMessage, LookupError};
     use async_trait::async_trait;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     fn message(id: &str) -> Message {
         serde_json::from_value(serde_json::json!({
@@ -359,7 +409,7 @@ mod tests {
             store: Arc::clone(&store),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
-        let cache = SqliteRefetchCache::with_execution_policy(store, None);
+        let cache = SqliteRefetchCache::with_execution_policy(JobCache::new(store), None);
         let report = run_refetch(
             &cache,
             &lookup,
@@ -381,7 +431,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sqlite3");
         let store = legacy_store(&path);
-        let cache = SqliteRefetchCache::new(Arc::clone(&store));
+        let cache = SqliteRefetchCache::new(JobCache::new(Arc::clone(&store)));
         let report = run_refetch(
             &cache,
             &Lookup,
@@ -407,7 +457,7 @@ mod tests {
         drop(cache);
         drop(store);
         let store = Arc::new(Store::open(&path).unwrap());
-        let cache = SqliteRefetchCache::new(Arc::clone(&store));
+        let cache = SqliteRefetchCache::new(JobCache::new(Arc::clone(&store)));
         let report = run_refetch(
             &cache,
             &Lookup,
@@ -427,15 +477,13 @@ mod tests {
 
     struct FailingCache;
 
+    #[async_trait]
     impl RefetchCache for FailingCache {
-        fn pending(&self, _: &str, _: Option<&str>, _: u32) -> Result<Vec<String>, StoreError> {
+        async fn chunk(&self, _: &str, _: Option<&str>) -> Result<RetainedChunk, StoreError> {
             Err(StoreError::Schema("missing metadata".into()))
         }
-        fn save(&self, _: &Message) -> Result<(), StoreError> {
+        async fn save(&self, _: &Message) -> Result<(), StoreError> {
             unreachable!()
-        }
-        fn remaining(&self, _: &str) -> Result<u64, StoreError> {
-            Err(StoreError::Schema("missing metadata".into()))
         }
     }
 
@@ -479,7 +527,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sqlite3");
         let store = legacy_store(&path);
-        let cache = SqliteRefetchCache::new(Arc::clone(&store));
+        let cache = SqliteRefetchCache::new(JobCache::new(Arc::clone(&store)));
         let report = run_refetch(
             &cache,
             &MissingLookup,
@@ -506,17 +554,181 @@ mod tests {
         assert_eq!(store.message_count().unwrap(), 2);
     }
 
-    #[test]
-    fn pending_scans_past_known_pages_and_respects_exclusive_cursor() {
+    #[tokio::test]
+    async fn pending_scans_past_known_chunks_and_respects_exclusive_cursor() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sqlite3");
         let store = legacy_store(&path);
         let known: Vec<Message> = (1000..1205).map(|id| message(&id.to_string())).collect();
         store.insert_messages(&known).unwrap();
-        let cache = SqliteRefetchCache::new(store);
-        assert_eq!(cache.pending("200", None, 2).unwrap(), vec!["20", "10"]);
-        assert_eq!(cache.pending("200", Some("20"), 2).unwrap(), vec!["10"]);
-        assert_eq!(cache.remaining("200").unwrap(), 2);
+        let cache = SqliteRefetchCache::new(JobCache::new(store));
+        let first = cache.chunk("200", None).await.unwrap();
+        assert!(first.pending.is_empty());
+        assert!(first.next_before.is_some());
+        let signal = CancelSignal::new();
+        let next = next_pending(&cache, "200", None, &signal).await.unwrap();
+        assert_eq!(next.as_deref(), Some("20"));
+        let next = next_pending(&cache, "200", Some("20"), &signal)
+            .await
+            .unwrap();
+        assert_eq!(next.as_deref(), Some("10"));
+        let next = next_pending(&cache, "200", Some("10"), &signal)
+            .await
+            .unwrap();
+        assert_eq!(next, None);
+        assert_eq!(
+            count_remaining(&cache, "200", &signal).await.unwrap(),
+            Some(2)
+        );
+    }
+
+    /// Endless known chunks; cancels its signal on the chunk numbered `cancel_at`.
+    struct EndlessChunks {
+        signal: CancelSignal,
+        cancel_at: usize,
+        calls: std::sync::atomic::AtomicUsize,
+        pending_first: bool,
+    }
+
+    #[async_trait]
+    impl RefetchCache for EndlessChunks {
+        async fn chunk(&self, _: &str, _: Option<&str>) -> Result<RetainedChunk, StoreError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == self.cancel_at {
+                self.signal.cancel();
+            }
+            Ok(RetainedChunk {
+                pending: if self.pending_first && call == 0 {
+                    vec!["20".into()]
+                } else {
+                    vec![]
+                },
+                next_before: Some("1".into()),
+            })
+        }
+        async fn save(&self, _: &Message) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_checked_between_chunks_of_a_long_scan() {
+        for pending_first in [false, true] {
+            let signal = CancelSignal::new();
+            let cache = EndlessChunks {
+                signal: signal.clone(),
+                cancel_at: 3,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                pending_first,
+            };
+            let report = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                run_refetch(
+                    &cache,
+                    &Lookup,
+                    &Progress::default(),
+                    &["200".into()],
+                    1,
+                    &HashMap::new(),
+                    &signal,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.status, "cancelled");
+            assert_eq!(report.remaining, None);
+            assert_eq!(cache.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        }
+    }
+
+    struct BusySave;
+
+    #[async_trait]
+    impl RefetchCache for BusySave {
+        async fn chunk(&self, _: &str, before: Option<&str>) -> Result<RetainedChunk, StoreError> {
+            Ok(RetainedChunk {
+                pending: if before.is_none() {
+                    vec!["20".into(), "10".into()]
+                } else {
+                    vec![]
+                },
+                next_before: None,
+            })
+        }
+        async fn save(&self, _: &Message) -> Result<(), StoreError> {
+            Err(StoreError::Busy)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_save_pauses_without_advancing_the_cursor() {
+        let report = run_refetch(
+            &BusySave,
+            &Lookup,
+            &Progress::default(),
+            &["200".into()],
+            10,
+            &HashMap::new(),
+            &CancelSignal::new(),
+        )
+        .await;
+        assert_eq!(report.status, "paused");
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.refetched, 0);
+        assert!(report.next_refetch_before.is_empty());
+        assert_eq!(report.failures[0]["error"]["code"], "CACHE_BUSY");
+        assert_eq!(report.failures[0]["error"]["retryable"], true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn contended_cache_pauses_refetch_without_stalling_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = legacy_store(&dir.path().join("busy.sqlite3"));
+        let readers = (
+            store.lease_reader_for_test().unwrap(),
+            store.lease_reader_for_test().unwrap(),
+        );
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        };
+        let cache = SqliteRefetchCache::with_execution_policy(
+            JobCache::with_budgets(
+                Arc::clone(&store),
+                crate::job_cache::JobCacheBudgets {
+                    read: std::time::Duration::from_millis(150),
+                    write: std::time::Duration::from_millis(150),
+                },
+            ),
+            Some("9".into()),
+        );
+        let started = std::time::Instant::now();
+        let report = run_refetch(
+            &cache,
+            &Lookup,
+            &Progress::default(),
+            &["200".into()],
+            10,
+            &HashMap::new(),
+            &CancelSignal::new(),
+        )
+        .await;
+        ticker.abort();
+        assert_eq!(report.status, "paused");
+        assert_eq!(report.attempted, 0);
+        assert_eq!(report.failures[0]["error"]["retryable"], true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::Relaxed) >= 5,
+            "runtime stalled"
+        );
+        drop(readers);
     }
 
     struct NewestUnavailable;
@@ -541,7 +753,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sqlite3");
         let store = legacy_store(&path);
-        let cache = SqliteRefetchCache::new(Arc::clone(&store));
+        let cache = SqliteRefetchCache::new(JobCache::new(Arc::clone(&store)));
         let first = run_refetch(
             &cache,
             &NewestUnavailable,
@@ -605,7 +817,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let store = legacy_store(&dir.path().join("cancel.sqlite3"));
-        let cache = SqliteRefetchCache::new(Arc::clone(&store));
+        let cache = SqliteRefetchCache::new(JobCache::new(Arc::clone(&store)));
         let signal = CancelSignal::new();
         let progress = Progress::default();
         let report = tokio::time::timeout(

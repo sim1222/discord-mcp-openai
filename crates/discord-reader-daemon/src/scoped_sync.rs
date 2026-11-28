@@ -12,6 +12,7 @@ use discord_store::{Store, StoreError};
 use serde_json::{json, Value};
 
 use crate::cancellation::CancelSignal;
+use crate::job_cache::JobCache;
 use crate::message_lookup::DiscordMessageLookup;
 use crate::metadata_refetch::{run_refetch, RefetchProgress, RefetchReport, SqliteRefetchCache};
 
@@ -132,7 +133,8 @@ pub(crate) fn select_targets(
     })
 }
 
-/// Lifecycle of a scoped job; `paused` is a bounded refetch that stopped at its attempt budget.
+/// Lifecycle of a scoped job; `paused` is a bounded refetch that stopped at its attempt
+/// budget, or a job stopped by a retryable cache failure (busy cache, expired budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobStatus {
     Queued,
@@ -390,10 +392,10 @@ pub(crate) struct ScopedSyncPlan {
     pub(crate) refetch_before: HashMap<String, String>,
 }
 
-/// Run an admitted job to a terminal state.
+/// Run an admitted job to a terminal state; its cache work stays off the async runtime.
 pub(crate) async fn run_scoped_sync(
     client: SharedDiscordClient,
-    store: Arc<Store>,
+    cache: JobCache,
     plan: ScopedSyncPlan,
     job: JobHandle,
 ) {
@@ -406,9 +408,9 @@ pub(crate) async fn run_scoped_sync(
         "scoped sync started"
     );
     let status = if plan.scope == SyncScope::Refetch {
-        refetch(client, store, &plan, &job).await
+        refetch(client, cache, &plan, &job).await
     } else {
-        crawl_recent(&client, &store, &plan, &job).await
+        crawl_recent(&client, &cache, &plan, &job).await
     };
     let job_id = job.job_id().to_owned();
     let (done, failed) = {
@@ -452,11 +454,11 @@ impl RefetchProgress for RefetchJobProgress<'_> {
 
 async fn refetch(
     client: SharedDiscordClient,
-    store: Arc<Store>,
+    cache: JobCache,
     plan: &ScopedSyncPlan,
     job: &JobHandle,
 ) -> JobStatus {
-    let cache = SqliteRefetchCache::with_execution_policy(store, plan.execution_user.clone());
+    let cache = SqliteRefetchCache::with_execution_policy(cache, plan.execution_user.clone());
     let lookup = DiscordMessageLookup::background(client);
     let report = run_refetch(
         &cache,
@@ -498,29 +500,39 @@ impl ProgressLog<'_> {
     }
 }
 
-fn execution_withheld(store: &Store, user: Option<&str>, channel: &str) -> Result<(), Value> {
-    let policy = match user {
-        Some(user) => store
-            .target_sync_withheld(user, channel)
-            .and_then(|withheld| {
-                Ok(withheld
-                    || (store.has_execution_restrictions()?
-                        && !store.target_execution_scope_known(user, channel)?))
-            }),
-        None => store.has_execution_restrictions(),
-    };
+fn cache_error(error: &StoreError) -> Value {
+    json!({"error_source":"cache","code":error.code(),"operation":"start_sync","retryable":error.retryable()})
+}
+
+/// A busy cache or expired cache budget stops the crawl instead of failing every remaining target.
+fn pauses_crawl(error: &Value) -> bool {
+    error["error_source"] == "cache" && error["retryable"] == true
+}
+
+async fn execution_withheld(
+    cache: &JobCache,
+    user: Option<&str>,
+    channel: &str,
+) -> Result<(), Value> {
+    let (user, channel) = (user.map(str::to_owned), channel.to_owned());
+    let policy = cache
+        .read(move |store| match user {
+            Some(user) => Ok(store.target_sync_withheld(&user, &channel)?
+                || (store.has_execution_restrictions()?
+                    && !store.target_execution_scope_known(&user, &channel)?)),
+            None => store.has_execution_restrictions(),
+        })
+        .await;
     match policy {
         Ok(false) => Ok(()),
         Ok(true) => Err(
             json!({"code":"execution_withheld","retryable":false,"http_status":null,"discord_code":null}),
         ),
-        Err(error) => {
-            Err(json!({"code":error.code(),"error_source":"cache","retryable":error.retryable()}))
-        }
+        Err(error) => Err(cache_error(&error)),
     }
 }
 
-fn save_recent_page(store: &Store, channel: &str, page: Value) -> Result<(), Value> {
+async fn save_recent_page(cache: &JobCache, channel: &str, page: Value) -> Result<(), Value> {
     let messages = serde_json::from_value::<Vec<Message>>(page).map_err(|_| {
         json!({"error_source":"daemon","code":"INVALID_PAYLOAD","operation":"start_sync","retryable":false})
     })?;
@@ -528,28 +540,32 @@ fn save_recent_page(store: &Store, channel: &str, page: Value) -> Result<(), Val
     let min = messages
         .iter()
         .map(|m| &m.id)
-        .min_by_key(|id| snowflake(id));
+        .min_by_key(|id| snowflake(id))
+        .cloned();
     let max = messages
         .iter()
         .map(|m| &m.id)
-        .max_by_key(|id| snowflake(id));
-    store
-        .save_body_page(
-            channel,
-            &messages,
-            min.map(String::as_str).zip(max.map(String::as_str)),
-            &discord_store::sqlite::now_iso(),
-            false,
-        )
-        .map_err(|error| {
-            json!({"error_source":"cache","code":error.code(),"operation":"start_sync","retryable":error.retryable()})
+        .max_by_key(|id| snowflake(id))
+        .cloned();
+    let channel = channel.to_owned();
+    cache
+        .write(move |store| {
+            store.save_body_page(
+                &channel,
+                &messages,
+                min.as_deref().zip(max.as_deref()),
+                &discord_store::sqlite::now_iso(),
+                false,
+            )
         })
+        .await
+        .map_err(|error| cache_error(&error))
 }
 
 /// Fetch the latest page of each target; policy is rechecked before every request.
 async fn crawl_recent(
     client: &SharedDiscordClient,
-    store: &Store,
+    cache: &JobCache,
     plan: &ScopedSyncPlan,
     job: &JobHandle,
 ) -> JobStatus {
@@ -562,35 +578,41 @@ async fn crawl_recent(
     };
     let mut done = 0u64;
     let mut failed = 0usize;
+    let mut paused = false;
     for (index, channel_id) in plan.targets.iter().enumerate() {
         if job.signal().is_cancelled() {
             break;
         }
-        let outcome = match execution_withheld(store, plan.execution_user.as_deref(), channel_id) {
-            Err(error) => Err(error),
-            Ok(()) => {
-                let request = DiscordRequest::GetMessages {
-                    channel_id: channel_id.clone(),
-                    limit: 50,
-                    before: None,
-                    after: None,
-                    around: None,
-                };
-                let Some(response) = job
-                    .signal()
-                    .run(client.execute_for_background(&request))
-                    .await
-                else {
-                    break;
-                };
-                response
-                    .map_err(|api| json!(api))
-                    .and_then(|page| save_recent_page(store, channel_id, page))
-            }
-        };
-        match outcome {
+        let outcome =
+            match execution_withheld(cache, plan.execution_user.as_deref(), channel_id).await {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    let request = DiscordRequest::GetMessages {
+                        channel_id: channel_id.clone(),
+                        limit: 50,
+                        before: None,
+                        after: None,
+                        around: None,
+                    };
+                    let Some(response) = job
+                        .signal()
+                        .run(client.execute_for_background(&request))
+                        .await
+                    else {
+                        break;
+                    };
+                    match response {
+                        Ok(page) => save_recent_page(cache, channel_id, page).await,
+                        Err(api) => Err(json!(api)),
+                    }
+                }
+            };
+        match &outcome {
             Ok(()) => done += 1,
-            Err(_) => failed += 1,
+            Err(error) => {
+                failed += 1;
+                paused = pauses_crawl(error);
+            }
         }
         let processed = index + 1;
         job.update(|progress| {
@@ -603,9 +625,14 @@ async fn crawl_recent(
             }
         });
         log.observe(processed, failed);
+        if paused {
+            break;
+        }
     }
     if job.signal().is_cancelled() {
         JobStatus::Cancelled
+    } else if paused {
+        JobStatus::Paused
     } else if failed == 0 {
         JobStatus::Done
     } else {
@@ -686,6 +713,68 @@ mod tests {
         let last = format!("sync-{}", RETAINED_FINISHED_JOBS + 4);
         assert!(jobs.progress(&last).is_some());
         assert!(jobs.lock().jobs.len() <= RETAINED_FINISHED_JOBS);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn contended_cache_pauses_crawl_without_stalling_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("cache.sqlite3")).unwrap());
+        let readers = (
+            store.lease_reader_for_test().unwrap(),
+            store.lease_reader_for_test().unwrap(),
+        );
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        };
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            "http://127.0.0.1:9".into(),
+            1,
+        )
+        .unwrap();
+        let jobs = ScopedSyncJobs::new();
+        let job = jobs
+            .admit("sync-1", json!({"channels_failed": []}))
+            .unwrap();
+        let cache = JobCache::with_budgets(
+            Arc::clone(&store),
+            crate::job_cache::JobCacheBudgets {
+                read: Duration::from_millis(150),
+                write: Duration::from_millis(150),
+            },
+        );
+        let plan = ScopedSyncPlan {
+            scope: SyncScope::All,
+            targets: vec!["1".into(), "2".into(), "3".into()],
+            execution_user: Some("9".into()),
+            max_messages: 100,
+            refetch_before: HashMap::new(),
+        };
+        let started = Instant::now();
+        run_scoped_sync(Arc::new(client), cache, plan, job).await;
+        ticker.abort();
+        let progress = jobs.progress("sync-1").unwrap();
+        assert_eq!(progress["status"], "paused");
+        assert_eq!(progress["channels_remaining"], 2);
+        let failures = progress["channels_failed"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["error"]["error_source"], "cache");
+        assert_eq!(failures[0]["error"]["retryable"], true);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::Relaxed) >= 5,
+            "runtime stalled"
+        );
+        assert!(jobs.active_job().is_none());
+        drop(readers);
     }
 
     #[test]
