@@ -627,4 +627,48 @@ mod tests {
             .count();
         assert_eq!(backups, 1);
     }
+
+    #[test]
+    fn a_cancelled_walk_is_interrupted_and_returns_its_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("cache.sqlite3")).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(id,channel_id,guild_id,author_id,timestamp,content)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200000)
+             SELECT CAST(1000000+i AS TEXT),'20','66','9','2026-10-30T00:00:00Z','x' FROM n;
+             INSERT INTO account_exclusions(account_user_id,id_kind,id,created_at)
+             VALUES('7','guild','66','2026-01-01');",
+            )
+            .unwrap();
+        let request = RecentMessageQuery {
+            max_visited: MAX_VISITED,
+            ..query()
+        };
+        let started = std::time::Instant::now();
+        store.recent_candidates(&request).unwrap();
+        let full = started.elapsed();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bounded = store.bounded(
+            crate::sqlite::AccessLimit::default().cancelled_by(std::sync::Arc::clone(&flag)),
+        );
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let error = bounded.recent_candidates(&request).unwrap_err();
+        assert_eq!(error.code(), "CACHE_DEADLINE_EXCEEDED");
+        assert!(
+            started.elapsed() < full / 2,
+            "{:?} vs {full:?}",
+            started.elapsed()
+        );
+        cancel.join().unwrap();
+        let _first = store.try_reader().unwrap();
+        let _second = store.try_reader().unwrap();
+    }
 }

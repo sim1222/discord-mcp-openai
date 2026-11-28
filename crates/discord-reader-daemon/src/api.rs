@@ -119,6 +119,9 @@ fn inbox_scan_error(error: crate::inbox_scan::ScanError) -> RpcError {
     }
 }
 
+/// Wall clock of one `list_recent_mentions` page.
+const RECENT_MENTIONS_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn recent_mentions_timeout() -> RpcError {
     RpcError::structured(
         -32005,
@@ -534,13 +537,24 @@ impl DaemonApi {
     }
 
     /// Reject a channel known to belong to another guild; report whether it is known to match.
-    fn ensure_inbox_scope(&self, params: &InboxFilter) -> Result<bool, RpcError> {
+    async fn ensure_inbox_scope(
+        &self,
+        params: &InboxFilter,
+        budget: std::time::Duration,
+    ) -> Result<bool, RpcError> {
         let (Some(channel_id), Some(wanted)) =
-            (params.channel_id.as_deref(), params.guild_id.as_deref())
+            (params.channel_id.clone(), params.guild_id.as_deref())
         else {
             return Ok(false);
         };
-        let association = self.store.channel_guild(channel_id).map_err(store_error)?;
+        let association = {
+            let channel_id = channel_id.clone();
+            cache_task::run(&self.store, budget, move |store| {
+                store.channel_guild(&channel_id)
+            })
+            .await
+            .map_err(store_error)?
+        };
         if association != discord_store::sqlite::ChannelGuild::Unknown
             && association.id() != Some(wanted)
         {
@@ -564,18 +578,34 @@ impl DaemonApi {
         params: &InboxFilter,
         budget: std::time::Duration,
     ) -> Result<crate::inbox_scan::RefreshReport, RpcError> {
+        let end = tokio::time::Instant::now() + budget;
+        let mut report = crate::inbox_scan::RefreshReport::default();
         let channels = match (params.channel_id.as_deref(), params.guild_id.as_deref()) {
             (Some(channel), _) => vec![channel.to_owned()],
-            (None, Some(guild)) => self
-                .store
-                .inbox_guild_channels(me_id, guild, INBOX_REFRESH_CHANNELS)
-                .map_err(store_error)?,
+            (None, Some(guild)) => {
+                let (me_id, owned_guild) = (me_id.to_owned(), guild.to_owned());
+                let listed = cache_task::run(&self.store, budget, move |store| {
+                    store.inbox_guild_channels(&me_id, &owned_guild, INBOX_REFRESH_CHANNELS)
+                })
+                .await;
+                match listed {
+                    Ok(channels) => channels,
+                    // A busy cache only costs the refresh; the cached scan still runs.
+                    Err(error) if error.retryable() => {
+                        report.failures.push(json!({
+                            "guild_id": guild, "channel_id": null,
+                            "reason": "refresh_targets_unavailable", "attempted": false,
+                            "rpc_code": null, "error": {"code": error.code()},
+                        }));
+                        return Ok(report);
+                    }
+                    Err(error) => return Err(store_error(error)),
+                }
+            }
             (None, None) => return Err(RpcError::invalid_params(
                 "refresh=true requires channel_id or guild_id; omit refresh for a cache-only scan",
             )),
         };
-        let mut report = crate::inbox_scan::RefreshReport::default();
-        let end = tokio::time::Instant::now() + budget;
         let exhausted = |channel: String, attempted: bool| {
             json!({
                 "channel_id": channel, "reason": "refresh_budget_exhausted",
@@ -603,12 +633,58 @@ impl DaemonApi {
         Ok(report)
     }
 
+    /// One `list_recent_mentions` page whose cache read is interrupted, and its connection
+    /// returned, once `budget` elapses.
+    async fn recent_mentions_within(
+        &self,
+        user: String,
+        params: crate::recent_mentions::Request,
+        budget: std::time::Duration,
+    ) -> Result<Value, RpcError> {
+        use crate::recent_mentions::Error;
+        let result = cache_task::run(&self.store, budget, move |store| {
+            Ok(crate::recent_mentions::page(store, &user, params))
+        })
+        .await
+        .map_err(Error::Cache)
+        .and_then(|page| page);
+        result.map_err(|error| match error {
+            Error::InvalidParams(message) => RpcError::invalid_params(message),
+            Error::Cache(discord_store::StoreError::DeadlineExceeded) | Error::DeadlineExceeded => {
+                recent_mentions_timeout()
+            }
+            Error::Cache(error) => store_error(error),
+            _ => RpcError::internal("recent mention cache response could not be rendered"),
+        })
+    }
+
     /// Shared implementation for `list_mentions` / `list_replies`.
     async fn inbox_scan(
         &self,
         params: &InboxFilter,
         replies_only: bool,
     ) -> Result<Value, RpcError> {
+        self.inbox_scan_within(
+            params,
+            replies_only,
+            crate::inbox_scan::RequestBudget::default(),
+        )
+        .await
+    }
+
+    /// One inbox request under one absolute deadline shared by identity resolution, refresh,
+    /// the cached scan, coverage, enrichment and the snapshot write. All cache work runs on
+    /// the blocking pool and stops when the request is dropped.
+    async fn inbox_scan_within(
+        &self,
+        params: &InboxFilter,
+        replies_only: bool,
+        budget: crate::inbox_scan::RequestBudget,
+    ) -> Result<Value, RpcError> {
+        let started = std::time::Instant::now();
+        let deadline = started + budget.total;
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let list_start = deadline.checked_sub(budget.list_reserve).unwrap_or(started);
         crate::inbox_scan::InboxWindow::from_filter(params).map_err(inbox_scan_error)?;
         if params.refresh && params.next_cursor.is_some() {
             return Err(RpcError::invalid_params(
@@ -616,7 +692,21 @@ impl DaemonApi {
             ));
         }
         let me_id = if params.refresh {
-            self.me_user_id().await?
+            let identity = self.me_user_id();
+            tokio::time::timeout_at(tokio::time::Instant::from_std(list_start), identity)
+                .await
+                .map_err(|_| {
+                    let operation = if replies_only {
+                        "list_replies"
+                    } else {
+                        "list_mentions"
+                    };
+                    RpcError::deadline_exceeded(
+                        operation,
+                        started.elapsed(),
+                        list_start.duration_since(started),
+                    )
+                })??
         } else {
             self.me_id
                 .lock()
@@ -624,22 +714,29 @@ impl DaemonApi {
                 .clone()
                 .ok_or_else(identity_not_initialized)?
         };
-        let store = Arc::clone(&self.store);
         if let Some(cursor) = params.next_cursor.clone() {
             let params = params.clone();
-            return tokio::task::spawn_blocking(move || {
-                crate::inbox_scan::resume(&store, &me_id, &params, replies_only, &cursor)
+            let budget = cache_task::INTERACTIVE_BUDGET.min(remaining());
+            return cache_task::run(&self.store, budget, move |store| {
+                Ok(crate::inbox_scan::resume(
+                    store,
+                    &me_id,
+                    &params,
+                    replies_only,
+                    &cursor,
+                ))
             })
             .await
-            .map_err(|_| RpcError::internal("inbox snapshot task failed"))?
+            .map_err(store_error)?
             .map_err(inbox_scan_error);
         }
-        let channel_guild_confirmed = self.ensure_inbox_scope(params)?;
+        let channel_guild_confirmed = self
+            .ensure_inbox_scope(params, cache_task::INTERACTIVE_BUDGET.min(remaining()))
+            .await?;
         let refresh = if params.refresh {
-            Some(
-                self.refresh_inbox_channels(&me_id, params, INBOX_REFRESH_BUDGET)
-                    .await?,
-            )
+            let budget = INBOX_REFRESH_BUDGET
+                .min(list_start.saturating_duration_since(std::time::Instant::now()));
+            Some(self.refresh_inbox_channels(&me_id, params, budget).await?)
         } else {
             None
         };
@@ -649,12 +746,14 @@ impl DaemonApi {
             replies_only,
             channel_guild_confirmed,
             refresh,
+            deadline,
         };
-        tokio::task::spawn_blocking(move || {
-            crate::inbox_scan::list(&store, &request, &crate::inbox_scan::Budgets::default())
+        let scan = budget.scan;
+        cache_task::run(&self.store, remaining(), move |store| {
+            Ok(crate::inbox_scan::list(store, &request, &scan))
         })
         .await
-        .map_err(|_| RpcError::internal("inbox scan task failed"))?
+        .map_err(store_error)?
         .map_err(inbox_scan_error)
     }
 }
@@ -1635,21 +1734,8 @@ impl ReaderApi for DaemonApi {
             .expect("me_id lock")
             .clone()
             .ok_or_else(identity_not_initialized)?;
-        let store = Arc::clone(&self.store);
-        let work = tokio::task::spawn_blocking(move || {
-            crate::recent_mentions::page(store.as_ref(), &user, params)
-        });
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), work)
+        self.recent_mentions_within(user, params, RECENT_MENTIONS_BUDGET)
             .await
-            .map_err(|_| recent_mentions_timeout())?
-            .map_err(|_| RpcError::internal("recent mention cache task failed"))?;
-        use crate::recent_mentions::Error;
-        result.map_err(|error| match error {
-            Error::InvalidParams(message) => RpcError::invalid_params(message),
-            Error::Cache(error) => store_error(error),
-            Error::DeadlineExceeded => recent_mentions_timeout(),
-            _ => RpcError::internal("recent mention cache response could not be rendered"),
-        })
     }
 
     async fn list_replies(&self, params: InboxFilter) -> Result<Value, RpcError> {
@@ -2019,6 +2105,8 @@ fn snowflake_key(id: &str) -> u64 {
 mod contention_tests;
 #[cfg(test)]
 mod fallback_tests;
+#[cfg(test)]
+mod inbox_deadline_tests;
 
 #[cfg(test)]
 mod tests {
