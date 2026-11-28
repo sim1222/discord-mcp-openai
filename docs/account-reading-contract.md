@@ -453,10 +453,28 @@ budget before fetching. Withheld candidates are reported separately.
 
 One absolute execution deadline covers discovery and body retrieval. An expired
 budget produces `paused`, with no further HTTP reservation or cursor advancement.
-Synchronous SQLite work cannot be preempted by Tokio's timeout and may finish
-beyond the deadline; the next check stops retrieval and preserves incomplete
-coverage. Candidate listing still loads the retained fair queue, rather than
-claiming that all account-wide preprocessing has constant cost.
+Candidate listing still loads the retained fair queue, rather than claiming that
+all account-wide preprocessing has constant cost.
+
+Background jobs (account sync, scoped `start_sync` crawls and refetches) never run
+SQLite work on async worker threads. Every cache call runs on the blocking pool
+under its own budget: 5 seconds for reads (policy checks, cursors, job state, one
+bounded chunk of retained rows) and 10 seconds for persisting one page, discovery
+checkpoint or job record; ranking uses the round's remaining time. A contended
+cache therefore delays only the job, never pings or other requests' deadline
+timers. When a budget expires (`CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`, both
+`retryable: true`) or the round deadline drops in-flight cache work, the work is
+cancelled and nothing past it commits:
+
+- An account job stops with `paused` and the retryable cache error in
+  `progress.error`; the active target records the same retryable failure. A page
+  whose persistence failed leaves its target checkpoint, cursors and messages
+  unchanged, and a discovery checkpoint is only advanced by a successful save.
+  Non-retryable cache errors still produce `failed`.
+- A scoped crawl records the retryable failure for the current channel, stops,
+  and settles `paused` with the remaining channels in `channels_remaining`.
+- A refetch settles `paused`; a row whose save failed keeps its
+  `next_refetch_before` cursor, so resuming retries it.
 
 
 ### Scoped sync jobs (`start_sync`)
@@ -491,11 +509,12 @@ target selection (a failed preparation releases it without leaving a job). A sec
 `start_account_sync`, which keeps its own single-job lock.
 
 Scoped job states: `queued` → `running` → `done` | `done_with_gaps` | `paused`
-(refetch attempt budget reached) | `failed` | `cancelled`; `cancelling` is shown
+(refetch attempt budget reached, or a retryable cache failure) | `failed` | `cancelled`; `cancelling` is shown
 between a cancel request and the worker stopping. `cancel_sync` on a non-terminal
 scoped job returns `cancel_requested: true` and `status: "cancelling"`. Cancellation
-is checked before every channel (or refetch attempt) and raced against the
-in-flight Discord GET, which is abandoned; the abandoned channel is neither counted
+is checked before every channel (or refetch attempt, and between the bounded
+200-row cache chunks a refetch scans to find pending rows and count the remainder)
+and raced against the in-flight Discord GET, which is abandoned; the abandoned channel is neither counted
 done nor failed and gets no checkpoint. The final status is `cancelled`, and the
 progress so far (`channels_done`, `channels_failed`, `channels_remaining`, refetch
 cursors) is retained. A refetch cancelled mid-run reports `remaining: null` instead
