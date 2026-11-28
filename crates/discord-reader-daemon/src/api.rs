@@ -4,7 +4,6 @@
 //! allowlisted `GET` requests of [`DiscordRequest`]. Fetched data is written
 //! to the SQLite cache; search reads the cache first.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use discord_api::{ApiError, DiscordRequest, ErrorSource, SharedDiscordClient};
 use discord_store::{SearchQuery, Store};
 use serde_json::{json, Value};
 
+use crate::account_jobs::{AccountJobs, LocalAccountJob};
 use crate::cache_task;
 use crate::cache_write::{CacheWrite, CacheWriteTally};
 use crate::cached_reads::{
@@ -42,8 +42,8 @@ pub struct DaemonApi {
     store: Arc<Store>,
     /// Memoized current user id (`GetCurrentUser`), fetched once per process.
     me_id: Mutex<Option<String>>,
-    /// Markers for durable account jobs started by this process.
-    jobs: Arc<Mutex<HashMap<String, Value>>>,
+    /// Account jobs started by this process, settled before their durable record.
+    account_jobs: Arc<AccountJobs>,
     /// In-memory registry of scoped `start_sync` jobs.
     scoped_jobs: Arc<ScopedSyncJobs>,
     account_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -227,7 +227,7 @@ impl DaemonApi {
             client,
             store,
             me_id: Mutex::new(None),
-            jobs: Arc::new(Mutex::new(HashMap::new())),
+            account_jobs: AccountJobs::new(),
             scoped_jobs: ScopedSyncJobs::new(),
             account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             observation_lock: tokio::sync::Mutex::new(()),
@@ -1686,17 +1686,12 @@ impl ReaderApi for DaemonApi {
                 Ok(options)
             })
             .await?;
-        self.jobs
-            .lock()
-            .expect("jobs lock")
-            .insert(id.clone(), json!({"durable_account_job":true}));
+        let job = self.account_jobs.start(&id);
         let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
         let client = Arc::clone(&self.client);
-        let task_id = id.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ =
-                crate::account_sync::run_account_sync(client, cache, task_id, user, options).await;
+            let _ = crate::account_sync::run_account_sync(client, cache, job, user, options).await;
         });
         Ok(json!({"job_id":id,"scope":"account","complete":false}))
     }
@@ -1714,6 +1709,11 @@ impl ReaderApi for DaemonApi {
                 )
             }
             CancelOutcome::Unknown => {}
+        }
+        if let Some(LocalAccountJob::Settled(progress)) = self.account_jobs.get(&params.job_id) {
+            return Ok(
+                json!({"job_id":params.job_id,"cancel_requested":false,"status":progress["status"],"reason":"job_already_finished"}),
+            );
         }
         let job = params.job_id.clone();
         let requested = self
@@ -2078,18 +2078,27 @@ impl ReaderApi for DaemonApi {
         if let Some(progress) = self.scoped_jobs.progress(&params.job_id) {
             return Ok(json!({"progress": progress}));
         }
-        let local_account_job = self
-            .jobs
-            .lock()
-            .expect("jobs lock")
-            .get(&params.job_id)
-            .is_some_and(|p| p["durable_account_job"] == true);
+        let local = self.account_jobs.get(&params.job_id);
         let job = params.job_id.clone();
         let saved = self
             .on_cache(cache_task::INTERACTIVE_BUDGET, move |store| {
                 store.account_job(&job).map_err(store_error)
             })
-            .await?;
+            .await;
+        // The worker settles here before its durable record, which may still be pending.
+        if let Some(LocalAccountJob::Settled(settled)) = &local {
+            let durable_settled = matches!(&saved, Ok(Some(job)) if !matches!(job.status.as_str(), "pending" | "running"));
+            if !durable_settled {
+                let mut progress = settled.clone();
+                progress["job_id"] = json!(params.job_id);
+                progress["durable_record"] = json!("pending");
+                progress["restart_resume"] =
+                    json!("start_account_sync uses persisted target checkpoints");
+                return Ok(json!({"progress": progress}));
+            }
+        }
+        let local_account_job = local.is_some();
+        let saved = saved?;
         let progress = saved.map(|job| {
             let mut progress = job.progress;
             progress["job_id"] = json!(job.job_id);
@@ -2382,6 +2391,49 @@ mod tests {
         assert!(store.channel_sync("200").unwrap().is_none());
     }
     #[tokio::test]
+    async fn settled_account_job_is_reported_and_not_cancellable_before_its_durable_record() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, store) = api_for(&mock.base);
+        crate::account_sync::create_account_job(&store, "acct", "9").unwrap();
+        let mut job = api.account_jobs.start("acct");
+        async fn progress(api: &DaemonApi) -> Value {
+            let params = SyncProgressParams {
+                job_id: "acct".into(),
+            };
+            api.get_sync_progress(params).await.unwrap()["progress"].clone()
+        }
+        let running = progress(&api).await;
+        assert_eq!(running["status"], "pending", "{running}");
+        job.settle(json!({"job_id":"acct","status":"paused","error":{"code":"CACHE_BUSY"}}));
+        let settled = progress(&api).await;
+        assert_eq!(settled["status"], "paused", "{settled}");
+        assert_eq!(settled["error"]["code"], "CACHE_BUSY", "{settled}");
+        assert_eq!(settled["durable_record"], "pending", "{settled}");
+        let cancel = api
+            .cancel_sync(SyncProgressParams {
+                job_id: "acct".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cancel["cancel_requested"], false, "{cancel}");
+        assert_eq!(cancel["status"], "paused", "{cancel}");
+        assert_eq!(cancel["reason"], "job_already_finished", "{cancel}");
+        let durable = store.account_job("acct").unwrap().unwrap();
+        assert!(!durable.cancel_requested);
+        let mut recorded = durable;
+        recorded.status = "paused".into();
+        recorded.progress = json!({"status":"paused","synced":3});
+        store.save_account_job(&recorded).unwrap();
+        let durable_view = progress(&api).await;
+        assert_eq!(durable_view["synced"], 3, "{durable_view}");
+        assert!(
+            durable_view.get("durable_record").is_none(),
+            "{durable_view}"
+        );
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn sync_preview_and_invalid_or_insufficient_budget_do_not_touch_network_or_jobs() {
         let mock = spawn_mock(VecDeque::new()).await;
         let (api, _) = api_for(&mock.base);
@@ -2406,7 +2458,7 @@ mod tests {
         ] {
             assert!(api.start_account_sync(params).await.is_err());
         }
-        assert!(api.jobs.lock().unwrap().is_empty());
+        assert!(api.account_jobs.is_empty());
         assert!(mock.requests.lock().unwrap().is_empty());
     }
 
@@ -2665,6 +2717,7 @@ mod tests {
     use crate::rpc::{BeforeParams, ChannelParams, ContextParams, MessageParams, SearchParams};
     use discord_api::types::Role;
     use discord_api::{DiscordClient, Token, TokenKind};
+    use std::collections::HashMap;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

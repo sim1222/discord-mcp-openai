@@ -805,18 +805,7 @@ impl Store {
         after: Option<&str>,
     ) -> Result<Vec<MessageRow>, StoreError> {
         let conn = self.reader()?;
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.timestamp,
-                    m.edited_timestamp, m.content, u.username, u.global_name,
-                    m.message_json, m.fetched_at
-             FROM messages m
-             LEFT JOIN users u ON u.id = m.author_id
-             WHERE m.channel_id = ?1
-               AND (?2 IS NULL OR CAST(m.id AS INTEGER) < CAST(?2 AS INTEGER))
-               AND (?3 IS NULL OR CAST(m.id AS INTEGER) > CAST(?3 AS INTEGER))
-             ORDER BY CAST(m.id AS INTEGER) DESC
-             LIMIT ?4",
-        )?;
+        let mut stmt = conn.prepare(&channel_page_sql(before.is_some(), after.is_some()))?;
         let rows = stmt
             .query_map(params![channel_id, before, after, limit], row_to_message)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1655,6 +1644,28 @@ fn persist_message(
     Ok(())
 }
 /// Merge overlapping or adjacent coverage ranges for one channel.
+/// One channel page newest first; each present bound is a direct range condition
+/// on `messages_channel_idx`, so deep pages seek instead of scanning the channel.
+/// Absent bounds leave `?2`/`?3` unreferenced, which SQLite still accepts as bindings.
+fn channel_page_sql(before: bool, after: bool) -> String {
+    let mut sql = String::from(
+        "SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.timestamp,
+                m.edited_timestamp, m.content, u.username, u.global_name,
+                m.message_json, m.fetched_at
+         FROM messages m
+         LEFT JOIN users u ON u.id = m.author_id
+         WHERE m.channel_id = ?1",
+    );
+    if before {
+        sql.push_str(" AND CAST(m.id AS INTEGER) < CAST(?2 AS INTEGER)");
+    }
+    if after {
+        sql.push_str(" AND CAST(m.id AS INTEGER) > CAST(?3 AS INTEGER)");
+    }
+    sql.push_str(" ORDER BY CAST(m.id AS INTEGER) DESC LIMIT ?4");
+    sql
+}
+
 fn merge_coverage(conn: &rusqlite::Connection, channel_id: &str) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
         "SELECT from_id, to_id FROM coverage
@@ -2568,6 +2579,59 @@ mod tests {
             .unwrap();
         let ids2: Vec<_> = page2.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids2, ["5", "4", "3", "2"]);
+    }
+
+    #[test]
+    fn channel_page_bounds_range_seek_the_snowflake_index() {
+        let store = Store::open_in_memory().unwrap();
+        for id in 1..=500 {
+            let id = id.to_string();
+            store
+                .insert_message(&message(&id, "200", "1", "deep page"))
+                .unwrap();
+            store
+                .insert_message(&message(&format!("9{id}"), "300", "1", "other"))
+                .unwrap();
+        }
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("ANALYZE").unwrap();
+        for (before, after, range) in [
+            (true, false, "<?"),
+            (false, true, ">?"),
+            (true, true, ">? AND"),
+        ] {
+            let sql = channel_page_sql(before, after);
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = statement.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                plan.iter().any(|row| row.starts_with("SEARCH m")
+                    && row.contains("messages_channel_idx")
+                    && row.contains(range)),
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|row| row.starts_with("SCAN m") || row.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+        drop(conn);
+        let deep = store.channel_messages("200", 3, Some("20"), None).unwrap();
+        let ids: Vec<_> = deep.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["19", "18", "17"]);
+        let window = store
+            .channel_messages("200", 10, Some("20"), Some("17"))
+            .unwrap();
+        let ids: Vec<_> = window.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["19", "18"]);
+        let newer = store.channel_messages("200", 2, None, Some("400")).unwrap();
+        let ids: Vec<_> = newer.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["500", "499"]);
     }
 
     #[test]

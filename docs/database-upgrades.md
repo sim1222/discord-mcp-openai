@@ -267,8 +267,15 @@ coverage from isolated observations.
 `remaining_channels`, `next_refetch_before`, and structured `failures` (also
 `channels_failed`).
 Remaining is initially unknown and can be null after a cache failure. States
-are `running`, `done`, `paused` (attempt bound reached with work pending),
-`done_with_gaps` (unavailable rows remain), or `failed` (cache failure).
+are `running`, `done`, `paused` (attempt bound reached with work pending, or a
+retryable cache failure such as `CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`),
+`done_with_gaps` (unavailable rows remain), or `failed` (non-retryable cache
+failure). A retryable cache failure stops the refetch before the next lookup; the
+row whose save or policy check failed keeps its `next_refetch_before` cursor, so
+continuing with the returned map retries that row. The channel's execution policy
+is re-read right before every lookup, and retained rows are scanned in 200-row
+chunks that range-seek the per-channel snowflake index, so deep continuation
+cursors do not rescan newer rows.
 Successful row updates survive restart. Job IDs and live progress are in memory;
 restart requires a new `start_sync` with the same target filters. The durable
 pending rows form the continuation queue, so already refreshed rows are skipped.

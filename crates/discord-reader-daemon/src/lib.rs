@@ -1,6 +1,7 @@
 //! `discord-reader-daemon` library surface (used by tests and by the binary).
 #![recursion_limit = "256"]
 
+pub(crate) mod account_jobs;
 pub(crate) mod account_sync;
 pub mod api;
 pub(crate) mod attention;

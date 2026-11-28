@@ -749,6 +749,7 @@ mod tests {
             crate::job_cache::JobCacheBudgets {
                 read: Duration::from_millis(150),
                 write: Duration::from_millis(150),
+                ..Default::default()
             },
         );
         let plan = ScopedSyncPlan {
