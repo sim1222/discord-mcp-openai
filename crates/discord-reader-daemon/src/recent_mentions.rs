@@ -97,6 +97,7 @@ struct ScanEvidence {
     metadata_unknown: usize,
     classification_unresolved: usize,
     out_of_scope: usize,
+    excluded: usize,
     fetched_min: Option<DateTime<Utc>>,
     fetched_max: Option<DateTime<Utc>>,
 }
@@ -142,6 +143,7 @@ impl InboxPage<'_> {
             "metadata_unknown":self.evidence.metadata_unknown,
             "classification_unresolved":self.evidence.classification_unresolved,
             "out_of_scope":self.evidence.out_of_scope,
+            "excluded":self.evidence.excluded,
             "cache_freshness":"not_live_verified",
             "cache_fetched_at_min":self.evidence.fetched_min.map(|at|at.to_rfc3339()),
             "cache_fetched_at_max":self.evidence.fetched_max.map(|at|at.to_rfc3339()),
@@ -202,6 +204,7 @@ pub(crate) fn page(
     request.validate()?;
     let started = Instant::now();
     let candidates = source.recent_candidates(&RecentMessageQuery {
+        account_user_id: user.to_owned(),
         since_message_id: request.since_message_id.clone(),
         before_message_id: request.before_message_id.clone(),
         guild_id: request.guild_id.clone(),
@@ -236,6 +239,10 @@ pub(crate) fn page(
         let prior_cursor = output.last_consumed.clone();
         output.evidence.consume(candidate);
         output.last_consumed = Some(row.id.clone());
+        if candidate.excluded {
+            output.evidence.excluded += 1;
+            continue;
+        }
         if request
             .guild_id
             .as_ref()
@@ -320,6 +327,7 @@ mod tests {
                 .map(|candidate| RecentMessageCandidate {
                     row: candidate.row.clone(),
                     reply_author_id: candidate.reply_author_id.clone(),
+                    excluded: candidate.excluded,
                 })
                 .collect();
             candidates.sort_by_key(|candidate| {
@@ -361,6 +369,7 @@ mod tests {
                 fetched_at: Some("2026-10-30T00:01:00Z".into()),
             },
             reply_author_id: None,
+            excluded: false,
         }
     }
 
@@ -511,6 +520,22 @@ mod tests {
         assert_eq!(result["classification_unresolved"], 1);
         assert_eq!(result["metadata_unknown"], 1);
         assert_eq!(result["read_state_evaluated"], false);
+    }
+
+    #[test]
+    fn excluded_candidates_are_counted_as_scanned_but_never_returned() {
+        let mut excluded = candidate(3, true);
+        excluded.excluded = true;
+        let result = page(
+            &Cached(vec![excluded, candidate(2, true)]),
+            "7",
+            request(20),
+        )
+        .unwrap();
+        assert_eq!(result["mentions"].as_array().unwrap().len(), 1);
+        assert_eq!(result["mentions"][0]["id"], "2");
+        assert_eq!(result["excluded"], 1);
+        assert_eq!(result["scanned"], 2);
     }
 
     #[test]

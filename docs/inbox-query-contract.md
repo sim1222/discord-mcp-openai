@@ -28,6 +28,11 @@ and connector overhead are additional. Cache-lock contention returns retryable
 `CACHE_BUSY`. These are waiting budgets, not a guarantee that a live Discord
 notification will be available within that time.
 
+Rows whose guild, channel, or (for a cached thread) parent channel is in the
+account's persisted exclusions are consumed as scanned candidates, counted in
+`excluded`, and never returned. They still use the 200-candidate scan budget,
+so a page dominated by excluded rows can be empty with `has_more=true`.
+
 `has_more` means candidates remain, not necessarily matches. Continue with
 `before_message_id = next_before_message_id`, preserving `since_message_id`
 and both scope filters, even after an empty page. A matched candidate rejected
@@ -63,20 +68,39 @@ complete coverage. Cached rows associated with another guild are counted in
 `messages_out_of_scope` and excluded. A cached association provides context,
 not evidence of current membership or permissions.
 
-Without `channel_id`, discovery uses channels known in cached channel records,
-retained messages, and sync state. A guild filter narrows that inventory. It
-does not discover every channel currently visible in Discord, so complete
-guild-wide or account-wide coverage is not claimed.
+Without `channel_id`, the scan walks retained messages newest-first across the
+whole cache (or the guild's rows when `guild_id` is set, by the row's recorded
+guild). It does not discover every channel currently visible in Discord, so
+complete guild-wide or account-wide coverage is not claimed. Rows recorded in
+another guild are not visited by a guild-only scan, so `messages_out_of_scope`
+is only populated for channel+guild scopes.
+
+Persisted account exclusions (guild IDs and channel IDs; a cached thread whose
+parent channel is excluded is excluded too) are applied in SQL. Excluded rows
+inside the window are counted in `checked.messages_excluded`, never classified
+or returned, and add the coverage reason `account_exclusions_applied`. A
+requested `guild_id`/`channel_id` that is itself excluded (or whose cached
+guild/parent is) short-circuits: no rows are read, `checked.scope_excluded=true`
+and coverage carries `scope_excluded`.
 
 `after` and `before` are RFC3339 instants, with timezone offsets and subseconds
 preserved in comparisons. Both boundaries are inclusive. Equal bounds select
 that instant; reversed bounds are invalid parameters. Omitted bounds remain
 open. Invalid cached timestamps fail as cache data errors.
 
-`refresh=true` fetches up to 100 recent messages for each candidate channel
-before scanning retained rows. This is bounded retrieval, not a requested-time
-backfill. Older rows requiring metadata remain pending. Identity and necessary
-guild membership can require GET requests even when `refresh=false`.
+With `refresh=false` (the default) the scan performs no network request at all.
+The account identity must already be cached in the daemon (call `get_me` after
+startup); otherwise the tools return `IDENTITY_NOT_INITIALIZED`.
+
+`refresh=true` requires `channel_id` or `guild_id` (an unscoped refresh is
+`invalid_params`). It fetches up to 100 recent messages for the requested
+channel, or for at most the 10 most recently active non-excluded listed
+channels of the guild, before the cached scan. A failed channel refresh is
+recorded in `checked.refresh_failures` (`channel_id`, `rpc_code`, structured
+`error`) and adds the coverage reason `refresh_failed` instead of aborting the
+scan; successful ones are listed in `checked.refreshed_channels`. Only the
+refresh path may resolve the identity with a live GET. This is bounded
+retrieval, not a requested-time backfill.
 
 ## Classification and paging
 
@@ -87,15 +111,21 @@ An explicitly deleted reference is not an unresolved author lookup, and
 forwarded references are not classified as replies. `list_replies` considers
 only replies. Self-authored messages are not categorically excluded.
 
-Role membership is retrieved for the message's actual guild, falling back to
-retained channel context. Membership is fetched only when needed and reused
-within the scan. Successfully retrieved `roles=[]` is a known empty membership;
-unavailable or malformed membership does not imply that the account has no
+Role membership is never fetched by the scan. It comes only from the persisted
+member observation for the message's actual guild (falling back to retained
+channel context), which `get_member` and account sync record. That observation
+is historical: role hits carry `classification_evidence.role_membership_observed_at`
+and `role_membership_source="member_observation_cache"`. An observed `roles=[]`
+is a known empty membership. A missing observation leaves the message
+unresolved with reason `role_membership_not_cached` (or `role_guild_unknown`
+without any guild association); it does not imply that the account has no
 roles. A confirmed direct or reply hit does not need a role lookup.
+`checked.unresolved_reasons` counts unresolved messages by their final reason
+(`role_membership_not_cached`, `role_guild_unknown`, `reply_target_not_cached`).
 
 Both tools return matches in `mentions`, newest first. `limit` bounds returned
-matches, not rows classified. All retained channel rows are scanned from a
-per-channel cache snapshot. The first call persists an immutable result snapshot.
+matches, not rows classified. The first call persists an immutable result
+snapshot of every match found by the (budgeted) scan.
 `next_cursor` is an opaque snapshot/offset cursor when more matches exist;
 pass it unchanged with the same scope, window and list mode. Continuation rejects
 `refresh=true` and another account. The cursor is not a Discord message ID.
@@ -110,18 +140,63 @@ pass it unchanged with the same scope, window and list mode. Continuation reject
 | `messages_unresolved` | Available metadata whose role/reply classification is uncertain |
 | `messages_scope_unverified` | Rows whose requested guild association cannot be verified |
 | `messages_out_of_scope` | Rows excluded because their observed guild differs |
-| `refetch_channels` | Per-channel unknown metadata counts |
+| `refetch_channels` | Per-channel unknown metadata counts (first 100; `refetch_channels_total` has the full count) |
+| `messages_prefiltered` | Rows proven non-matching in SQL; included in `messages_classified` |
+| `messages_excluded` | Rows withheld by persisted account exclusions; not classified |
+| `rows_examined` / `rows_visited` | Non-excluded rows read / index entries visited, any timestamp |
 
 `channels_scanned` counts channels with available messages classified in the
-window; `channels_skipped` counts those without such messages. Neither is a
-temporal completeness certificate.
-Messages, guild association, and coverage ranges are read in one SQLite read
-transaction per channel, so evidence cannot come from a later cache update
-than the rows classified. Different channels can observe different cache states
-during initial capture; later result pages return the same persisted observations.
-Reply-author cache lookups and role-membership GET requests occur outside that
-target-message transaction. Their observations can be newer than the target
-rows; the scan is not a single snapshot of all classification dependencies.
+window; `channels_skipped` counts coverage-evidence channels without such
+messages. Neither is a temporal completeness certificate.
+Rows are read in bounded batches, each in its own short cache read; coverage
+ranges and member observations are read afterwards. Different batches can
+observe different cache states during initial capture; later result pages
+return the same persisted observations. The scan is not a single snapshot of
+all classification dependencies.
+
+## Bounded scan (revision 5)
+
+The scan walks the v6 recent-message indexes (`messages_recent_idx`,
+`messages_guild_recent_idx`, `messages_channel_recent_idx`) newest-first by
+zero-padded message ID, 1000 index entries per batch, each batch under a short
+store lock inside a blocking worker. Window filtering stays exact: every
+visited row is checked against the RFC3339 bounds in Rust. Snowflake bounds
+only skip rows: the main walk covers IDs whose snowflake time lies inside the
+window, and two residual walks visit rows outside that ID range whose stored
+timestamp may still be inside the window (SQLite `julianday` within one second,
+or an unparseable timestamp; the older residual is located with a conservative
+two-day date prefix on `messages_timestamp_idx`). A row whose timestamp lies in
+the window is therefore never skipped because of an inconsistent ID. `after` is
+not defaulted; an open window walks the whole cache under the budgets below.
+
+A SQL prefilter labels rows before Rust parses JSON. A row reaches the
+classifier only if its metadata contains the account ID as an `"id"` value,
+`"mention_everyone":true`, a `mention_roles` or `reply_to` key, or belongs to a
+cached DM/group DM channel (`list_replies`: only rows with `reply_to`), or if
+its top-level `metadata_state` is not literally `available` (legacy rows
+without the key are parsed). Missing metadata, or metadata over 256 KiB, counts
+as `messages_requiring_refetch` without parsing. Every other row is
+well-formed available metadata without any marker that could produce a direct,
+reply, role, everyone or DM match, or an unresolved classification; it is
+counted as classified without a hit (`messages_prefiltered`). The prefilter
+relies on metadata being written by the daemon's compact serializer.
+
+Budgets per scan: 50,000 examined rows, 2,000,000 visited index entries,
+64 MiB of parsed metadata, 1,000 matches and 15 s of wall clock. When a budget
+stops the scan with rows possibly remaining, the response keeps every match
+found so far (newest first) and sets `checked.scan_truncated=true`,
+`checked.truncated_reason` (`rows_budget`, `time_budget`, `hits_budget` or
+`metadata_budget`) and `checked.oldest_examined_message_id`; coverage carries
+`scan_budget_exhausted` and `complete=false`. Unexamined rows are never counted.
+`checked.budgets` echoes the limits. Narrow the window or scope to finish.
+
+Coverage evidence (`cached_history`, `channels_total_known`) is evaluated only
+for channels that had in-window examined rows, plus the requested channel, or
+for a guild scope the guild's listed non-excluded channels (at most 2000).
+Read state, workflow and delivery evidence are loaded only for matches, with
+read positions indexed by channel. Each scan logs one `inbox scan finished`
+event with kind, row and hit counts, truncation reason and per-stage
+milliseconds; no IDs or contents.
 
 ## Requested-window evidence
 
@@ -164,8 +239,9 @@ prove a complete channel inventory.
 
 Reasons include `open_window_bound`, `unknown_channel_inventory`,
 `no_confirmed_coverage`, `uncovered_requested_range`,
-`metadata_requires_refetch`, `classification_unresolved`, and
-`guild_unverified`, plus `window_outside_snowflake_horizon` for later-than-
+`metadata_requires_refetch`, `classification_unresolved`,
+`guild_unverified`, the scan-level `scan_budget_exhausted`,
+`account_exclusions_applied`, `scope_excluded` and `refresh_failed`, plus `window_outside_snowflake_horizon` for later-than-
 representable timestamps. A complete retrieval interval can still have classification
 uncertainty: empty `uncovered_ranges` alone does not imply `complete=true`.
 

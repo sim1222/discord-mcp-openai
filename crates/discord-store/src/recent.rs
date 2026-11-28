@@ -6,6 +6,8 @@ use super::{row_to_message, MessageRow, Store, StoreError};
 
 /// An exclusive message-ID window over cached candidates, with at most 201 rows.
 pub struct RecentMessageQuery {
+    /// The account whose persisted guild and channel exclusions label candidates.
+    pub account_user_id: String,
     pub since_message_id: String,
     pub before_message_id: Option<String>,
     pub guild_id: Option<String>,
@@ -18,6 +20,8 @@ pub struct RecentMessageQuery {
 pub struct RecentMessageCandidate {
     pub row: MessageRow,
     pub reply_author_id: Option<String>,
+    /// The row's guild, channel or parent channel is excluded for the account.
+    pub excluded: bool,
 }
 
 /// Read recent cache candidates without network access or waiting for the cache lock.
@@ -41,7 +45,10 @@ impl RecentMessageQuery {
             "SELECT m.id,m.channel_id,COALESCE(m.guild_id,c.guild_id),m.author_id,m.timestamp,
              m.edited_timestamp,substr(m.content,1,512),NULL,NULL,
              CASE WHEN length(CAST(m.message_json AS BLOB))<=65536 THEN m.message_json END,
-             m.fetched_at,reply.author_id
+             m.fetched_at,reply.author_id,
+             EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5 AND (
+               (e.id_kind='guild' AND e.id=COALESCE(m.guild_id,c.guild_id))
+               OR (e.id_kind='channel' AND (e.id=m.channel_id OR e.id=c.parent_id))))
              FROM messages m INDEXED BY {index}
              LEFT JOIN channels c ON c.id=m.channel_id
              LEFT JOIN messages reply ON reply.id=CASE
@@ -61,10 +68,14 @@ impl RecentMessageQuery {
                 "recent candidate limit must be 1..201".into(),
             ));
         }
-        for id in std::iter::once(self.since_message_id.as_str())
-            .chain(self.before_message_id.as_deref())
-            .chain(self.guild_id.as_deref())
-            .chain(self.channel_id.as_deref())
+        for id in [
+            self.account_user_id.as_str(),
+            self.since_message_id.as_str(),
+        ]
+        .into_iter()
+        .chain(self.before_message_id.as_deref())
+        .chain(self.guild_id.as_deref())
+        .chain(self.channel_id.as_deref())
         {
             if !id
                 .parse::<u64>()
@@ -106,12 +117,14 @@ impl RecentMessageReader for Store {
             if let Some(scope) = query.channel_id.as_deref().or(query.guild_id.as_deref()) {
                 statement.raw_bind_parameter(4, scope)?;
             }
+            statement.raw_bind_parameter(5, &query.account_user_id)?;
             let mut rows = statement.raw_query();
             let mut candidates = Vec::new();
             while let Some(row) = rows.next()? {
                 candidates.push(RecentMessageCandidate {
                     row: row_to_message(row)?,
                     reply_author_id: row.get(11)?,
+                    excluded: row.get(12)?,
                 });
             }
             Ok(candidates)
@@ -130,6 +143,7 @@ mod tests {
 
     fn query() -> RecentMessageQuery {
         RecentMessageQuery {
+            account_user_id: "7".into(),
             since_message_id: "1".into(),
             before_message_id: None,
             guild_id: None,
@@ -317,6 +331,44 @@ mod tests {
         assert_eq!(rows[0].row.content.chars().count(), 512);
         assert_eq!(rows[1].reply_author_id, None);
         assert_eq!(rows[2].reply_author_id.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn excluded_guild_channel_and_thread_parent_rows_are_labelled_within_the_scan_limit() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_channel(&Channel {
+                id: "22".into(),
+                guild_id: Some("30".into()),
+                parent_id: Some("21".into()),
+                kind: 11,
+                ..Channel::default()
+            })
+            .unwrap();
+        insert(&store, "2", "20", "31", None);
+        insert(&store, "3", "21", "30", None);
+        insert(&store, "4", "22", "30", None);
+        insert(&store, "5", "20", "30", None);
+        store
+            .persist_account_exclusions("7", &["31".into()], &["21".into()], "2026-01-01")
+            .unwrap();
+        let mut request = query();
+        request.limit = 4;
+        let rows = store.recent_candidates(&request).unwrap();
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|candidate| (candidate.row.id.as_str(), candidate.excluded))
+            .collect();
+        assert_eq!(
+            labels,
+            [("5", false), ("4", true), ("3", true), ("2", true)]
+        );
+        request.account_user_id = "8".into();
+        assert!(store
+            .recent_candidates(&request)
+            .unwrap()
+            .iter()
+            .all(|candidate| !candidate.excluded));
     }
 
     #[test]

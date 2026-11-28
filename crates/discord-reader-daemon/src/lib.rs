@@ -5,6 +5,7 @@ pub(crate) mod account_sync;
 pub mod api;
 pub(crate) mod attention;
 pub(crate) mod inbox_coverage;
+pub(crate) mod inbox_scan;
 pub mod local_state;
 pub(crate) mod message_lookup;
 pub(crate) mod metadata_refetch;
