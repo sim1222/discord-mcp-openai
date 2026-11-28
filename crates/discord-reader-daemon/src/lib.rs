@@ -11,6 +11,7 @@ pub(crate) mod cancellation;
 pub(crate) mod inbox_coverage;
 pub(crate) mod inbox_scan;
 pub(crate) mod job_cache;
+pub(crate) mod live_page;
 pub mod local_state;
 pub(crate) mod message_lookup;
 pub(crate) mod metadata_refetch;

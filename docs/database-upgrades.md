@@ -92,8 +92,11 @@ another job holds the writer or every read connection is leased. Budgets:
   and for `get_sync_status`;
 - 1 s for the best-effort body-attempt marker.
 
-Best-effort metadata writes (`list_guilds`, `read_thread`, search hits) only log
-an expired budget; every other handler returns it as an error. A background
+Best-effort writes behind live answers (`list_guilds`, `read_thread`, search
+hits, live message pages of `recent_messages`, `messages_before`,
+`messages_after`, `message_context` and refreshing `search_messages`) report an
+expired budget in `cache_write` and log it; every other handler returns it as
+an error. A background
 account sync ranks its due targets on the blocking pool within the remaining
 round time. The inbox handlers (`list_mentions`, `list_replies`,
 `list_recent_mentions`) have their own budgets, described in the inbox query

@@ -630,13 +630,41 @@ impl Store {
     }
 
     pub fn upsert_guild(&self, guild: &Guild) -> Result<(), StoreError> {
-        let conn = self.writer()?;
-        conn.execute(
-            "INSERT INTO guilds (id, name) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            params![guild.id, guild.name.clone().unwrap_or_default()],
-        )?;
-        Ok(())
+        upsert_guild_row(&*self.writer()?, guild)
+    }
+
+    /// Upsert `guilds` in one transaction, returning each guild's outcome.
+    ///
+    /// A guild rejected by a constraint is skipped and reported in its slot;
+    /// the others still commit. Any other failure, including a refused commit,
+    /// is returned as the outer error and nothing is saved.
+    pub fn upsert_guilds(
+        &self,
+        guilds: &[Guild],
+    ) -> Result<Vec<Result<(), StoreError>>, StoreError> {
+        let mut conn = self.writer()?;
+        let mut tx = conn.transaction()?;
+        let mut outcomes = Vec::with_capacity(guilds.len());
+        for guild in guilds {
+            let item = tx.savepoint()?;
+            match upsert_guild_row(&item, guild) {
+                Ok(()) => {
+                    item.commit()?;
+                    outcomes.push(Ok(()));
+                }
+                Err(StoreError::Sqlite(error))
+                    if error.sqlite_error_code()
+                        == Some(rusqlite::ErrorCode::ConstraintViolation)
+                        && !item.is_autocommit() =>
+                {
+                    item.finish()?;
+                    outcomes.push(Err(StoreError::Sqlite(error)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        tx.commit()?;
+        Ok(outcomes)
     }
 
     pub fn upsert_channel(&self, channel: &Channel) -> Result<(), StoreError> {
@@ -1581,6 +1609,15 @@ pub(crate) fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messag
     })
 }
 
+fn upsert_guild_row(conn: &Connection, guild: &Guild) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO guilds (id, name) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        params![guild.id, guild.name.clone().unwrap_or_default()],
+    )?;
+    Ok(())
+}
+
 fn persist_message(
     conn: &Connection,
     message: &Message,
@@ -1831,6 +1868,79 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use discord_api::types::MessageReference;
+
+    fn named_guild(id: &str, name: &str) -> Guild {
+        serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap()
+    }
+
+    fn guild_names(store: &Store) -> Vec<(String, String)> {
+        store
+            .guilds()
+            .unwrap()
+            .into_iter()
+            .map(|guild| (guild.id, guild.name))
+            .collect()
+    }
+
+    #[test]
+    fn guild_batch_skips_rows_rejected_by_constraints_and_commits_the_rest() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_guild BEFORE INSERT ON guilds WHEN NEW.id = '2' \
+                 BEGIN SELECT RAISE(ABORT, 'rejected'); END;
+                 CREATE TRIGGER fail_guild AFTER INSERT ON guilds WHEN NEW.id = '3' \
+                 BEGIN SELECT RAISE(FAIL, 'rejected'); END;",
+            )
+            .unwrap();
+        let guilds = ["1", "2", "3", "4"].map(|id| named_guild(id, "g"));
+        let outcomes = store.upsert_guilds(&guilds).unwrap();
+        let saved: Vec<bool> = outcomes.iter().map(Result::is_ok).collect();
+        assert_eq!(saved, [true, false, false, true]);
+        assert_eq!(
+            guild_names(&store),
+            [("1".into(), "g".into()), ("4".into(), "g".into())]
+        );
+    }
+
+    #[test]
+    fn guild_batch_saves_nothing_when_a_row_fails_for_another_reason() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_guild(&named_guild("1", "old")).unwrap();
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER overflow_guild BEFORE INSERT ON guilds WHEN NEW.id = '3' \
+                 BEGIN SELECT abs(-9223372036854775808); END;",
+            )
+            .unwrap();
+        let guilds = [
+            named_guild("1", "new"),
+            named_guild("2", "g"),
+            named_guild("3", "g"),
+        ];
+        assert!(store.upsert_guilds(&guilds).is_err());
+        assert_eq!(guild_names(&store), [("1".into(), "old".into())]);
+    }
+
+    #[test]
+    fn guild_batch_saves_nothing_when_a_row_rolls_back_the_transaction() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER rollback_guild BEFORE INSERT ON guilds WHEN NEW.id = '2' \
+                 BEGIN SELECT RAISE(ROLLBACK, 'rejected'); END;",
+            )
+            .unwrap();
+        let guilds = ["1", "2", "3"].map(|id| named_guild(id, "g"));
+        assert!(store.upsert_guilds(&guilds).is_err());
+        assert!(guild_names(&store).is_empty());
+    }
 
     #[test]
     fn role_name_accepts_existing_null_name_without_hiding_invalid_types() {

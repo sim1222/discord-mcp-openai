@@ -15,7 +15,7 @@ use discord_api::types::{
     MessageView, User,
 };
 use discord_api::{ApiError, DiscordRequest, ErrorSource, SharedDiscordClient};
-use discord_store::{SearchQuery, Store};
+use discord_store::{SearchQuery, Store, StoreError};
 use serde_json::{json, Value};
 
 use crate::cache_task;
@@ -23,6 +23,7 @@ use crate::cache_write::{CacheWrite, CacheWriteTally};
 use crate::cached_reads::{
     self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
 };
+use crate::live_page::LivePage;
 use crate::message_lookup::{parse_message, DiscordMessageLookup, LookupError, MessageLookup};
 use crate::rpc::{
     AccountSyncParams, AfterParams, BeforeParams, ChangedChannelsParams, ChannelParams,
@@ -234,14 +235,14 @@ impl DaemonApi {
         }
     }
 
-    async fn fetch_messages(
+    /// Fetch and validate one live history page; nothing is saved yet.
+    async fn fetch_page(
         &self,
         channel_id: &str,
         limit: u32,
         before: Option<&str>,
         after: Option<&str>,
-        around: Option<&str>,
-    ) -> Result<Vec<Message>, RpcError> {
+    ) -> Result<LivePage, RpcError> {
         self.ensure_target_execution(channel_id).await?;
         let now = discord_store::sqlite::now_iso();
         let channel = channel_id.to_owned();
@@ -260,7 +261,7 @@ impl DaemonApi {
                 limit: limit.min(100) as u8,
                 before: before.map(str::to_string),
                 after: after.map(str::to_string),
-                around: around.map(str::to_string),
+                around: None,
             })
             .await
             .map_err(api_error)?;
@@ -272,42 +273,32 @@ impl DaemonApi {
             .map(parse_message)
             .collect::<Result<_, _>>()
             .map_err(lookup_error)?;
-        let min_id = messages
-            .iter()
-            .map(|m| m.id.clone())
-            .min_by_key(|id| snowflake_num(id));
-        let max_id = messages
-            .iter()
-            .map(|m| m.id.clone())
-            .max_by_key(|id| snowflake_num(id));
-        let interval = min_id.as_ref().zip(max_id.as_ref()).map(|(low, high)| {
-            let from = after
-                .and_then(|id| id.parse::<u128>().ok())
-                .map(|id| id.saturating_add(1).to_string())
-                .unwrap_or_else(|| low.clone());
-            let to = before
-                .and_then(|id| id.parse::<u128>().ok())
-                .map(|id| id.saturating_sub(1).to_string())
-                .unwrap_or_else(|| high.clone());
-            (from, to)
-        });
-        let history_end = before.is_some() && messages.len() < limit.min(100) as usize;
-        let channel = channel_id.to_owned();
+        LivePage::new(channel_id, messages, before, after, limit).map_err(|invalid| {
+            lookup_error(LookupError::InvalidPayload {
+                operation: "validate message page".into(),
+                message: invalid.to_string(),
+            })
+        })
+    }
+
+    /// Save a fetched page within the persistence budget.
+    async fn save_page(&self, page: LivePage) -> Result<(), StoreError> {
         cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-            store
-                .save_body_page(
-                    &channel,
-                    &messages,
-                    interval
-                        .as_ref()
-                        .map(|(low, high)| (low.as_str(), high.as_str())),
-                    &discord_store::sqlite::now_iso(),
-                    history_end,
-                )
-                .map(|()| messages)
+            page.save(store)
         })
         .await
-        .map_err(store_error)
+    }
+
+    /// Fetch a page and save it; a failed save fails the call.
+    async fn refresh_page(
+        &self,
+        channel_id: &str,
+        limit: u32,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let page = self.fetch_page(channel_id, limit, before, after).await?;
+        self.save_page(page).await.map_err(store_error)
     }
 
     async fn cache_message(&self, message: &Message) {
@@ -421,20 +412,32 @@ impl DaemonApi {
         Ok(response)
     }
 
-    /// Live single-message lookup; the result is cached.
+    /// Live single-message lookup; the result is cached best-effort.
     async fn lookup_message(
         &self,
         channel_id: &str,
         message_id: &str,
     ) -> Result<MessageView, RpcError> {
+        let message = self.fetch_message(channel_id, message_id).await?;
+        self.cache_message(&message).await;
+        Ok(MessageView::from(&message))
+    }
+
+    /// Live single-message lookup; nothing is saved.
+    async fn fetch_message(&self, channel_id: &str, message_id: &str) -> Result<Message, RpcError> {
         self.ensure_target_execution(channel_id).await?;
-        let message = DiscordMessageLookup::new(Arc::clone(&self.client))
+        Ok(DiscordMessageLookup::new(Arc::clone(&self.client))
             .lookup(channel_id, message_id)
             .await
             .map_err(lookup_error)?
-            .message;
-        self.cache_message(&message).await;
-        Ok(MessageView::from(&message))
+            .message)
+    }
+
+    async fn save_message(&self, message: Message) -> Result<(), StoreError> {
+        cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            store.insert_message(&message)
+        })
+        .await
     }
 
     /// Answer a failed `get_message` / `message_context` from the cache, or
@@ -605,7 +608,7 @@ impl DaemonApi {
                 report.failures.push(exhausted(channel, false));
                 continue;
             }
-            let fetch = self.fetch_messages(&channel, 100, None, None, None);
+            let fetch = self.refresh_page(&channel, 100, None, None);
             match tokio::time::timeout_at(end, fetch).await {
                 Ok(Ok(_)) => report.refreshed_channels.push(channel),
                 Ok(Err(error)) => report.failures.push(json!({
@@ -1023,15 +1026,15 @@ impl ReaderApi for DaemonApi {
             .map_err(|e| RpcError::internal(format!("unexpected guild payload: {e}")))?;
         let views: Vec<GuildView> = guilds.iter().map(GuildView::from).collect();
         let saved = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-            let mut tally = CacheWriteTally::default();
-            for guild in &guilds {
-                tally.record(&store.upsert_guild(guild));
-            }
-            Ok(tally)
+            store.upsert_guilds(&guilds)
         })
         .await;
         let cache_write = match saved {
-            Ok(tally) => tally.outcome(),
+            Ok(outcomes) => {
+                let mut tally = CacheWriteTally::default();
+                outcomes.iter().for_each(|outcome| tally.record(outcome));
+                tally.outcome()
+            }
             Err(error) => CacheWrite::of(&Err::<(), _>(error)),
         };
         cache_write.log("list_guilds");
@@ -1063,9 +1066,9 @@ impl ReaderApi for DaemonApi {
 
     async fn recent_messages(&self, params: ChannelParams) -> Result<Value, RpcError> {
         let channel = &params.channel_id;
-        let live = self.fetch_messages(channel, params.limit, None, None, None);
-        let messages = match live_read(LIVE_READ_DEADLINE, live).await? {
-            LiveRead::Fresh(messages) => messages,
+        let live = self.fetch_page(channel, params.limit, None, None);
+        let page = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(page) => page,
             LiveRead::Unavailable(fallback) => {
                 return self
                     .cached_page_fallback(
@@ -1078,17 +1081,22 @@ impl ReaderApi for DaemonApi {
                     .await
             }
         };
-        let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        let mut views: Vec<MessageView> = page.messages().iter().map(MessageView::from).collect();
+        let cache_write = CacheWrite::of(&self.save_page(page).await);
+        cache_write.log("recent_messages");
         self.resolve_reply_previews("recent_messages", &mut views)
             .await;
-        Ok(json!({"channel_id": channel, "messages": views, "source": "discord"}))
+        Ok(
+            json!({"channel_id": channel, "messages": views, "source": "discord",
+            "cache_write": cache_write.to_json()}),
+        )
     }
 
     async fn messages_before(&self, params: BeforeParams) -> Result<Value, RpcError> {
         let (channel, before) = (&params.channel_id, params.before_message_id.as_str());
-        let live = self.fetch_messages(channel, params.limit, Some(before), None, None);
-        let messages = match live_read(LIVE_READ_DEADLINE, live).await? {
-            LiveRead::Fresh(messages) => messages,
+        let live = self.fetch_page(channel, params.limit, Some(before), None);
+        let page = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(page) => page,
             LiveRead::Unavailable(fallback) => {
                 let window = PageWindow::Before(before);
                 return self
@@ -1102,10 +1110,15 @@ impl ReaderApi for DaemonApi {
                     .await;
             }
         };
-        let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        let mut views: Vec<MessageView> = page.messages().iter().map(MessageView::from).collect();
+        let cache_write = CacheWrite::of(&self.save_page(page).await);
+        cache_write.log("messages_before");
         self.resolve_reply_previews("messages_before", &mut views)
             .await;
-        Ok(json!({"channel_id": channel, "messages": views, "source": "discord"}))
+        Ok(
+            json!({"channel_id": channel, "messages": views, "source": "discord",
+            "cache_write": cache_write.to_json()}),
+        )
     }
 
     async fn get_message(&self, params: MessageParams) -> Result<Value, RpcError> {
@@ -1126,39 +1139,46 @@ impl ReaderApi for DaemonApi {
 
     async fn message_context(&self, params: ContextParams) -> Result<Value, RpcError> {
         let (channel, id) = (&params.channel_id, &params.message_id);
+        // Each part is saved as soon as it is fetched, so a later transient
+        // failure can still fall back to the parts already cached.
         let live = async {
-            let message = self.lookup_message(channel, id).await?;
-            let before = if params.before == 0 {
-                Vec::new()
-            } else {
-                self.fetch_messages(channel, params.before, Some(id), None, None)
-                    .await?
-            };
-            let after = if params.after == 0 {
-                Vec::new()
-            } else {
-                self.fetch_messages(channel, params.after, None, Some(id), None)
-                    .await?
-            };
-            Ok((message, before, after))
-        };
-        let (mut message, before, after) = match live_read(LIVE_READ_DEADLINE, live).await? {
-            LiveRead::Fresh(parts) => parts,
-            LiveRead::Unavailable(fallback) => {
-                let context = Some((params.before, params.after));
-                return self
-                    .cached_message_fallback("message_context", channel, id, context, fallback)
-                    .await;
+            let mut tally = CacheWriteTally::default();
+            let message = self.fetch_message(channel, id).await?;
+            let view = MessageView::from(&message);
+            tally.record(&self.save_message(message).await);
+            let mut sides = [Vec::new(), Vec::new()];
+            let windows = [
+                (params.before, Some(id.as_str()), None),
+                (params.after, None, Some(id.as_str())),
+            ];
+            for (side, (size, before, after)) in sides.iter_mut().zip(windows) {
+                if size == 0 {
+                    continue;
+                }
+                let page = self.fetch_page(channel, size, before, after).await?;
+                *side = page.messages().iter().map(MessageView::from).collect();
+                tally.record(&self.save_page(page).await);
             }
+            let [before, after] = sides;
+            Ok((view, before, after, tally.outcome()))
         };
+        let (mut message, mut before_views, mut after_views, cache_write) =
+            match live_read(LIVE_READ_DEADLINE, live).await? {
+                LiveRead::Fresh(parts) => parts,
+                LiveRead::Unavailable(fallback) => {
+                    let context = Some((params.before, params.after));
+                    return self
+                        .cached_message_fallback("message_context", channel, id, context, fallback)
+                        .await;
+                }
+            };
+        cache_write.log("message_context");
         self.resolve_reply_previews("message_context", std::slice::from_mut(&mut message))
             .await;
 
         // Normalize to chronological order so that
         // `before ++ [message] ++ after` reads naturally.
-        let mut before_views: Vec<MessageView> = before.iter().map(MessageView::from).collect();
         before_views.sort_by_key(|m| snowflake_key(&m.id));
-        let mut after_views: Vec<MessageView> = after.iter().map(MessageView::from).collect();
         after_views.sort_by_key(|m| snowflake_key(&m.id));
 
         Ok(json!({
@@ -1168,16 +1188,20 @@ impl ReaderApi for DaemonApi {
             "message": message,
             "after": after_views,
             "source": "discord",
+            "cache_write": cache_write.to_json(),
         }))
     }
 
     async fn search_messages(&self, params: SearchParams) -> Result<Value, RpcError> {
         // Optional targeted refresh: only the explicitly named channel is
         // fetched, and only its recent messages. Never a crawl.
+        let mut cache_write = None;
         if params.refresh {
             if let Some(channel_id) = params.channel_id.as_deref() {
-                self.fetch_messages(channel_id, 50, None, None, None)
-                    .await?;
+                let page = self.fetch_page(channel_id, 50, None, None).await?;
+                let saved = CacheWrite::of(&self.save_page(page).await);
+                saved.log("search_messages");
+                cache_write = Some(saved);
             }
         }
 
@@ -1247,6 +1271,7 @@ impl ReaderApi for DaemonApi {
             "next_cursor": next_cursor,
             "has_more": has_more,
             "coverage": coverage,
+            "cache_write": cache_write.map(CacheWrite::to_json),
         }))
     }
 
@@ -1260,19 +1285,22 @@ impl ReaderApi for DaemonApi {
             .map_err(api_error)?;
         let thread: Channel = serde_json::from_value(value)
             .map_err(|e| RpcError::internal(format!("unexpected channel payload: {e}")))?;
+        // Saved before the body request: target policy reads the thread's scope from the cache.
         let cached = thread.clone();
-        let cache_write = CacheWrite::of(
+        let mut tally = CacheWriteTally::default();
+        tally.record(
             &cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
                 store.upsert_channel(&cached)
             })
             .await,
         );
-        cache_write.log("read_thread");
-
-        let messages = self
-            .fetch_messages(&params.thread_id, params.limit, None, None, None)
+        let page = self
+            .fetch_page(&params.thread_id, params.limit, None, None)
             .await?;
-        let views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        let views: Vec<MessageView> = page.messages().iter().map(MessageView::from).collect();
+        tally.record(&self.save_page(page).await);
+        let cache_write = tally.outcome();
+        cache_write.log("read_thread");
         Ok(json!({
             "thread": ChannelView::from(&thread),
             "messages": views,
@@ -1358,9 +1386,9 @@ impl ReaderApi for DaemonApi {
     async fn messages_after(&self, params: AfterParams) -> Result<Value, RpcError> {
         let limit = params.limit.clamp(1, 100);
         let (channel, after) = (&params.channel_id, params.after_message_id.as_str());
-        let live = self.fetch_messages(channel, limit, None, Some(after), None);
-        let mut messages = match live_read(LIVE_READ_DEADLINE, live).await? {
-            LiveRead::Fresh(messages) => messages,
+        let live = self.fetch_page(channel, limit, None, Some(after));
+        let page = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(page) => page,
             LiveRead::Unavailable(fallback) => {
                 let window = PageWindow::After(after);
                 return self
@@ -1368,28 +1396,38 @@ impl ReaderApi for DaemonApi {
                     .await;
             }
         };
+        let mut views: Vec<MessageView> = page.messages().iter().map(MessageView::from).collect();
+        let cache_write = CacheWrite::of(&self.save_page(page).await);
+        cache_write.log("messages_after");
         // Discord returns `after` pages oldest-first; normalize to newest-first.
-        messages.sort_by_key(|m| std::cmp::Reverse(snowflake_num(&m.id)));
-        let next_after_message_id = messages
+        views.sort_by_key(|m| std::cmp::Reverse(snowflake_num(&m.id)));
+        let next_after_message_id = views
             .first()
             .map(|m| m.id.clone())
             .unwrap_or_else(|| params.after_message_id.clone());
-        let has_more = messages.len() == limit as usize;
-        let covered_from = messages.last().map(|message| message.id.clone());
-        let covered_to = messages.first().map(|message| message.id.clone());
+        let has_more = views.len() == limit as usize;
+        let covered_from = views.last().map(|message| message.id.clone());
+        let covered_to = views.first().map(|message| message.id.clone());
         let channel = params.channel_id.clone();
         let ranges = cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
             store.coverage(&channel)
         })
-        .await
-        .map_err(store_error)?;
-        let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        .await;
+        let coverage = match ranges {
+            Ok(ranges) => cached_reads::coverage_json(&ranges),
+            Err(error) => {
+                tracing::warn!(code = error.code(), "page coverage unreadable");
+                json!({"ranges": null, "has_gaps": null, "gaps": null, "complete": false,
+                    "error": {"code": error.code(), "retryable": error.retryable()}})
+            }
+        };
         self.resolve_reply_previews("messages_after", &mut views)
             .await;
         Ok(json!({"channel_id": params.channel_id, "messages": views,
             "next_after_message_id": next_after_message_id, "has_more": has_more,
             "covered_from": covered_from, "covered_to": covered_to,
-            "coverage": cached_reads::coverage_json(&ranges), "source": "discord"}))
+            "coverage": coverage, "source": "discord",
+            "cache_write": cache_write.to_json()}))
     }
 
     async fn get_me(&self) -> Result<Value, RpcError> {
@@ -4182,7 +4220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coverage_schema_failure_is_returned_with_rpc_operation() {
+    async fn coverage_schema_failure_is_reported_beside_the_live_page() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.sqlite3");
         let store = Arc::new(Store::open(&path).unwrap());
@@ -4203,11 +4241,40 @@ mod tests {
         )
         .await
         .unwrap();
+        let result = response.result.unwrap();
+        assert_eq!(result["messages"][0]["id"], "11");
+        assert_eq!(result["cache_write"]["code"], "CACHE_SCHEMA_MISMATCH");
+        assert_eq!(result["coverage"]["error"]["code"], "CACHE_SCHEMA_MISMATCH");
+        assert_eq!(result["coverage"]["error"]["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn cache_schema_failure_is_returned_with_rpc_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let store = Arc::new(Store::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE messages RENAME TO messages_moved")
+            .unwrap();
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (base_api, _) = api_for(&mock.base);
+        let api = DaemonApi::new(base_api.client, store);
+        let response = crate::rpc::dispatch(
+            &api,
+            crate::rpc::RpcRequest {
+                id: Some(1),
+                method: "search_messages".into(),
+                params: json!({"query":"new"}),
+            },
+        )
+        .await
+        .unwrap();
         assert!(response.result.is_none());
         let error = response.error.unwrap();
         assert_eq!(error.code, -32004);
         let payload: Value = serde_json::from_str(&error.message).unwrap();
-        assert_eq!(payload["error"]["operation"], "messages_after");
+        assert_eq!(payload["error"]["operation"], "search_messages");
         assert_eq!(payload["error"]["retryable"], false);
         assert_eq!(payload["error"]["code"], "CACHE_SCHEMA_MISMATCH");
     }
@@ -4615,6 +4682,8 @@ mod tests {
         assert_eq!(result["cache_write"]["status"], "partial");
         assert_eq!(result["cache_write"]["code"], "CACHE_SQLITE_ERROR");
         assert_eq!(result["cache_write"]["retryable"], false);
+        assert_eq!(result["cache_write"]["saved"], 1);
+        assert_eq!(result["cache_write"]["failed"], 1);
 
         let mock = spawn_mock(VecDeque::from([(
             200,
@@ -4627,6 +4696,213 @@ mod tests {
             result["cache_write"],
             json!({"status": "ok", "code": null, "retryable": false})
         );
+    }
+
+    #[tokio::test]
+    async fn guilds_that_abort_their_batch_report_failed_and_leave_nothing_saved() {
+        let mock = spawn_mock(VecDeque::from([(
+            200,
+            r#"[{"id":"42","name":"First"},{"id":"43","name":"Aborts"}]"#.to_string(),
+        )]))
+        .await;
+        let (_dir, store) = sabotaged_cache(
+            "CREATE TRIGGER overflow_guild BEFORE INSERT ON guilds WHEN NEW.id = '43' \
+             BEGIN SELECT abs(-9223372036854775808); END;",
+        );
+        let api = api_with_store(&mock.base, Arc::clone(&store));
+        let result = api.list_guilds().await.unwrap();
+        assert_eq!(result["guilds"].as_array().unwrap().len(), 2);
+        assert_eq!(result["cache_write"]["status"], "failed");
+        assert!(store.guilds().unwrap().is_empty());
+    }
+
+    const THREAD_JSON: &str =
+        r#"{"id":"300","type":11,"guild_id":"42","parent_id":"200","name":"t"}"#;
+    const THREAD_PAGE: &str = r#"[{"id":"10","channel_id":"300","author":{"id":"7","username":"alice"},"content":"hi","timestamp":"2026-10-05T00:00:00.000000+00:00"}]"#;
+
+    async fn read_thread_against(sabotage: &str) -> Value {
+        let mock = spawn_mock(VecDeque::from([
+            (200, THREAD_JSON.to_string()),
+            (200, THREAD_PAGE.to_string()),
+        ]))
+        .await;
+        let (_dir, store) = sabotaged_cache(sabotage);
+        let api = api_with_store(&mock.base, store);
+        api.read_thread(ThreadParams {
+            thread_id: "300".into(),
+            limit: 50,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_thread_whose_messages_cannot_be_cached_is_still_returned() {
+        for sabotage in [
+            rejecting_inserts("messages", "1"),
+            rejecting_inserts("coverage", "1"),
+        ] {
+            let result = read_thread_against(&sabotage).await;
+            assert_eq!(result["thread"]["id"], "300");
+            assert_eq!(result["messages"][0]["id"], "10", "{sabotage}");
+            assert_eq!(
+                result["cache_write"],
+                json!({"status": "partial", "code": "CACHE_SQLITE_ERROR",
+                    "retryable": false, "saved": 1, "failed": 1}),
+                "{sabotage}"
+            );
+        }
+        let nothing = format!(
+            "{}{}",
+            rejecting_inserts("channels", "1"),
+            rejecting_inserts("messages", "1")
+        );
+        let result = read_thread_against(&nothing).await;
+        assert_eq!(result["messages"][0]["id"], "10");
+        assert_eq!(result["cache_write"]["status"], "failed");
+        let result = read_thread_against("").await;
+        assert_eq!(result["cache_write"]["status"], "ok");
+    }
+
+    const PAGE_200: &str = r#"[{"id":"10","channel_id":"200","author":{"id":"7","username":"alice"},"content":"live","timestamp":"2026-10-05T00:00:00.000000+00:00"}]"#;
+
+    #[tokio::test]
+    async fn live_pages_are_returned_when_caching_them_fails() {
+        let mock = spawn_mock(VecDeque::from([(200, PAGE_200.to_string())])).await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "1"));
+        let api = api_with_store(&mock.base, store);
+        let result = api
+            .recent_messages(ChannelParams {
+                channel_id: "200".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["source"], "discord");
+        assert_eq!(result["messages"][0]["content"], "live");
+        assert_eq!(result["cache_write"]["status"], "failed");
+        assert_eq!(result["cache_write"]["code"], "CACHE_SQLITE_ERROR");
+
+        let mock = spawn_mock(VecDeque::from([(200, PAGE_200.to_string())])).await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("coverage", "1"));
+        let api = api_with_store(&mock.base, Arc::clone(&store));
+        let result = api
+            .messages_before(BeforeParams {
+                channel_id: "200".into(),
+                before_message_id: "11".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["messages"][0]["content"], "live");
+        assert_eq!(result["cache_write"]["status"], "failed");
+        assert!(
+            store.get_message("10").unwrap().is_none(),
+            "page and coverage are saved together"
+        );
+
+        let mock = spawn_mock(VecDeque::from([(200, PAGE_200.to_string())])).await;
+        let (api, _store) = api_for(&mock.base);
+        let result = api
+            .recent_messages(ChannelParams {
+                channel_id: "200".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result["cache_write"],
+            json!({"status": "ok", "code": null, "retryable": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_after_reports_unreadable_coverage_with_the_live_page() {
+        let mock = spawn_mock(VecDeque::from([(200, "[]".to_string())])).await;
+        let (_dir, store) = sabotaged_cache("ALTER TABLE coverage RENAME TO coverage_moved;");
+        let api = api_with_store(&mock.base, store);
+        let result = api
+            .messages_after(AfterParams {
+                channel_id: "200".into(),
+                after_message_id: "10".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["source"], "discord");
+        assert_eq!(result["next_after_message_id"], "10");
+        assert_eq!(result["cache_write"]["status"], "ok");
+        assert!(result["coverage"]["ranges"].is_null());
+        assert_eq!(result["coverage"]["complete"], false);
+        assert!(
+            result["coverage"]["error"]["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("CACHE_")),
+            "{}",
+            result["coverage"]
+        );
+    }
+
+    #[tokio::test]
+    async fn message_context_reports_the_cache_writes_of_each_part() {
+        let message = r#"{"id":"100","channel_id":"200","author":{"id":"7","username":"alice"},"content":"target","timestamp":"2026-10-05T00:00:00.000000+00:00"}"#;
+        let before = r#"[{"id":"99","channel_id":"200","author":{"id":"7","username":"alice"},"content":"older","timestamp":"2026-10-04T00:00:00.000000+00:00"}]"#;
+        let after = r#"[{"id":"101","channel_id":"200","author":{"id":"7","username":"alice"},"content":"newer","timestamp":"2026-10-06T00:00:00.000000+00:00"}]"#;
+        let mock = spawn_mock(VecDeque::from([
+            (200, format!("[{message}]")),
+            (200, before.to_string()),
+            (200, after.to_string()),
+        ]))
+        .await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "NEW.id = '101'"));
+        let api = api_with_store(&mock.base, store);
+        let result = api
+            .message_context(ContextParams {
+                channel_id: "200".into(),
+                message_id: "100".into(),
+                before: 5,
+                after: 5,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["source"], "discord");
+        assert_eq!(result["after"][0]["content"], "newer");
+        assert_eq!(result["cache_write"]["status"], "partial");
+        assert_eq!(result["cache_write"]["saved"], 2);
+        assert_eq!(result["cache_write"]["failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn refreshing_search_reports_its_cache_write_instead_of_failing() {
+        let mock = spawn_mock(VecDeque::from([(200, PAGE_200.to_string())])).await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "1"));
+        let api = api_with_store(&mock.base, store);
+        let search: SearchParams =
+            serde_json::from_value(json!({"query":"live","channel_id":"200","refresh":true}))
+                .unwrap();
+        let result = api.search_messages(search).await.unwrap();
+        assert_eq!(result["source"], "local-fts");
+        assert_eq!(result["cache_write"]["status"], "failed");
+
+        let search: SearchParams =
+            serde_json::from_value(json!({"query":"live","channel_id":"200"})).unwrap();
+        let result = api.search_messages(search).await.unwrap();
+        assert!(result["cache_write"].is_null());
+    }
+
+    #[tokio::test]
+    async fn live_pages_of_another_channel_are_invalid_responses() {
+        let mock = spawn_mock(VecDeque::from([(200, PAGE_200.to_string())])).await;
+        let (api, store) = api_for(&mock.base);
+        let error = api
+            .recent_messages(ChannelParams {
+                channel_id: "201".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.data.unwrap()["error"]["code"], "invalid_response");
+        assert!(store.get_message("10").unwrap().is_none());
     }
 
     #[tokio::test]
@@ -4655,8 +4931,10 @@ mod tests {
             .unwrap();
         assert_eq!(result["thread"]["id"], "300");
         assert_eq!(result["messages"].as_array().unwrap().len(), 1);
-        assert_eq!(result["cache_write"]["status"], "failed");
+        assert_eq!(result["cache_write"]["status"], "partial");
         assert_eq!(result["cache_write"]["code"], "CACHE_SQLITE_ERROR");
+        assert_eq!(result["cache_write"]["saved"], 1);
+        assert_eq!(result["cache_write"]["failed"], 1);
     }
 
     #[tokio::test]
