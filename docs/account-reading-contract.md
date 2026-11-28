@@ -451,8 +451,16 @@ They do not consume `max_targets`, so they cannot starve a later allowed target.
 eligible targets considered for this bounded round, including one stopped by a
 budget before fetching. Withheld candidates are reported separately.
 
-One absolute execution deadline covers discovery and body retrieval. An expired
-budget produces `paused`, with no further HTTP reservation or cursor advancement.
+One absolute execution deadline covers discovery and body retrieval. It bounds
+Discord requests only: no request (and no HTTP reservation) starts after it, and a
+request still unanswered at the deadline is abandoned. An abandoned message-page
+request records no target failure, so the target stays due for the next round; an
+abandoned discovery request stops the job with `budget_timeout`. A response that
+arrived before the deadline is validated and committed (messages, coverage and
+target cursor in one transaction) under the 10-second write budget even when the
+deadline passes during the commit; the job then stops with `paused`. The deadline
+therefore never rolls back a page that was fetched in time, which would make the
+next round refetch it.
 Candidate listing still loads the retained fair queue, rather than claiming that
 all account-wide preprocessing has constant cost.
 
@@ -463,8 +471,7 @@ bounded chunk of retained rows) and 10 seconds for persisting one page, discover
 checkpoint or job record; ranking uses the round's remaining time. A contended
 cache therefore delays only the job, never pings or other requests' deadline
 timers. When a budget expires (`CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`, both
-`retryable: true`) or the round deadline drops in-flight cache work, the work is
-cancelled and nothing past it commits:
+`retryable: true`), the work is cancelled and nothing past it commits:
 
 - An account job stops with `paused` and the retryable cache error in
   `progress.error`; the active target records the same retryable failure. A page
@@ -475,6 +482,19 @@ cancelled and nothing past it commits:
   and settles `paused` with the remaining channels in `channels_remaining`.
 - A refetch settles `paused`; a row whose save failed keeps its
   `next_refetch_before` cursor, so resuming retries it.
+
+An account job's worker settles its terminal outcome (`finished`, `partial`,
+`paused`, `failed` or `cancelled`, with the report or error) in the daemon's
+in-memory job registry before it persists the terminal record. If the cache writer
+is held past the write budget, the worker retries the durable record with backoff
+(100 ms doubling to 5 s) while a 60-second window lasts, then gives up with a `warn` log;
+daemon startup still marks a leftover `pending`/`running` row `interrupted`. Until
+the durable row is terminal, `get_sync_progress` returns the in-memory outcome with
+`durable_record: "pending"` (also when the cache read itself fails), and
+`cancel_sync` answers `cancel_requested: false`, the terminal `status` and
+`reason: "job_already_finished"` without touching the durable row. The registry
+keeps the newest 32 settled account jobs; the single-job lock is held until the
+durable retry ends.
 
 
 ### Scoped sync jobs (`start_sync`)
@@ -514,7 +534,10 @@ between a cancel request and the worker stopping. `cancel_sync` on a non-termina
 scoped job returns `cancel_requested: true` and `status: "cancelling"`. Cancellation
 is checked before every channel (or refetch attempt, and between the bounded
 200-row cache chunks a refetch scans to find pending rows and count the remainder)
-and raced against the in-flight Discord GET, which is abandoned; the abandoned channel is neither counted
+and raced against the in-flight Discord GET, which is abandoned. A refetch also
+re-reads the channel's execution policy right before every GET, after the chunk scan
+that found the row, so an exclusion added meanwhile (or a failed policy read)
+prevents the GET and keeps that row's cursor; the abandoned channel is neither counted
 done nor failed and gets no checkpoint. The final status is `cancelled`, and the
 progress so far (`channels_done`, `channels_failed`, `channels_remaining`, refetch
 cursors) is retained. A refetch cancelled mid-run reports `remaining: null` instead

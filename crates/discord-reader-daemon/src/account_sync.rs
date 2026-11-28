@@ -1,6 +1,7 @@
 //! Account discovery and fair, resumable, bounded message retrieval.
 
 use crate::{
+    account_jobs::AccountJobHandle,
     job_cache::JobCache,
     message_lookup::parse_message,
     thread_listing::{DiscordThreadListing, ThreadListing, ThreadQuery},
@@ -183,6 +184,7 @@ pub(crate) struct AccountSyncError {
     data: Value,
 }
 impl AccountSyncError {
+    #[cfg(test)]
     pub(crate) fn payload(&self) -> Value {
         self.data.clone()
     }
@@ -464,6 +466,11 @@ pub(crate) fn create_account_job(store: &Store, id: &str, user: &str) -> Result<
 
 /// Observe inventory and perform one fair bounded retrieval round.
 ///
+/// The job's time budget bounds Discord requests only: none starts after the
+/// deadline and an unfinished one is abandoned at it. A response that arrived
+/// in time is validated and committed under `cache`'s write budget even when
+/// the deadline passes meanwhile; the job pauses afterwards.
+///
 /// Every cache access runs off the async runtime under `cache`'s budgets. A
 /// retryable cache failure (busy cache, expired budget) pauses the job like an
 /// expired time budget: the active target records the retryable failure and no
@@ -471,11 +478,12 @@ pub(crate) fn create_account_job(store: &Store, id: &str, user: &str) -> Result<
 pub(crate) async fn run_account_sync(
     client: SharedDiscordClient,
     cache: JobCache,
-    id: String,
+    mut job: AccountJobHandle,
     user: String,
     mut options: AccountSyncOptions,
 ) -> Result<Value, AccountSyncError> {
     let started = std::time::Instant::now();
+    let id = job.job_id().to_owned();
     tracing::info!(
         job_id = id.as_str(),
         max_targets = options.max_targets,
@@ -489,34 +497,52 @@ pub(crate) async fn run_account_sync(
     let budget = options
         .execution_timeout
         .unwrap_or_else(|| std::time::Duration::from_secs(options.max_duration_seconds.into()));
-    let deadline = tokio::time::Instant::now() + budget;
-    options.execution_deadline = Some(deadline);
-    let result = match tokio::time::timeout_at(
-        deadline,
-        run_account_sync_inner(client, cache.clone(), id.clone(), user, options),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(AccountSyncError {
-            data: json!({"error_source":"transport","code":"budget_timeout","retryable":true,"complete":false}),
-        }),
-    };
+    options.execution_deadline = Some(tokio::time::Instant::now() + budget);
+    let result =
+        run_account_sync_inner(client, cache.clone(), id.clone(), user.clone(), options).await;
+    job.settle(match &result {
+        Ok(report) => report.clone(),
+        Err(error) => json!({"job_id":id,"scope":"account","account_user_id":user,"status":if pauses_job(&error.data) {"paused"} else {"failed"},"error":error.data,"complete":false}),
+    });
     if let Err(error) = &result {
-        let (job, data) = (id.clone(), error.payload());
-        let recorded = cache
-            .write(move |store| record_interruption(store, &job, &data))
-            .await;
-        if let Err(store_error) = recorded {
-            tracing::warn!(
-                job_id = id.as_str(),
-                code = store_error.code(),
-                "account sync interruption not recorded"
-            );
-        }
+        persist_interruption(&cache, &id, &error.data).await;
     }
     log_account_sync_outcome(&id, &result, started.elapsed());
     result
+}
+
+/// Retry delays of a terminal record that met a busy cache.
+const SETTLE_BACKOFF: (std::time::Duration, std::time::Duration) = (
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_secs(5),
+);
+
+/// Record the interruption durably, retrying retryable cache failures with
+/// backoff within the cache's settle window. A record still missing at the
+/// next startup is normalized by `interrupt_account_jobs`.
+async fn persist_interruption(cache: &JobCache, id: &str, error: &Value) {
+    let window_end = tokio::time::Instant::now() + cache.settle_window();
+    let (mut delay, max_delay) = SETTLE_BACKOFF;
+    loop {
+        let (job, data) = (id.to_owned(), error.clone());
+        let failure = match cache
+            .write(move |store| record_interruption(store, &job, &data))
+            .await
+        {
+            Ok(()) => return,
+            Err(failure) => failure,
+        };
+        if !failure.retryable() || tokio::time::Instant::now() + delay >= window_end {
+            tracing::warn!(
+                job_id = id,
+                code = failure.code(),
+                "account sync interruption not recorded"
+            );
+            return;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(max_delay);
+    }
 }
 
 /// Whether an error leaves the job resumable (`paused`) rather than `failed`.
@@ -751,12 +777,11 @@ async fn run_round(
             job.status = "paused".into();
             break;
         }
-        let result = match tokio::time::timeout_at(deadline, source.page(&target, limit)).await {
-            Ok(result) => result,
-            Err(_) => {
-                job.status = "paused".into();
-                Err(json!({"error_source":"transport","code":"budget_timeout","retryable":true}))
-            }
+        // A request abandoned at the job's own deadline is not a target failure.
+        let Ok(result) = tokio::time::timeout_at(deadline, source.page(&target, limit)).await
+        else {
+            job.status = "paused".into();
+            break;
         };
         if state.cancelled(&job.job_id).await? {
             job.status = "cancelled".into();
@@ -847,10 +872,6 @@ async fn run_round(
                     }
                     .into(),
                 };
-                if tokio::time::Instant::now() >= deadline {
-                    job.status = "paused".into();
-                    break;
-                }
                 let count = messages.len();
                 state
                     .save_page(
@@ -1288,94 +1309,102 @@ async fn discover_inventory(
             }
         }
         tasks += 1;
-        let result: Result<Vec<Channel>, Value> = match &task {
-            DiscoveryTask::GuildPage { after } => match source.guilds(after.clone()).await {
-                Ok(guilds) => {
-                    let last = guilds.last().map(|guild| guild.id.clone());
-                    if guilds.iter().any(|guild| {
-                        guild
-                            .id
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|id| {
-                                *id > 0
-                                    && after
-                                        .as_deref()
-                                        .and_then(snowflake)
-                                        .is_none_or(|after| *id > after)
-                            })
-                            .is_none()
-                    }) || (guilds.len() == 200
-                        && last.as_deref().is_none_or(|last| {
-                            snowflake(last).unwrap_or(0)
-                                <= after.as_deref().and_then(snowflake).unwrap_or(0)
-                        }))
-                    {
-                        Err(json!({"code":"invalid_guild_pagination","retryable":false}))
-                    } else {
-                        for guild in &guilds {
-                            if !options.scope.exclude_guild_ids.contains(&guild.id) {
-                                checkpoint.pending.push_back(DiscoveryTask::GuildChannels {
-                                    guild_id: guild.id.clone(),
-                                });
+        let request = async {
+            Ok::<Result<Vec<Channel>, Value>, AccountSyncError>(match &task {
+                DiscoveryTask::GuildPage { after } => match source.guilds(after.clone()).await {
+                    Ok(guilds) => {
+                        let last = guilds.last().map(|guild| guild.id.clone());
+                        if guilds.iter().any(|guild| {
+                            guild
+                                .id
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|id| {
+                                    *id > 0
+                                        && after
+                                            .as_deref()
+                                            .and_then(snowflake)
+                                            .is_none_or(|after| *id > after)
+                                })
+                                .is_none()
+                        }) || (guilds.len() == 200
+                            && last.as_deref().is_none_or(|last| {
+                                snowflake(last).unwrap_or(0)
+                                    <= after.as_deref().and_then(snowflake).unwrap_or(0)
+                            }))
+                        {
+                            Err(json!({"code":"invalid_guild_pagination","retryable":false}))
+                        } else {
+                            for guild in &guilds {
+                                if !options.scope.exclude_guild_ids.contains(&guild.id) {
+                                    checkpoint.pending.push_back(DiscoveryTask::GuildChannels {
+                                        guild_id: guild.id.clone(),
+                                    });
+                                }
                             }
+                            if guilds.len() == 200 {
+                                checkpoint
+                                    .pending
+                                    .push_back(DiscoveryTask::GuildPage { after: last });
+                            }
+                            Ok(vec![])
                         }
-                        if guilds.len() == 200 {
-                            checkpoint
-                                .pending
-                                .push_back(DiscoveryTask::GuildPage { after: last });
-                        }
-                        Ok(vec![])
                     }
-                }
-                Err(error) => Err(error),
-            },
-            DiscoveryTask::Dms => source.channels(DiscordRequest::ListUserDmChannels).await,
-            DiscoveryTask::GuildChannels { guild_id } => source
-                .channels(DiscordRequest::GetGuildChannels {
-                    guild_id: guild_id.clone(),
-                })
-                .await
-                .map(|mut channels| {
-                    for channel in &mut channels {
-                        channel.guild_id = Some(guild_id.clone());
-                    }
-                    channels
-                }),
-            DiscoveryTask::Channel { channel_id } => {
-                source
-                    .channels(DiscordRequest::GetChannel {
-                        channel_id: channel_id.clone(),
+                    Err(error) => Err(error),
+                },
+                DiscoveryTask::Dms => source.channels(DiscordRequest::ListUserDmChannels).await,
+                DiscoveryTask::GuildChannels { guild_id } => source
+                    .channels(DiscordRequest::GetGuildChannels {
+                        guild_id: guild_id.clone(),
                     })
                     .await
-            }
-            DiscoveryTask::Threads { parent, cursor } => {
-                let (owner, parent_id) = (user.to_owned(), parent.id.clone());
-                if cache
-                    .read(move |store| store.target_sync_withheld(&owner, &parent_id))
-                    .await?
-                {
-                    Err(json!({"code":"execution_withheld","retryable":false}))
-                } else {
-                    match source.threads(parent, cursor.as_deref()).await {
-                        Ok(page) => {
-                            if let Some(cursor) = page.next_cursor {
-                                checkpoint.pending.push_back(DiscoveryTask::Threads {
-                                    parent: parent.clone(),
-                                    cursor: Some(cursor),
-                                });
-                            }
-                            if page.search_window_exhausted {
-                                checkpoint.failures.push(json!({"source":"threads","parent_id":parent.id,"code":"search_window_exhausted","retryable":false}));
-                            }
-                            Ok(page.threads)
+                    .map(|mut channels| {
+                        for channel in &mut channels {
+                            channel.guild_id = Some(guild_id.clone());
                         }
-                        Err(error) => Err(error),
+                        channels
+                    }),
+                DiscoveryTask::Channel { channel_id } => {
+                    source
+                        .channels(DiscordRequest::GetChannel {
+                            channel_id: channel_id.clone(),
+                        })
+                        .await
+                }
+                DiscoveryTask::Threads { parent, cursor } => {
+                    let (owner, parent_id) = (user.to_owned(), parent.id.clone());
+                    if cache
+                        .read(move |store| store.target_sync_withheld(&owner, &parent_id))
+                        .await?
+                    {
+                        Err(json!({"code":"execution_withheld","retryable":false}))
+                    } else {
+                        match source.threads(parent, cursor.as_deref()).await {
+                            Ok(page) => {
+                                if let Some(cursor) = page.next_cursor {
+                                    checkpoint.pending.push_back(DiscoveryTask::Threads {
+                                        parent: parent.clone(),
+                                        cursor: Some(cursor),
+                                    });
+                                }
+                                if page.search_window_exhausted {
+                                    checkpoint.failures.push(json!({"source":"threads","parent_id":parent.id,"code":"search_window_exhausted","retryable":false}));
+                                }
+                                Ok(page.threads)
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                 }
-            }
+            })
         };
-        match result {
+        // Results persist under the cache's own budget even if the deadline passes meanwhile.
+        let Ok(result) = tokio::time::timeout_at(deadline, request).await else {
+            return Err(AccountSyncError {
+                data: json!({"error_source":"transport","code":"budget_timeout","retryable":true,"complete":false}),
+            });
+        };
+        match result? {
             Ok(mut channels) => {
                 channels.retain(|channel| options.scope.channel(channel));
                 for channel in &channels {
@@ -1955,7 +1984,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn synchronous_state_work_cannot_start_http_or_save_after_deadline() {
+    async fn state_work_past_the_deadline_blocks_new_http_but_keeps_a_fetched_page() {
         for delay_before_request in [true, false] {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
             let fetched = Arc::new(AtomicBool::new(false));
@@ -1978,7 +2007,10 @@ mod tests {
             .unwrap();
             assert_eq!(report["status"], "paused");
             assert_eq!(fetched.load(Ordering::SeqCst), !delay_before_request);
-            assert!(state.state.saved.lock().unwrap().is_empty());
+            assert_eq!(
+                state.state.saved.lock().unwrap().len(),
+                usize::from(!delay_before_request)
+            );
         }
     }
 
@@ -3318,7 +3350,7 @@ mod tests {
         let error = run_account_sync(
             Arc::new(client),
             JobCache::new(Arc::clone(&store)),
-            "slow".into(),
+            crate::account_jobs::AccountJobs::new().start("slow"),
             "9".into(),
             options,
         )
@@ -3362,7 +3394,7 @@ mod tests {
         let error = run_account_sync(
             Arc::new(client),
             JobCache::new(Arc::clone(&store)),
-            "mismatch".into(),
+            crate::account_jobs::AccountJobs::new().start("mismatch"),
             "8".into(),
             AccountSyncOptions::default(),
         )
@@ -3450,6 +3482,7 @@ mod tests {
             crate::job_cache::JobCacheBudgets {
                 read: std::time::Duration::from_millis(100),
                 write,
+                ..Default::default()
             },
         )
     }
@@ -3489,7 +3522,7 @@ mod tests {
         let error = run_account_sync(
             Arc::new(client),
             short_budgets(&store, std::time::Duration::from_secs(5)),
-            "busy".into(),
+            crate::account_jobs::AccountJobs::new().start("busy"),
             "9".into(),
             AccountSyncOptions {
                 refresh_inventory: false,
@@ -3574,5 +3607,208 @@ mod tests {
             .channel_messages("1", 10, None, None)
             .unwrap()
             .is_empty());
+    }
+
+    /// One observed guild text channel `1` owned by account `9`.
+    fn seeded_store() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channel = Channel {
+            id: "1".into(),
+            guild_id: Some("10".into()),
+            kind: 0,
+            ..Default::default()
+        };
+        store
+            .observe_account_targets("9", "g", &[channel], "2026-01-01")
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn request_abandoned_at_the_deadline_keeps_the_target_due_without_a_failure() {
+        struct Hanging;
+        #[async_trait::async_trait]
+        impl AccountSource for Hanging {
+            async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+                std::future::pending().await
+            }
+        }
+        let store = seeded_store();
+        let before = store.account_targets("9").unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let report = run_round(
+            &state,
+            &Hanging,
+            job,
+            &AccountSyncOptions {
+                execution_timeout: Some(std::time::Duration::from_millis(200)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["status"], "paused");
+        assert_eq!(report["attempted"], 1);
+        assert_eq!(report["failures_total"], 0);
+        let after = &store.account_targets("9").unwrap()[0];
+        assert!(after.last_error.is_none(), "{:?}", after.last_error);
+        assert_eq!(after.next_check_at, before[0].next_check_at);
+    }
+
+    #[tokio::test]
+    async fn page_fetched_just_before_the_deadline_is_saved_and_advances_the_cursor() {
+        let store = seeded_store();
+        create_account_job(&store, "edge", "9").unwrap();
+        let budget = std::time::Duration::from_millis(800);
+        let started = tokio::time::Instant::now();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let contended = Arc::clone(&store);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            // Holding the in-memory store's only connection delays every cache
+            // call after the response until past the deadline.
+            let hold = (started + budget + std::time::Duration::from_millis(300))
+                .saturating_duration_since(tokio::time::Instant::now());
+            let (leased_tx, leased) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let lease = contended.lease_reader_for_test().unwrap();
+                leased_tx.send(()).unwrap();
+                std::thread::sleep(hold);
+                drop(lease);
+            });
+            leased.recv().unwrap();
+            tokio::time::sleep_until(started + budget - std::time::Duration::from_millis(150))
+                .await;
+            let body = r#"[{"id":"500","channel_id":"1","content":"edge","timestamp":"2026-10-07T08:30:00Z","author":{"id":"7"}}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            write.write_all(response.as_bytes()).await.unwrap();
+            write.flush().await.unwrap();
+            holder
+        });
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            1,
+        )
+        .unwrap();
+        let report = run_account_sync(
+            Arc::new(client),
+            JobCache::new(Arc::clone(&store)),
+            crate::account_jobs::AccountJobs::new().start("edge"),
+            "9".into(),
+            AccountSyncOptions {
+                refresh_inventory: false,
+                execution_timeout: Some(budget),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let holder = server.await.unwrap();
+        tokio::task::spawn_blocking(move || holder.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() > budget,
+            "the commit outlived the deadline"
+        );
+        assert_eq!(report["status"], "paused", "{report}");
+        assert_eq!(report["synced"], 1, "{report}");
+        let target = &store.account_targets("9").unwrap()[0];
+        assert_eq!(target.increment_after.as_deref(), Some("500"));
+        assert!(target.last_error.is_none(), "{:?}", target.last_error);
+        assert_eq!(
+            store.channel_messages("1", 10, None, None).unwrap().len(),
+            1
+        );
+        assert_eq!(store.account_job("edge").unwrap().unwrap().status, "paused");
+    }
+
+    #[tokio::test]
+    async fn settled_outcome_is_visible_while_the_terminal_record_waits_for_the_writer() {
+        use crate::account_jobs::{AccountJobs, LocalAccountJob};
+        for (hold_ms, settle_ms, durable) in [(1200, 5000, "paused"), (1200, 300, "pending")] {
+            let store = seeded_store();
+            create_account_job(&store, "held", "9").unwrap();
+            let (leased_tx, leased) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let holder = {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    let lease = store.lease_reader_for_test().unwrap();
+                    leased_tx.send(()).unwrap();
+                    let _ = released.recv_timeout(std::time::Duration::from_millis(hold_ms));
+                    drop(lease);
+                })
+            };
+            leased.recv().unwrap();
+            let jobs = AccountJobs::new();
+            let cache = JobCache::with_budgets(
+                Arc::clone(&store),
+                crate::job_cache::JobCacheBudgets {
+                    read: std::time::Duration::from_millis(100),
+                    write: std::time::Duration::from_millis(100),
+                    settle: std::time::Duration::from_millis(settle_ms),
+                },
+            );
+            let client = discord_api::DiscordClient::with_options(
+                discord_api::Token::new("SECRET-TOKEN").unwrap(),
+                discord_api::TokenKind::User,
+                "http://127.0.0.1:9".into(),
+                1,
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let worker = tokio::spawn(run_account_sync(
+                Arc::new(client),
+                cache,
+                jobs.start("held"),
+                "9".into(),
+                AccountSyncOptions {
+                    refresh_inventory: false,
+                    ..Default::default()
+                },
+            ));
+            let settled = loop {
+                if let Some(LocalAccountJob::Settled(progress)) = jobs.get("held") {
+                    break progress;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(1));
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            assert_eq!(settled["status"], "paused", "{settled}");
+            assert_eq!(settled["error"]["code"], "CACHE_BUSY", "{settled}");
+            assert!(
+                !holder.is_finished(),
+                "settled only after the writer was released"
+            );
+            let error = worker.await.unwrap().unwrap_err().payload();
+            assert_eq!(error["retryable"], true, "{error}");
+            let _ = release.send(());
+            holder.join().unwrap();
+            assert!(started.elapsed() < std::time::Duration::from_secs(4));
+            let job = store.account_job("held").unwrap().unwrap();
+            assert_eq!(job.status, durable);
+        }
     }
 }

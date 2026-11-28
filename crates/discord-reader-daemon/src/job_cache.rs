@@ -18,6 +18,8 @@ pub(crate) struct JobCacheBudgets {
     pub(crate) read: Duration,
     /// Persisting one fetched page, checkpoint or job record.
     pub(crate) write: Duration,
+    /// Total time a finished job keeps retrying its terminal record.
+    pub(crate) settle: Duration,
 }
 
 impl Default for JobCacheBudgets {
@@ -25,6 +27,7 @@ impl Default for JobCacheBudgets {
         Self {
             read: Duration::from_secs(5),
             write: Duration::from_secs(10),
+            settle: Duration::from_secs(60),
         }
     }
 }
@@ -43,6 +46,11 @@ impl JobCache {
 
     pub(crate) fn with_budgets(store: Arc<Store>, budgets: JobCacheBudgets) -> Self {
         Self { store, budgets }
+    }
+
+    /// How long a finished job keeps retrying its terminal record.
+    pub(crate) fn settle_window(&self) -> Duration {
+        self.budgets.settle
     }
 
     /// Run a read-only query within the read budget.
@@ -105,6 +113,7 @@ mod tests {
             JobCacheBudgets {
                 read: Duration::from_millis(100),
                 write: Duration::from_millis(200),
+                ..JobCacheBudgets::default()
             },
         );
         let started = Instant::now();

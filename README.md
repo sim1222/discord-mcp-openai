@@ -428,8 +428,12 @@ SQLiteスキーマ不整合は `CACHE_SCHEMA_MISMATCH` / RPC `-32004` /
 `start_sync` の `job_id` を `get_sync_progress` に渡し、`attempted` /
 `refetched` / `remaining` / `remaining_channels` / `failures` /
 `next_refetch_before` を確認します。
-`paused` は上限に達して未処理が残る状態、`done_with_gaps` は取得不能等が
-残る状態です。`failed` のキャッシュエラーは先に原因を解消してください。
+`paused` は上限に達して未処理が残る状態、またはキャッシュの一時的な失敗
+（`CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`、`retryable: true`）で中断した状態、
+`done_with_gaps` は取得不能等が残る状態です。一時的な失敗で中断した場合、
+保存に失敗した行のカーソルは進まないため、返された `next_refetch_before` で
+続行するとその行から再試行します。`failed`（再試行不可のキャッシュエラー）は
+先に原因を解消してください。
 続きを取得する際は、同じ対象で `next_refetch_before` のマップを
 `start_sync.refetch_before` にそのまま渡します。各チャンネルの値は最後に
 試行したメッセージIDで、それより古い未取得行を取得します。失敗した新しい

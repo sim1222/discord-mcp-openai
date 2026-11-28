@@ -181,8 +181,29 @@ fn cache_failure(channel: &str, error: &StoreError) -> Value {
     }})
 }
 
+/// Whether policy still lets the job read `channel`; a denial or failed policy
+/// read is recorded in `report` and must stop the channel before any request.
+async fn execution_allowed(
+    cache: &dyn RefetchCache,
+    channel: &str,
+    report: &mut RefetchReport,
+) -> Result<bool, StoreError> {
+    match cache.withheld(channel).await {
+        Ok(false) => Ok(true),
+        Ok(true) => {
+            report.failures.push(json!({"channel_id":channel,"error":{"code":"execution_withheld","layer":"orchestration_approval","retryable":false,"http_status":null,"discord_code":null}}));
+            Ok(false)
+        }
+        Err(error) => {
+            report.failures.push(cache_failure(channel, &error));
+            Err(error)
+        }
+    }
+}
+
 /// Attempts each selected pending row once; refreshed rows persist as the resume state.
 ///
+/// Policy is checked before scanning a channel and again right before every lookup.
 /// Cancellation is checked before every attempt and every cache chunk and races the
 /// in-flight lookup; a cancelled run reports `cancelled` with its continuation cursors
 /// and skips the remaining-row count. A retryable cache failure (busy cache, expired
@@ -219,14 +240,10 @@ pub(crate) async fn run_refetch(
             if cancel.is_cancelled() {
                 break;
             }
-            match cache.withheld(channel).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    report.failures.push(json!({"channel_id":channel,"error":{"code":"execution_withheld","layer":"orchestration_approval","retryable":false,"http_status":null,"discord_code":null}}));
-                    break;
-                }
+            match execution_allowed(cache, channel, &mut report).await {
+                Ok(true) => {}
+                Ok(false) => break,
                 Err(error) => {
-                    report.failures.push(cache_failure(channel, &error));
                     cache_failed = Some(error);
                     break;
                 }
@@ -246,6 +263,15 @@ pub(crate) async fn run_refetch(
                 channel_exhausted = true;
                 break;
             };
+            // Finding the row may have awaited several chunks; the policy may have changed since.
+            match execution_allowed(cache, channel, &mut report).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    cache_failed = Some(error);
+                    break;
+                }
+            }
             let Some(outcome) = cancel.run(lookup.lookup(channel, &id)).await else {
                 break;
             };
@@ -424,6 +450,80 @@ mod tests {
         assert_eq!(report.attempted, 1);
         assert_eq!(report.next_refetch_before["200"], "20");
         assert_eq!(report.failures[0]["error"]["code"], "execution_withheld");
+    }
+
+    /// Withholds or fails policy reads once the scan has moved past its first chunk.
+    struct PolicyChangesDuringScan {
+        chunks: std::sync::atomic::AtomicUsize,
+        fail_read: bool,
+    }
+
+    #[async_trait]
+    impl RefetchCache for PolicyChangesDuringScan {
+        async fn withheld(&self, _: &str) -> Result<bool, StoreError> {
+            if self.chunks.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                Ok(false)
+            } else if self.fail_read {
+                Err(StoreError::Busy)
+            } else {
+                Ok(true)
+            }
+        }
+        async fn chunk(&self, _: &str, before: Option<&str>) -> Result<RetainedChunk, StoreError> {
+            self.chunks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(match before {
+                Some("100") => RetainedChunk {
+                    pending: vec!["20".into()],
+                    next_before: None,
+                },
+                _ => RetainedChunk {
+                    pending: vec![],
+                    next_before: Some("100".into()),
+                },
+            })
+        }
+        async fn save(&self, _: &Message) -> Result<(), StoreError> {
+            unreachable!("no lookup may run")
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_change_between_chunk_reads_prevents_the_lookup_and_keeps_the_cursor() {
+        struct CountingLookup(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl MessageLookup for CountingLookup {
+            async fn lookup(&self, channel: &str, id: &str) -> Result<LocatedMessage, LookupError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Lookup.lookup(channel, id).await
+            }
+        }
+        for (fail_read, code, status) in [
+            (false, "execution_withheld", "done_with_gaps"),
+            (true, "CACHE_BUSY", "paused"),
+        ] {
+            let cache = PolicyChangesDuringScan {
+                chunks: std::sync::atomic::AtomicUsize::new(0),
+                fail_read,
+            };
+            let lookup = CountingLookup(std::sync::atomic::AtomicUsize::new(0));
+            let before = HashMap::from([("200".to_owned(), "500".to_owned())]);
+            let report = run_refetch(
+                &cache,
+                &lookup,
+                &Progress::default(),
+                &["200".into()],
+                10,
+                &before,
+                &CancelSignal::new(),
+            )
+            .await;
+            assert_eq!(lookup.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(report.attempted, 0);
+            assert_eq!(report.next_refetch_before["200"], "500");
+            assert_eq!(report.failures[0]["error"]["code"], code);
+            assert_eq!(report.status, status);
+        }
     }
 
     #[tokio::test]
@@ -704,6 +804,7 @@ mod tests {
                 crate::job_cache::JobCacheBudgets {
                     read: std::time::Duration::from_millis(150),
                     write: std::time::Duration::from_millis(150),
+                    ..Default::default()
                 },
             ),
             Some("9".into()),
