@@ -426,6 +426,34 @@ mod tests {
     }
 
     #[test]
+    fn live_read_descriptions_advertise_cache_write_and_coverage_errors() {
+        let tools = DiscordReaderTools::tool_router().list_all();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for name in [
+            "list_guilds",
+            "read_thread",
+            "search_messages",
+            "search_server_side",
+            "recent_messages",
+            "messages_before",
+            "messages_after",
+            "message_context",
+        ] {
+            assert!(description(name).contains("cache_write"), "{name}");
+        }
+        for name in ["search_messages", "messages_after"] {
+            assert!(description(name).contains("coverage.error"), "{name}");
+        }
+    }
+
+    #[test]
     fn current_start_sync_discovery_advertises_refetch_arguments() {
         let tool = DiscordReaderTools::tool_router()
             .list_all()

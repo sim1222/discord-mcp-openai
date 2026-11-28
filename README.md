@@ -260,24 +260,24 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 | `start_account_sync` | `max_targets=50`, `page_size=100`, `refresh_inventory=true` | 未確認優先の公平な永続同期ラウンド |
 | `cancel_sync` | `job_id` | ローカル同期取消 |
 | `record_inbox_state` | `channel_id`, `message_id`, 通知・対応・完了の確認情報 | 既読と独立したローカル記録 |
-| `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}]}` |
+| `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}],"cache_write":{...}}`。保存は1トランザクションで、`cache_write` は `ok` / `partial` (`saved`・`failed` 件数付き) / `failed` (保存を確認できない。commit 済みの場合もあり再実行は安全) |
 | `list_channels` | `guild_id` | チャンネル列挙 (活動ID・ID由来の時刻・取得時刻・情報源を含む) |
 | `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id)。一時障害時は最後に観測した一覧を `source:"cache"` で返す |
 | `list_changed_channels` | `guild_id?`, `limit=50`, `cursor?` | 保存済み活動IDと同期カーソルの比較 (未同期・活動更新、HTTPなし) |
-| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。一時障害時はキャッシュ (`stale:true`) |
-| `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング。一時障害時はキャッシュ (`stale:true`) |
-| `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着)。一時障害時はキャッシュ (`stale:true`、`next_after_message_id` は入力IDのまま、キャッシュ閲覧は `cache_next_after_message_id`) |
+| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。保存に失敗しても live のページを返し `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
+| `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング。保存失敗は `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
+| `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着)。保存失敗は `cache_write`、保存済み範囲を読めない場合は `coverage.error` で報告し live のページは返す。一時障害時はキャッシュ (`stale:true`、`next_after_message_id` は入力IDのまま、キャッシュ閲覧は `cache_next_after_message_id`) |
 | `get_message` | `channel_id`, `message_id` | メッセージ 1 件 (返信先をキャッシュ優先で解決して内包)。一時障害時は同一チャンネルのキャッシュ |
-| `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話。一時障害時はキャッシュ |
+| `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話。中心と前後ページの保存結果を `cache_write` で集計。一時障害時はキャッシュ |
 | `get_message_raw` | `channel_id`, `message_id` | 元 API レスポンスの原文 + 正規化結果 (空本文調査用) |
 | `get_attachment` | `channel_id`, `message_id` | 添付ファイルのメタデータと取得 URL |
 | `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント |
 | `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別)。除外対象はSQLで走査前 (LIMIT前) に除かれる。1リクエスト全体に60秒の絶対期限 (RPC期限80秒より手前) があり、ID解決・`refresh`・走査・カバレッジ・エンリッチ・スナップショット保存が共有する。`refresh=true` は合計20秒まで (期限が近ければ短縮)、未試行チャンネルは `refresh_budget_exhausted` として記録。走査15秒・エンリッチは走査開始から20秒まで、キャッシュが混雑していても期限前に部分結果を返す (`time_budget` / `coverage_time_budget` / `enriched=false`)。スナップショットを期限内に保存できない場合は1ページ目のみ `snapshot_unavailable:true`、`has_more:false`、`next_cursor:null` で返す。切断されたリクエストはスナップショットを書かない。スナップショット最大2 MiB (超過分は古いヒットから落とし `response_truncated` で報告) |
 | `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、除外対象を除いた最大200候補走査 (除外行込みで1ページ最大250,000索引エントリ)、本文プレビュー、JSON最大12 KiB。2秒で SQL を中断して読み取り接続を返し `RECENT_MENTIONS_TIMEOUT`、空き接続がなければ即 `CACHE_BUSY`。MCP待機最大3秒 |
 | `list_replies` | 同上 | 自分への返信の一覧。キャッシュ済み返信先の作者で証明した場合は `classification_evidence.reply_target_author_source="cached_target_row"` (`reply_to.referenced` は観測どおり null のまま) |
-| `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象) |
-| `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定) |
-| `read_thread` | `thread_id`, `limit=100` | スレッド読み取り |
+| `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象)。`coverage` を読めない場合は `coverage.error`。`refresh` で取得したページの保存結果は `cache_write` (refresh なしは `null`)、保存失敗でも既存キャッシュを検索 |
+| `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定)。ヒットの保存結果は `cache_write` |
+| `read_thread` | `thread_id`, `limit=100` | スレッド読み取り。スレッド情報とメッセージページの保存結果を `cache_write` で集計 (`partial` は `saved`/`failed` 件数付き)。保存に失敗しても live の結果を返す |
 | `list_threads` | `channel_id`, `guild_id?`, `filter?` (active/archived/all), `limit=50`, `cursor?` | 親チャンネルのスレッド検索 (実効上限25件、joined・guild単独は未対応) |
 | `get_member` | `guild_id`, `user_id?` | サーバー内の自分の member / roles |
 | `get_sync_status` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | キャッシュの集計。詳細は対象指定・ページング |
@@ -725,8 +725,10 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
   止まらず、予算切れは retryable な `CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`
   (`error.code = -32004`) で返ります。打ち切られた RPC のキャッシュ処理も中断されます。
 - Discord から取得したデータの保存は best-effort です。`list_guilds` / `read_thread` /
-  `search_server_side` は保存に失敗しても live の結果を返し、
-  `cache_write: {status: "ok"|"partial"|"failed", code, retryable}` で保存結果を示します。
+  `search_server_side` / `recent_messages` / `messages_before` / `messages_after` /
+  `message_context` (および `refresh` 付き `search_messages`) は保存に失敗しても live の結果を返し、
+  `cache_write: {status: "ok"|"partial"|"failed", code, retryable}` で保存結果を示します
+  (`partial` には `saved` / `failed` の件数が付きます)。
   返信プレビューは live 取得した時点で添付し、保存は残り予算内で行います
   (保存失敗は `cache_writes_failed` としてログに数えるだけで、プレビューは失われません)。
   ログの `live_lookups_attempted` は試行数、`live_lookups_resolved` は成功数です。

@@ -43,9 +43,13 @@ pub struct ListThreadsArgs {
 impl DiscordReaderTools {
     /// Read the messages of a thread.
     ///
-    /// Returns JSON: `{"thread": {...}, "messages": [...]}`. The thread entry
-    /// has `id`, `name`, `parent_id` and `kind`; messages use the normalized
-    /// message shape.
+    /// Returns JSON: `{"thread": {...}, "messages": [...], "cache_write":
+    /// {...}}`. The thread entry has `id`, `name`, `parent_id` and `kind`;
+    /// messages use the normalized message shape. Both live answers are
+    /// returned even when caching them fails: `cache_write` counts the thread
+    /// metadata and the message page as two units (`ok`, `partial` with
+    /// `saved`/`failed`, or `failed`, plus the first failure's `code` and
+    /// `retryable`).
     #[tool(name = "read_thread")]
     pub async fn read_thread(
         &self,

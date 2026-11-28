@@ -611,10 +611,13 @@ payload and runtime revision before assigning the cause.
 and `message_context` answer within the connector's call deadline even while
 Discord rate limits or fails. The live part of each call (policy check, main
 request, and for `message_context` both context pages) runs under a 24 s local
-deadline. Reply previews then share one 5 s deadline that starts with the first
-reply needing resolution and covers its policy checks, cache reads and at most 5
-live lookups (saving their results to the cache included), so a live answer
-finishes within about 30 s. A cached fallback
+deadline. The read then saves what it fetched within one 10 s persistence
+budget (`messages_after` also reads its stored
+ranges within 5 s), outside that deadline, so a slow cache never turns a
+fetched page into a fallback. Reply previews then share one 5 s deadline that
+starts with the first reply needing resolution and covers its policy checks,
+cache reads and at most 5 live lookups (saving their results to the cache
+included), so a live answer finishes within about 45 s. A cached fallback
 adds its policy re-check (two cache reads of at most 5 s each), the cached read
 (at most 5 s) and cache-only reply resolution (one shared 5 s deadline): at most
 about 45 s, well inside the 80 s RPC deadline. Every bounded cache read gives up
@@ -681,17 +684,42 @@ previews resolved`) with the route, `cache_hits`, `live_lookups_attempted`
 
 ### Cache writes behind live answers
 
-`list_guilds`, `read_thread` and `search_server_side` persist what they fetched
-from Discord, but a cache that is busy or failing never costs the live answer.
-Their responses carry `cache_write: {status, code, retryable}`: `status` is
-`ok` (everything saved; `code:null`, `retryable:false`), `partial` (some items,
-e.g. some guilds of `list_guilds`, were not saved; `code` is the first failure)
-or `failed` (nothing saved). `retryable:true` (`CACHE_BUSY`,
-`CACHE_DEADLINE_EXCEEDED`) means repeating the call later will likely cache it;
-other codes point at database diagnostics. Each non-`ok` write is logged once at
-`warn` with the operation and code only.
+`list_guilds`, `read_thread`, `search_server_side`, the live page reads
+(`recent_messages`, `messages_before`, `messages_after`, `message_context`) and
+`search_messages` with `refresh` persist what they fetched from Discord, but a
+cache that is busy or failing never costs the live answer. Fetching and saving
+are separate steps. Page cursors must be numeric message ids
+(`INVALID_PARAMS` before any request otherwise). A page is validated against
+its request (every message of the requested channel, a valid snowflake id, no
+duplicates, at most the requested count, strictly inside the `before`/`after`
+cursors; otherwise `invalid_response`), then saved with the coverage it proves
+in one transaction, outside the live-read deadline.
+Responses carry `cache_write: {status, code, retryable}`: `status` is `ok`
+(everything saved; `code:null`, `retryable:false`), `partial` (some units were
+not saved; adds `saved` and `failed` unit counts, `code` is the first failure)
+or `failed` (no save confirmed). Units are one guild of `list_guilds`; the thread
+metadata and the message page of `read_thread`; the target message and each
+fetched side page of `message_context`; a single page or hit set elsewhere.
+`list_guilds` saves all guilds in one transaction: a guild rejected by a
+constraint is skipped under its own savepoint, any other failure (including a
+commit refused at the deadline) saves nothing and reports `failed`. A
+`CACHE_DEADLINE_EXCEEDED` reported because the request stopped waiting can, in
+a narrow race, follow a commit that landed; repeating the call is safe.
+`retryable:true` (`CACHE_BUSY`, `CACHE_DEADLINE_EXCEEDED`) means repeating the
+call later will likely cache it; other codes point at database diagnostics.
+Each non-`ok` write is logged once at `warn` with the operation and code only.
+Cached fallbacks (`stale:true`) save nothing and carry no `cache_write`.
+`search_messages` without a performed refresh reports `cache_write:null`.
+`message_context` saves the parts it fetched under one budget even when a later
+part fails transiently, so its cached fallback can serve them. The inbox
+`refresh` still treats a failed page save as a failed channel refresh, since
+its scan reads the cache.
 
 `search_messages` scoped to one `channel_id` reads its `coverage` envelope from
 the cache. If that read fails, the search still answers and `coverage` carries
 `from:null`, `to:null` plus `error: {code, retryable}`; this is not evidence of
 missing coverage. Without `error`, null bounds mean no coverage is recorded.
+`messages_after` likewise returns its live page when the stored ranges cannot
+be read, with `coverage: {ranges:null, gaps:null, has_gaps:null,
+complete:false, error:{code, retryable}}`; its cursor fields come from the live
+page.

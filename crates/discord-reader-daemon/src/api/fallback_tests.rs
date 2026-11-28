@@ -277,6 +277,26 @@ async fn message_context_falls_back_to_cached_conversation() {
 }
 
 #[tokio::test]
+async fn message_context_falls_back_to_the_parts_fetched_before_a_failure() {
+    let target = json!([wire("10", "200", None)]).to_string();
+    let before = json!([wire("9", "200", None)]).to_string();
+    let mock = spawn_mock(responses(&[(200, &target), (200, &before), UNAVAILABLE])).await;
+    let (api, _store) = api_for(&mock.base);
+    let result = api
+        .message_context(ContextParams {
+            channel_id: "200".into(),
+            message_id: "10".into(),
+            before: 1,
+            after: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result["source"], "cache");
+    assert_eq!(result["message"]["id"], "10");
+    assert_eq!(ids(&result["before"]), ["9"]);
+}
+
+#[tokio::test]
 async fn list_dms_falls_back_to_the_last_observed_list() {
     let dms = r#"[{"id":"300","type":1,"last_message_id":"90","recipients":[{"id":"8","username":"bob"}]},{"id":"400","type":0}]"#;
     let mock = spawn_mock(responses(&[(200, dms), UNAVAILABLE])).await;

@@ -98,7 +98,10 @@ impl DiscordReaderTools {
     /// message has `id`, `channel_id`, `guild_id`, `author` (`id`, `name`),
     /// `timestamp`, `content`, optional `reply_to`, and minimal
     /// `attachments` / `embeds` metadata. Fetched messages are cached
-    /// locally so `search_messages` can find them later.
+    /// locally so `search_messages` can find them later; a live page is
+    /// returned even when caching it fails, and `cache_write: {status, code,
+    /// retryable}` (`ok` or `failed`) says whether it was saved. Cached
+    /// fallbacks (`stale: true`) carry no `cache_write`.
     #[tool(name = "recent_messages")]
     pub async fn recent_messages(
         &self,
@@ -116,6 +119,7 @@ impl DiscordReaderTools {
     ///
     /// Returns messages older than `before_message_id`, newest first. Pass
     /// the oldest message ID you have seen to continue deeper into history.
+    /// Live pages carry `cache_write` as in `recent_messages`.
     #[tool(name = "messages_before")]
     pub async fn messages_before(
         &self,
@@ -162,7 +166,9 @@ impl DiscordReaderTools {
     /// `reply_to.status` telling whether it was `resolved`, `deleted`,
     /// `forbidden`, `bot_only`, `not_observed`, `unavailable` or `unknown`.
     /// Only an explicit deleted-reference observation proves `deleted`;
-    /// absence from a lookup page is `not_observed`.
+    /// absence from a lookup page is `not_observed`. Live answers carry
+    /// `cache_write` counting the target message and each fetched side page
+    /// as units (`ok`, `partial` with `saved`/`failed`, or `failed`).
     #[tool(name = "message_context")]
     pub async fn message_context(
         &self,
@@ -195,6 +201,9 @@ impl DiscordReaderTools {
     /// covered_from/to are this page's minimum/maximum observed IDs, null
     /// when empty. Coverage ranges are stored observations, not proof of
     /// complete history; gaps identify unproven intervals between them.
+    /// `cache_write` says whether this live page was saved. If the stored
+    /// ranges cannot be read, the page is still returned with null
+    /// `ranges`/`gaps`/`has_gaps` and `coverage.error: {code, retryable}`.
     #[tool(name = "messages_after")]
     pub async fn messages_after(
         &self,

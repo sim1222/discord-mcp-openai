@@ -7,10 +7,12 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheWrite {
     Saved,
-    /// Some items were saved and some were not; `code` is the first failure.
+    /// `saved` items were saved and `failed` were not; `code` is the first failure.
     Partial {
         code: &'static str,
         retryable: bool,
+        saved: usize,
+        failed: usize,
     },
     Failed {
         code: &'static str,
@@ -34,9 +36,15 @@ impl CacheWrite {
     pub(crate) fn to_json(self) -> Value {
         match self {
             Self::Saved => json!({"status": "ok", "code": null, "retryable": false}),
-            Self::Partial { code, retryable } => {
-                json!({"status": "partial", "code": code, "retryable": retryable})
-            }
+            Self::Partial {
+                code,
+                retryable,
+                saved,
+                failed,
+            } => json!({
+                "status": "partial", "code": code, "retryable": retryable,
+                "saved": saved, "failed": failed,
+            }),
             Self::Failed { code, retryable } => {
                 json!({"status": "failed", "code": code, "retryable": retryable})
             }
@@ -51,10 +59,12 @@ impl CacheWrite {
     }
 }
 
-/// Per-item save outcomes of one response, combined into one [`CacheWrite`].
+/// Outcomes of the separately saved units behind one response (a guild, a
+/// thread's metadata, a message page), combined into one [`CacheWrite`].
 #[derive(Debug, Default)]
 pub(crate) struct CacheWriteTally {
     saved: usize,
+    failed: usize,
     first_failure: Option<(&'static str, bool)>,
 }
 
@@ -63,6 +73,7 @@ impl CacheWriteTally {
         match result {
             Ok(_) => self.saved += 1,
             Err(error) => {
+                self.failed += 1;
                 self.first_failure
                     .get_or_insert((error.code(), error.retryable()));
             }
@@ -72,7 +83,12 @@ impl CacheWriteTally {
     pub(crate) fn outcome(&self) -> CacheWrite {
         match self.first_failure {
             None => CacheWrite::Saved,
-            Some((code, retryable)) if self.saved > 0 => CacheWrite::Partial { code, retryable },
+            Some((code, retryable)) if self.saved > 0 => CacheWrite::Partial {
+                code,
+                retryable,
+                saved: self.saved,
+                failed: self.failed,
+            },
             Some((code, retryable)) => CacheWrite::Failed { code, retryable },
         }
     }
@@ -105,7 +121,8 @@ mod tests {
         tally.record(&Err::<(), _>(StoreError::Busy));
         assert_eq!(
             tally.outcome().to_json(),
-            json!({"status": "partial", "code": "CACHE_DEADLINE_EXCEEDED", "retryable": true})
+            json!({"status": "partial", "code": "CACHE_DEADLINE_EXCEEDED", "retryable": true,
+                "saved": 1, "failed": 2})
         );
         let mut all_failed = CacheWriteTally::default();
         all_failed.record(&Err::<(), _>(StoreError::Busy));

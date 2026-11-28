@@ -69,7 +69,12 @@ impl DiscordReaderTools {
     /// `channel_id`, `author_id`, `after`, `before` before asking for wide
     /// searches. Page with `next_cursor`/`has_more`; `coverage` states which
     /// span of messages the search actually covered, so zero results are
-    /// meaningful only within that span.
+    /// meaningful only within that span. If that span cannot be read,
+    /// `coverage.error: {code, retryable}` is set and the null bounds are not
+    /// evidence of missing coverage. `cache_write` is null unless `refresh`
+    /// fetched a page; then it reports whether that page was saved (`ok` or
+    /// `failed` with `code`, `retryable`) and a failed save still searches the
+    /// existing cache.
     #[tool(name = "search_messages")]
     pub async fn search_messages(
         &self,
@@ -104,7 +109,9 @@ impl DiscordReaderTools {
     /// Discord search syntax (quoted phrases, `OR`, `from:`, `mentions:`,
     /// `has:`, `before:`/`after:`). `next_cursor`/`has_more` page through
     /// `total_results`; failures (bot-only, forbidden) are reported as
-    /// structured errors rather than an empty result.
+    /// structured errors rather than an empty result. Hits are returned even
+    /// when caching them fails; `cache_write: {status, code, retryable}`
+    /// reports whether they were saved.
     #[tool(name = "search_server_side")]
     pub async fn search_server_side(
         &self,
