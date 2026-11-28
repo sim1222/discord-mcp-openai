@@ -176,7 +176,7 @@ impl Store {
         workflow.validate()?;
         let workflow_json = serde_json::to_string(workflow)
             .map_err(|_| StoreError::Data("invalid workflow state".into()))?;
-        self.conn.lock().expect("store lock").execute(
+        self.writer()?.execute(
             "INSERT INTO inbox_workflow(account_user_id,channel_id,message_id,workflow_json) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,channel_id,message_id) DO UPDATE SET workflow_json=excluded.workflow_json,revision=inbox_workflow.revision+1",
             params![workflow.account_user_id,workflow.channel_id,workflow.message_id,workflow_json],
         )?;
@@ -216,7 +216,7 @@ impl Store {
         patch: &InboxWorkflowPatch,
     ) -> Result<WorkflowRevision, WorkflowUpdateError> {
         validate_ids(user, channel, message)?;
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -288,6 +288,44 @@ mod tests {
             .unwrap();
         assert_eq!(delivery.notification_status, "not_recorded");
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn workflow_writes_that_outlived_their_limit_waiting_for_the_writer_never_commit() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_inbox_workflow(&state()).unwrap();
+        let bounded = store.bounded(crate::sqlite::AccessLimit::until(
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+        ));
+        let patch = InboxWorkflowPatch {
+            expected_version: 1,
+            notified_at: FieldPatch::Set("2026-10-10T10:00:00Z".into()),
+            ..InboxWorkflowPatch::default()
+        };
+        let (patched, recorded) = super::super::access::while_writer_held(
+            &store,
+            std::time::Duration::from_millis(200),
+            || {
+                (
+                    bounded.patch_inbox_workflow("7", "200", "300", &patch),
+                    bounded.record_inbox_workflow(&InboxWorkflow {
+                        notified_at: Some("2026-10-10T10:00:00Z".into()),
+                        ..state()
+                    }),
+                )
+            },
+        );
+        let WorkflowUpdateError::Store(error) = patched.unwrap_err() else {
+            panic!("expected a cache error");
+        };
+        assert!(error.retryable(), "{error:?}");
+        assert!(recorded.unwrap_err().retryable());
+        let revision = store
+            .inbox_workflow_revision("7", "200", "300")
+            .unwrap()
+            .unwrap();
+        assert_eq!(revision.version, 1);
+        assert_eq!(revision.workflow, state());
     }
 
     #[test]

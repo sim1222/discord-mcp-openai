@@ -461,7 +461,7 @@ impl Store {
         channels: &[String],
         at: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         for (kind, ids) in [("guild", guilds), ("channel", channels)] {
             for id in ids {
@@ -499,7 +499,7 @@ impl Store {
         generation: &str,
         at: &str,
     ) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("INSERT INTO account_inventory(generation,account_user_id,started_at,status) VALUES(?1,?2,?3,'running')", params![generation,user,at])?;
+        self.writer()?.execute("INSERT INTO account_inventory(generation,account_user_id,started_at,status) VALUES(?1,?2,?3,'running')", params![generation,user,at])?;
         Ok(())
     }
 
@@ -511,7 +511,7 @@ impl Store {
         channels: &[Channel],
         at: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         for channel in channels
             .iter()
@@ -530,7 +530,7 @@ impl Store {
         at: &str,
         report: &Value,
     ) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("UPDATE account_inventory SET refreshed_at=?2,status='partial',discovery_json=?3 WHERE generation=?1",params![generation,at,report.to_string()])?;
+        self.writer()?.execute("UPDATE account_inventory SET refreshed_at=?2,status='partial',discovery_json=?3 WHERE generation=?1",params![generation,at,report.to_string()])?;
         Ok(())
     }
 
@@ -593,7 +593,7 @@ impl Store {
         at: &str,
         reason: &str,
     ) -> Result<usize, StoreError> {
-        Ok(self.conn.lock().expect("store lock").execute("UPDATE account_inventory SET status='interrupted',discovery_json=json_patch(CASE WHEN json_valid(discovery_json) THEN discovery_json ELSE '{}' END,json_object('complete',json('false'),'interruption',?3,'interrupted_at',?2,'reasons',json_array('inventory_discovery_interrupted','inventory_discovery_not_proven_exhaustive'))) WHERE status='running' AND (?1 IS NULL OR generation=?1)",params![generation,at,reason])?)
+        Ok(self.writer()?.execute("UPDATE account_inventory SET status='interrupted',discovery_json=json_patch(CASE WHEN json_valid(discovery_json) THEN discovery_json ELSE '{}' END,json_object('complete',json('false'),'interruption',?3,'interrupted_at',?2,'reasons',json_array('inventory_discovery_interrupted','inventory_discovery_not_proven_exhaustive'))) WHERE status='running' AND (?1 IS NULL OR generation=?1)",params![generation,at,reason])?)
     }
 
     /// Return all retained targets, including blocked and previously seen targets.
@@ -639,7 +639,7 @@ impl Store {
 
     /// Append observation evidence while retaining the successful checkpoint at that time.
     pub fn record_account_gap(&self, outcome: &AccountGapOutcome<'_>) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("INSERT INTO account_gaps(account_user_id,channel_id,layer,status,reason,observed_at,last_success_at,last_success_cursor,error_json) VALUES(?1,?2,?3,?4,?5,?6,COALESCE((SELECT body_last_success_at FROM channel_sync WHERE channel_id=?2),(SELECT last_checked_at FROM account_targets WHERE account_user_id=?1 AND channel_id=?2)),COALESCE((SELECT increment_after FROM account_targets WHERE account_user_id=?1 AND channel_id=?2),(SELECT last_synced_message_id FROM channel_sync WHERE channel_id=?2)),?7)", params![outcome.account_user_id,outcome.channel_id,outcome.layer,outcome.status,outcome.reason,outcome.observed_at,outcome.evidence.to_string()])?;
+        self.writer()?.execute("INSERT INTO account_gaps(account_user_id,channel_id,layer,status,reason,observed_at,last_success_at,last_success_cursor,error_json) VALUES(?1,?2,?3,?4,?5,?6,COALESCE((SELECT body_last_success_at FROM channel_sync WHERE channel_id=?2),(SELECT last_checked_at FROM account_targets WHERE account_user_id=?1 AND channel_id=?2)),COALESCE((SELECT increment_after FROM account_targets WHERE account_user_id=?1 AND channel_id=?2),(SELECT last_synced_message_id FROM channel_sync WHERE channel_id=?2)),?7)", params![outcome.account_user_id,outcome.channel_id,outcome.layer,outcome.status,outcome.reason,outcome.observed_at,outcome.evidence.to_string()])?;
         Ok(())
     }
 
@@ -783,7 +783,7 @@ impl Store {
         channel: &str,
         at: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         let changed = tx.execute("UPDATE account_targets SET last_attempt_at=?3,attempt_sequence=(SELECT COALESCE(MAX(attempt_sequence),0)+1 FROM account_targets WHERE account_user_id=?1) WHERE account_user_id=?1 AND channel_id=?2",params![user,channel,at])?;
         if changed == 1 {
@@ -811,7 +811,7 @@ impl Store {
         messages: &[Message],
         checkpoint: &TargetCheckpoint,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         for message in messages {
             if message.channel_id != channel {
@@ -872,7 +872,7 @@ impl Store {
             .saturating_add(999)
             .saturating_div(1000)
             .max(300);
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         let next_check: Option<String> = tx.query_row(
             "SELECT strftime('%Y-%m-%dT%H:%M:%SZ',?1,?2)",
@@ -898,7 +898,7 @@ impl Store {
 
     /// Save progress while preserving cancellation requested by another task.
     pub fn save_account_job(&self, job: &AccountJob) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("INSERT INTO account_sync_jobs(job_id,account_user_id,generation,status,created_at,updated_at,cancel_requested,progress_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(job_id) DO UPDATE SET generation=excluded.generation,status=excluded.status,updated_at=excluded.updated_at,cancel_requested=MAX(account_sync_jobs.cancel_requested,excluded.cancel_requested),progress_json=excluded.progress_json",params![job.job_id,job.account_user_id,job.generation,job.status,job.created_at,job.updated_at,job.cancel_requested,job.progress.to_string()])?;
+        self.writer()?.execute("INSERT INTO account_sync_jobs(job_id,account_user_id,generation,status,created_at,updated_at,cancel_requested,progress_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(job_id) DO UPDATE SET generation=excluded.generation,status=excluded.status,updated_at=excluded.updated_at,cancel_requested=MAX(account_sync_jobs.cancel_requested,excluded.cancel_requested),progress_json=excluded.progress_json",params![job.job_id,job.account_user_id,job.generation,job.status,job.created_at,job.updated_at,job.cancel_requested,job.progress.to_string()])?;
         Ok(())
     }
 
@@ -909,7 +909,7 @@ impl Store {
 
     /// Request cancellation without discarding successful page checkpoints.
     pub fn request_account_cancel(&self, id: &str, at: &str) -> Result<bool, StoreError> {
-        Ok(self.conn.lock().expect("store lock").execute("UPDATE account_sync_jobs SET cancel_requested=1,updated_at=?2 WHERE job_id=?1 AND status IN ('pending','running')",params![id,at])?>0)
+        Ok(self.writer()?.execute("UPDATE account_sync_jobs SET cancel_requested=1,updated_at=?2 WHERE job_id=?1 AND status IN ('pending','running')",params![id,at])?>0)
     }
 
     /// Observe the persistent cancellation flag.
@@ -919,7 +919,7 @@ impl Store {
 
     /// Mark jobs interrupted at process restart; their target cursors remain resumable.
     pub fn interrupt_account_jobs(&self, at: &str) -> Result<usize, StoreError> {
-        Ok(self.conn.lock().expect("store lock").execute("UPDATE account_sync_jobs SET status='interrupted',updated_at=?1 WHERE status IN ('pending','running')",[at])?)
+        Ok(self.writer()?.execute("UPDATE account_sync_jobs SET status='interrupted',updated_at=?1 WHERE status IN ('pending','running')",[at])?)
     }
 }
 
@@ -1116,6 +1116,48 @@ mod tests {
             .unwrap();
         assert!(store.target_sync_withheld("8", "2").unwrap());
         assert!(!store.target_sync_withheld("7", "9").unwrap());
+    }
+
+    #[test]
+    fn account_writes_that_outlived_their_limit_waiting_for_the_writer_never_commit() {
+        let store = Store::open_in_memory().unwrap();
+        let bounded = store.bounded(crate::sqlite::AccessLimit::until(
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+        ));
+        let job = AccountJob {
+            job_id: "j".into(),
+            account_user_id: "1".into(),
+            generation: "g".into(),
+            status: "running".into(),
+            created_at: "2026-01-01".into(),
+            updated_at: "2026-01-01".into(),
+            cancel_requested: false,
+            progress: serde_json::json!({}),
+        };
+        let results = super::super::access::while_writer_held(
+            &store,
+            std::time::Duration::from_millis(200),
+            || {
+                [
+                    bounded.persist_account_exclusions(
+                        "1",
+                        &["2".into()],
+                        &["3".into()],
+                        "2026-01-01",
+                    ),
+                    bounded.save_account_job(&job),
+                    bounded.begin_account_inventory("1", "g", "2026-01-01"),
+                ]
+            },
+        );
+        for result in results {
+            assert!(result.unwrap_err().retryable());
+        }
+        assert_eq!(
+            store.account_exclusions("1").unwrap(),
+            (Vec::new(), Vec::new())
+        );
+        assert!(store.account_job("j").unwrap().is_none());
     }
 
     #[test]

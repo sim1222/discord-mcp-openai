@@ -12,7 +12,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let json = serde_json::to_string(observation)
             .map_err(|error| StoreError::Data(error.to_string()))?;
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let valid: Option<f64> =
             conn.query_row("SELECT julianday(?1)", [&observation.observed_at], |row| {
                 row.get(0)

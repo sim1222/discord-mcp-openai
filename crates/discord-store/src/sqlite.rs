@@ -67,7 +67,15 @@ pub enum StoreError {
 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
-        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        // A bounded writer's commit hook refuses commits once its limit is exceeded.
+        let refused_commit = matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
+        );
+        if refused_commit
+            || error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+        {
             Self::DeadlineExceeded
         } else {
             Self::Sqlite(error)

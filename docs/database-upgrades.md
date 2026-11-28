@@ -103,8 +103,17 @@ Bounded cache work is cancellable: when a request ends — deadline, timeout or
 disconnect — the bounded store handle interrupts its running query through a
 SQLite progress handler and makes pending connection, writer-lock and SQLite
 file-lock waits give up, so abandoned work neither runs on nor commits writes
-later. An interrupted write is rolled back as a whole; a write that committed
-before the cancellation was observed stays committed. Work outside these
+later. Every store method reaches SQLite only through these leases (a read
+lease or the writer lease), never through the raw writer connection, so no
+method — outbox claims and delivery transitions, workflow records and patches,
+account exclusions, inventory, gap and job records, observations — can wait
+past its limit for a writer another job holds. A bounded writer lease also
+installs a commit hook: a commit (an explicit transaction or a single
+autocommit statement) attempted after the limit passed or the request was
+cancelled is rolled back and fails with `CACHE_DEADLINE_EXCEEDED`, so a caller
+that already received a retryable error never leaves behind a claim token or
+revision it could not see. An interrupted or refused write is rolled back as a
+whole; a write that committed before the limit was observed stays committed. Work outside these
 bounded paths — background sync rounds other than target ranking, startup
 migration — is not cancelled this way.
 
