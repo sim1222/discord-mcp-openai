@@ -436,7 +436,7 @@ impl InboxCandidateReader for Store {
             let conn = self.reader()?;
             let read: &rusqlite::Connection = &conn;
             let visited = if scan.phase == Phase::Older {
-                let visited = scan.read_rows(&read, None, limit)?;
+                let visited = scan.read_rows(read, None, limit)?;
                 if let Some(oldest) = visited.last() {
                     scan.cursor = key_of(&oldest.row.id);
                 }
@@ -445,11 +445,11 @@ impl InboxCandidateReader for Store {
                 }
                 visited
             } else {
-                let Some(chunk) = scan.next_chunk(&read, limit)? else {
+                let Some(chunk) = scan.next_chunk(read, limit)? else {
                     scan.advance();
                     continue;
                 };
-                let visited = scan.read_rows(&read, Some(&chunk.oldest), limit)?;
+                let visited = scan.read_rows(read, Some(&chunk.oldest), limit)?;
                 let excluded = chunk.entries.saturating_sub(visited.len());
                 skipped += excluded;
                 if scan.phase == Phase::Window {
