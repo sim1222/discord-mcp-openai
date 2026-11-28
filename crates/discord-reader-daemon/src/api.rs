@@ -19,6 +19,7 @@ use discord_store::{SearchQuery, Store};
 use serde_json::{json, Value};
 
 use crate::cache_task;
+use crate::cache_write::{CacheWrite, CacheWriteTally};
 use crate::cached_reads::{
     self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
 };
@@ -769,15 +770,12 @@ impl ReplyTargets for ApiReplyTargets<'_> {
             .flatten()
     }
 
-    async fn fetch(&self, channel_id: &str, message_id: &str) -> Result<MessageView, String> {
+    async fn fetch(&self, channel_id: &str, message_id: &str) -> Result<Message, String> {
         match DiscordMessageLookup::new(Arc::clone(&self.0.client))
             .lookup(channel_id, message_id)
             .await
         {
-            Ok(found) => {
-                self.0.cache_message(&found.message).await;
-                Ok(MessageView::from(&found.message))
-            }
+            Ok(found) => Ok(found.message),
             Err(error) => {
                 let status = match error.error_payload()["code"].as_str() {
                     Some("bot_only") => "bot_only",
@@ -788,6 +786,18 @@ impl ReplyTargets for ApiReplyTargets<'_> {
                 Err(status.to_owned())
             }
         }
+    }
+
+    async fn remember(&self, target: &Message) -> bool {
+        let message = target.clone();
+        let saved = cache_task::run(&self.0.store, cache_task::PERSIST_BUDGET, move |store| {
+            store.insert_message(&message)
+        })
+        .await;
+        if let Err(error) = &saved {
+            tracing::warn!(code = error.code(), "failed to cache live reply target");
+        }
+        saved.is_ok()
     }
 }
 
@@ -1012,19 +1022,20 @@ impl ReaderApi for DaemonApi {
         let guilds: Vec<Guild> = serde_json::from_value(value)
             .map_err(|e| RpcError::internal(format!("unexpected guild payload: {e}")))?;
         let views: Vec<GuildView> = guilds.iter().map(GuildView::from).collect();
-        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+        let saved = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            let mut tally = CacheWriteTally::default();
             for guild in &guilds {
-                if let Err(error) = store.upsert_guild(guild) {
-                    tracing::warn!(%error, "failed to cache guild");
-                }
+                tally.record(&store.upsert_guild(guild));
             }
-            Ok(())
+            Ok(tally)
         })
         .await;
-        if let Err(error) = cached {
-            tracing::warn!(%error, code = error.code(), "failed to cache guilds");
-        }
-        Ok(json!({"guilds": views}))
+        let cache_write = match saved {
+            Ok(tally) => tally.outcome(),
+            Err(error) => CacheWrite::of(&Err::<(), _>(error)),
+        };
+        cache_write.log("list_guilds");
+        Ok(json!({"guilds": views, "cache_write": cache_write.to_json()}))
     }
 
     async fn list_channels(&self, params: GuildIdParams) -> Result<Value, RpcError> {
@@ -1190,7 +1201,8 @@ impl ReaderApi for DaemonApi {
                 // Coverage summary for the searched channel (when scoped to one).
                 let coverage = channel
                     .as_deref()
-                    .and_then(|cid| store.coverage_envelope(cid).ok().flatten());
+                    .map(|cid| store.coverage_envelope(cid))
+                    .transpose();
                 Ok((hits, coverage, store.message_count().map_err(store_error)?))
             })
             .await?;
@@ -1216,9 +1228,17 @@ impl ReaderApi for DaemonApi {
         } else {
             None
         };
-        let coverage = coverage
-            .map(|(from, to, _)| json!({"from": from, "to": to}))
-            .unwrap_or_else(|| json!({"from": Value::Null, "to": Value::Null}));
+        let coverage = match coverage {
+            Ok(envelope) => match envelope.flatten() {
+                Some((from, to, _)) => json!({"from": from, "to": to}),
+                None => json!({"from": Value::Null, "to": Value::Null}),
+            },
+            Err(error) => {
+                tracing::warn!(code = error.code(), "search coverage unreadable");
+                json!({"from": Value::Null, "to": Value::Null,
+                    "error": {"code": error.code(), "retryable": error.retryable()}})
+            }
+        };
 
         Ok(json!({
             "results": results,
@@ -1241,13 +1261,13 @@ impl ReaderApi for DaemonApi {
         let thread: Channel = serde_json::from_value(value)
             .map_err(|e| RpcError::internal(format!("unexpected channel payload: {e}")))?;
         let cached = thread.clone();
-        let saved = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-            store.upsert_channel(&cached)
-        })
-        .await;
-        if let Err(error) = saved {
-            tracing::warn!(%error, code = error.code(), "failed to cache thread");
-        }
+        let cache_write = CacheWrite::of(
+            &cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+                store.upsert_channel(&cached)
+            })
+            .await,
+        );
+        cache_write.log("read_thread");
 
         let messages = self
             .fetch_messages(&params.thread_id, params.limit, None, None, None)
@@ -1256,6 +1276,7 @@ impl ReaderApi for DaemonApi {
         Ok(json!({
             "thread": ChannelView::from(&thread),
             "messages": views,
+            "cache_write": cache_write.to_json(),
         }))
     }
 
@@ -1869,13 +1890,13 @@ impl ReaderApi for DaemonApi {
                 }
             }
         }
-        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-            store.insert_messages(&parsed)
-        })
-        .await;
-        if let Err(error) = cached {
-            tracing::warn!(%error, code = error.code(), "failed to cache search hits");
-        }
+        let cache_write = CacheWrite::of(
+            &cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+                store.insert_messages(&parsed)
+            })
+            .await,
+        );
+        cache_write.log("search_server_side");
 
         let has_more = ((offset as u64) + results.len() as u64) < total_results as u64;
         Ok(json!({
@@ -1885,6 +1906,7 @@ impl ReaderApi for DaemonApi {
             "has_more": has_more,
             "source": "discord-search",
             "uncovered_ranges": [],
+            "cache_write": cache_write.to_json(),
         }))
     }
 
@@ -4558,6 +4580,125 @@ mod tests {
         let cached = store.guilds().unwrap();
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].name, "Example Guild");
+    }
+
+    /// A file cache next to an external connection that can sabotage its schema.
+    fn sabotaged_cache(sql: &str) -> (tempfile::TempDir, Arc<discord_store::Store>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let store = Arc::new(discord_store::Store::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        (dir, store)
+    }
+
+    fn rejecting_inserts(table: &str, condition: &str) -> String {
+        format!(
+            "CREATE TRIGGER reject_{table} BEFORE INSERT ON {table} WHEN {condition} \
+             BEGIN SELECT RAISE(ABORT, 'rejected'); END;"
+        )
+    }
+
+    #[tokio::test]
+    async fn live_reads_report_their_cache_writes() {
+        let mock = spawn_mock(VecDeque::from([(
+            200,
+            r#"[{"id":"42","name":"Saved"},{"id":"43","name":"Rejected"}]"#.to_string(),
+        )]))
+        .await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("guilds", "NEW.id = '43'"));
+        let api = api_with_store(&mock.base, store);
+        let result = api.list_guilds().await.unwrap();
+        assert_eq!(result["guilds"].as_array().unwrap().len(), 2);
+        assert_eq!(result["cache_write"]["status"], "partial");
+        assert_eq!(result["cache_write"]["code"], "CACHE_SQLITE_ERROR");
+        assert_eq!(result["cache_write"]["retryable"], false);
+
+        let mock = spawn_mock(VecDeque::from([(
+            200,
+            r#"[{"id":"42","name":"Saved"}]"#.to_string(),
+        )]))
+        .await;
+        let (api, _store) = api_for(&mock.base);
+        let result = api.list_guilds().await.unwrap();
+        assert_eq!(
+            result["cache_write"],
+            json!({"status": "ok", "code": null, "retryable": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_whose_channel_cannot_be_cached_is_still_returned() {
+        let mock = spawn_mock(VecDeque::from([
+            (
+                200,
+                r#"{"id":"300","type":11,"guild_id":"42","parent_id":"200","name":"t"}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"[{"id":"10","channel_id":"300","author":{"id":"7","username":"alice"},"content":"hi","timestamp":"2026-10-05T00:00:00.000000+00:00"}]"#
+                    .to_string(),
+            ),
+        ]))
+        .await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("channels", "1"));
+        let api = api_with_store(&mock.base, store);
+        let result = api
+            .read_thread(ThreadParams {
+                thread_id: "300".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["thread"]["id"], "300");
+        assert_eq!(result["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(result["cache_write"]["status"], "failed");
+        assert_eq!(result["cache_write"]["code"], "CACHE_SQLITE_ERROR");
+    }
+
+    #[tokio::test]
+    async fn server_side_search_hits_are_returned_when_caching_them_fails() {
+        let mock = spawn_mock(VecDeque::from([(
+            200,
+            r#"{"total_results":1,"messages":[[{"id":"10","channel_id":"200","author":{"id":"7","username":"alice"},"content":"fixture","timestamp":"2026-10-05T00:00:00.000000+00:00"}]]}"#
+                .to_string(),
+        )]))
+        .await;
+        let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "1"));
+        let api = api_with_store(&mock.base, store);
+        let search: SearchParams =
+            serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
+        let result = api.search_server_side(search).await.unwrap();
+        assert_eq!(result["results"].as_array().unwrap().len(), 1);
+        assert_eq!(result["cache_write"]["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn scoped_local_search_reports_unreadable_coverage_instead_of_none() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (_dir, store) = sabotaged_cache("ALTER TABLE coverage RENAME TO coverage_moved;");
+        let api = api_with_store(&mock.base, store);
+        let search: SearchParams =
+            serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
+        let result = api.search_messages(search).await.unwrap();
+        assert!(result["coverage"]["from"].is_null());
+        assert!(
+            result["coverage"]["error"]["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("CACHE_")),
+            "{}",
+            result["coverage"]
+        );
+        assert!(result["coverage"]["error"]["retryable"].is_boolean());
+
+        let (api, _store) = api_for(&mock.base);
+        let search: SearchParams =
+            serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
+        let result = api.search_messages(search).await.unwrap();
+        assert_eq!(result["coverage"], json!({"from": null, "to": null}));
     }
 
     #[tokio::test]

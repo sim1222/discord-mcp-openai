@@ -720,6 +720,12 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
   他のジョブが書き込みロックや読み取り接続を占有していても RPC deadline と切断検知は
   止まらず、予算切れは retryable な `CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`
   (`error.code = -32004`) で返ります。打ち切られた RPC のキャッシュ処理も中断されます。
+- Discord から取得したデータの保存は best-effort です。`list_guilds` / `read_thread` /
+  `search_server_side` は保存に失敗しても live の結果を返し、
+  `cache_write: {status: "ok"|"partial"|"failed", code, retryable}` で保存結果を示します。
+  返信プレビューは live 取得した時点で添付し、保存は残り予算内で行います
+  (保存失敗は `cache_writes_failed` としてログに数えるだけで、プレビューは失われません)。
+  ログの `live_lookups_attempted` は試行数、`live_lookups_resolved` は成功数です。
 - クライアントが接続を閉じた RPC は、結果を待たずにその場で打ち切ります
   (`client disconnected; rpc cancelled` を `WARN`)。書き込み側だけを閉じた
   (`shutdown(SHUT_WR)`) クライアントには、送信済みの全リクエストへの応答を返します。

@@ -571,7 +571,8 @@ Discord rate limits or fails. The live part of each call (policy check, main
 request, and for `message_context` both context pages) runs under a 24 s local
 deadline. Reply previews then share one 5 s deadline that starts with the first
 reply needing resolution and covers its policy checks, cache reads and at most 5
-live lookups, so a live answer finishes within about 30 s. A cached fallback
+live lookups (saving their results to the cache included), so a live answer
+finishes within about 30 s. A cached fallback
 adds its policy re-check (two cache reads of at most 5 s each), the cached read
 (at most 5 s) and cache-only reply resolution (one shared 5 s deadline): at most
 about 45 s, well inside the 80 s RPC deadline. Every bounded cache read gives up
@@ -615,14 +616,40 @@ reported one. Live responses carry `source:"discord"`.
   It requires the account identity to be resolved in this process.
 
 Reply previews (`reply_to`) are resolved from the cache first (a fully described
-row of the referenced channel) without HTTP. Policy checks (once per referenced
-channel per call), cache reads and the remaining live lookups of one call share
-the reply deadline; references not reached before it, or whose check or lookup
-it cut short, report `status:"resolution_budget_exhausted"`. Cached fallbacks
-resolve replies from the cache only, under the same kind of shared deadline;
-references the cache cannot resolve stay `unknown`. The page body is always
-returned whatever happens to its reply previews. Each call that resolves reply
-previews logs one `info` event (`reply previews resolved`) with the route,
-`cache_hits`, `live_lookups`, `budget_exhausted` and `elapsed_ms`. Each served
-fallback is logged at `info` with the method, `fallback_reason` and row count.
-Neither event carries identifiers or content.
+row of the referenced channel) without HTTP. Policy checks, cache reads, the
+remaining live lookups and saving their results share the reply deadline of one
+call. The policy is checked for every reference (a cheap cached verdict query,
+not memoized per channel) and again right before each live lookup, so an
+exclusion or approval gap recorded while an earlier lookup was in flight
+withholds every later reference of that channel (`status` stays `unknown`).
+References not reached before the deadline, or whose check or lookup it cut
+short, report `status:"resolution_budget_exhausted"`. A live-fetched target is
+attached (`status:"resolved"`) before it is saved; saving is best-effort with
+the remaining budget, so a busy cache (retryable `CACHE_BUSY` /
+`CACHE_DEADLINE_EXCEEDED`) or a failed save only costs the cache copy, never
+the preview. Cached fallbacks resolve replies from the cache only, under the
+same kind of shared deadline; references the cache cannot resolve stay
+`unknown`. The page body is always returned whatever happens to its reply
+previews. Each call that resolves reply previews logs one `info` event (`reply
+previews resolved`) with the route, `cache_hits`, `live_lookups_attempted`
+(lookups started, whatever their outcome), `live_lookups_resolved`,
+`cache_writes_failed` (resolved targets not saved), `budget_exhausted` and
+`elapsed_ms`. Each served fallback is logged at `info` with the method,
+`fallback_reason` and row count. Neither event carries identifiers or content.
+
+### Cache writes behind live answers
+
+`list_guilds`, `read_thread` and `search_server_side` persist what they fetched
+from Discord, but a cache that is busy or failing never costs the live answer.
+Their responses carry `cache_write: {status, code, retryable}`: `status` is
+`ok` (everything saved; `code:null`, `retryable:false`), `partial` (some items,
+e.g. some guilds of `list_guilds`, were not saved; `code` is the first failure)
+or `failed` (nothing saved). `retryable:true` (`CACHE_BUSY`,
+`CACHE_DEADLINE_EXCEEDED`) means repeating the call later will likely cache it;
+other codes point at database diagnostics. Each non-`ok` write is logged once at
+`warn` with the operation and code only.
+
+`search_messages` scoped to one `channel_id` reads its `coverage` envelope from
+the cache. If that read fails, the search still answers and `coverage` carries
+`from:null`, `to:null` plus `error: {code, retryable}`; this is not evidence of
+missing coverage. Without `error`, null bounds mean no coverage is recorded.

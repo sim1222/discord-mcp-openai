@@ -1,9 +1,8 @@
 //! Reply previews resolved from the cache first and from Discord within a shared budget.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
-use discord_api::types::{MessageRefView, MessageView};
+use discord_api::types::{Message, MessageRefView, MessageView};
 use tokio::time::{timeout_at, Instant};
 
 /// Status of a reply whose live lookup was skipped because the call's budget ran out.
@@ -12,12 +11,14 @@ pub(crate) const BUDGET_EXHAUSTED: &str = "resolution_budget_exhausted";
 /// Where reply targets can be read from.
 #[async_trait::async_trait]
 pub(crate) trait ReplyTargets: Send + Sync {
-    /// Whether the referenced channel may be read at all (decided without network access).
+    /// Whether the referenced channel may be read now (decided without network access).
     async fn permitted(&self, channel_id: &str) -> bool;
     /// A cached, fully described message of exactly this channel.
     async fn cached(&self, channel_id: &str, message_id: &str) -> Option<MessageView>;
     /// Live lookup; failures carry the `reply_to.status` to report.
-    async fn fetch(&self, channel_id: &str, message_id: &str) -> Result<MessageView, String>;
+    async fn fetch(&self, channel_id: &str, message_id: &str) -> Result<Message, String>;
+    /// Save a live-fetched target to the cache; `false` when it was not saved.
+    async fn remember(&self, target: &Message) -> bool;
 }
 
 /// Limits shared by all live reply lookups of one call.
@@ -31,7 +32,11 @@ pub(crate) struct ReplyBudget {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ReplyStats {
     pub(crate) from_cache: usize,
-    pub(crate) live: usize,
+    /// Live lookups started, whatever their outcome.
+    pub(crate) live_attempted: usize,
+    pub(crate) live_resolved: usize,
+    /// Live-resolved targets that could not be saved to the cache within the budget.
+    pub(crate) cache_writes_failed: usize,
     pub(crate) budget_exhausted: usize,
 }
 
@@ -41,7 +46,9 @@ impl ReplyStats {
         tracing::info!(
             route,
             cache_hits = self.from_cache,
-            live_lookups = self.live,
+            live_lookups_attempted = self.live_attempted,
+            live_lookups_resolved = self.live_resolved,
+            cache_writes_failed = self.cache_writes_failed,
             budget_exhausted = self.budget_exhausted,
             elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             "reply previews resolved"
@@ -51,8 +58,11 @@ impl ReplyStats {
 
 /// Resolve unknown reply previews: cache first, then live lookups within `budget`.
 ///
-/// Policy checks, cache reads and live lookups share one deadline that starts
-/// with the first reply needing resolution.
+/// Policy checks, cache reads, live lookups and saving live results share one
+/// deadline that starts with the first reply needing resolution. The policy is
+/// checked for every reply and again right before its live lookup. A live
+/// result is attached before it is saved, so a slow or failed save only costs
+/// the cache copy.
 pub(crate) async fn resolve_replies(
     views: &mut [MessageView],
     targets: &dyn ReplyTargets,
@@ -73,6 +83,21 @@ pub(crate) async fn resolve_replies_from_cache(
     resolve(views, targets, wall_clock, None).await
 }
 
+/// Outcome of a policy check bounded by the call's deadline.
+enum Policy {
+    Permitted,
+    Withheld,
+    OutOfTime,
+}
+
+async fn policy(targets: &dyn ReplyTargets, channel: &str, deadline: Instant) -> Policy {
+    match timeout_at(deadline, targets.permitted(channel)).await {
+        Ok(true) => Policy::Permitted,
+        Ok(false) => Policy::Withheld,
+        Err(_) => Policy::OutOfTime,
+    }
+}
+
 async fn resolve(
     views: &mut [MessageView],
     targets: &dyn ReplyTargets,
@@ -80,9 +105,7 @@ async fn resolve(
     max_lookups: Option<usize>,
 ) -> ReplyStats {
     let mut deadline = None;
-    let mut permitted: HashMap<String, bool> = HashMap::new();
     let mut stats = ReplyStats::default();
-    let mut lookups = 0;
     for view in views.iter_mut() {
         let own_channel = view.channel_id.clone();
         let Some(reply) = view.reply_to.as_mut() else {
@@ -101,18 +124,13 @@ async fn resolve(
             continue;
         }
         let channel = reply.channel_id.clone().unwrap_or(own_channel);
-        let allowed = match permitted.get(&channel) {
-            Some(allowed) => *allowed,
-            None => match timeout_at(deadline, targets.permitted(&channel)).await {
-                Ok(allowed) => *permitted.entry(channel.clone()).or_insert(allowed),
-                Err(_) => {
-                    exhausted(reply, &mut stats);
-                    continue;
-                }
-            },
-        };
-        if !allowed {
-            continue;
+        match policy(targets, &channel, deadline).await {
+            Policy::Permitted => {}
+            Policy::Withheld => continue,
+            Policy::OutOfTime => {
+                exhausted(reply, &mut stats);
+                continue;
+            }
         }
         match timeout_at(deadline, targets.cached(&channel, &reply.message_id)).await {
             Ok(Some(target)) => {
@@ -130,19 +148,38 @@ async fn resolve(
         let Some(max_lookups) = max_lookups else {
             continue;
         };
-        if lookups >= max_lookups || Instant::now() >= deadline {
+        if stats.live_attempted >= max_lookups || Instant::now() >= deadline {
             exhausted(reply, &mut stats);
             continue;
         }
-        lookups += 1;
-        match timeout_at(deadline, targets.fetch(&channel, &reply.message_id)).await {
-            Ok(Ok(target)) => {
-                reply.status = "resolved".into();
-                reply.referenced = Some(Box::new(target));
-                stats.live += 1;
+        match policy(targets, &channel, deadline).await {
+            Policy::Permitted => {}
+            Policy::Withheld => continue,
+            Policy::OutOfTime => {
+                exhausted(reply, &mut stats);
+                continue;
             }
-            Ok(Err(status)) => reply.status = status,
-            Err(_) => exhausted(reply, &mut stats),
+        }
+        stats.live_attempted += 1;
+        let target = match timeout_at(deadline, targets.fetch(&channel, &reply.message_id)).await {
+            Ok(Ok(target)) => target,
+            Ok(Err(status)) => {
+                reply.status = status;
+                continue;
+            }
+            Err(_) => {
+                exhausted(reply, &mut stats);
+                continue;
+            }
+        };
+        reply.status = "resolved".into();
+        reply.referenced = Some(Box::new(MessageView::from(&target)));
+        stats.live_resolved += 1;
+        if !matches!(
+            timeout_at(deadline, targets.remember(&target)).await,
+            Ok(true)
+        ) {
+            stats.cache_writes_failed += 1;
         }
     }
     stats
@@ -152,6 +189,7 @@ async fn resolve(
 mod tests {
     use super::*;
     use discord_api::types::AuthorView;
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     fn view(id: &str, reply_to: Option<&str>) -> MessageView {
@@ -175,35 +213,60 @@ mod tests {
         view
     }
 
+    fn message(id: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": "200", "author": {"id": "7", "username": "alice"},
+            "content": id, "timestamp": "2026-10-05T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
     #[derive(Default)]
     struct Fake {
         cached: HashMap<String, MessageView>,
         withheld: bool,
+        /// Policy checks answered `true` before the channel becomes withheld.
+        permitted_checks: Option<usize>,
         policy_delay: Duration,
         cache_delay: Duration,
         fetch_delay: Duration,
+        remember_delay: Duration,
+        remember_fails: bool,
         policy_checks: Mutex<Vec<String>>,
         fetched: Mutex<Vec<String>>,
+        remembered: Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
     impl ReplyTargets for Fake {
         async fn permitted(&self, channel_id: &str) -> bool {
-            self.policy_checks.lock().unwrap().push(channel_id.into());
+            let checks = {
+                let mut checks = self.policy_checks.lock().unwrap();
+                checks.push(channel_id.into());
+                checks.len()
+            };
             tokio::time::sleep(self.policy_delay).await;
             !self.withheld
+                && self
+                    .permitted_checks
+                    .is_none_or(|allowed| checks <= allowed)
         }
         async fn cached(&self, _channel_id: &str, message_id: &str) -> Option<MessageView> {
             tokio::time::sleep(self.cache_delay).await;
             self.cached.get(message_id).cloned()
         }
-        async fn fetch(&self, _channel_id: &str, message_id: &str) -> Result<MessageView, String> {
+        async fn fetch(&self, _channel_id: &str, message_id: &str) -> Result<Message, String> {
             self.fetched.lock().unwrap().push(message_id.into());
             tokio::time::sleep(self.fetch_delay).await;
             if message_id == "missing" {
                 return Err("not_observed".into());
             }
-            Ok(view(message_id, None))
+            Ok(message(message_id))
+        }
+        async fn remember(&self, target: &Message) -> bool {
+            tokio::time::sleep(self.remember_delay).await;
+            self.remembered.lock().unwrap().push(target.id.clone());
+            !self.remember_fails
         }
     }
 
@@ -243,7 +306,8 @@ mod tests {
             .map(|v| v.reply_to.as_ref().unwrap().status.clone())
             .collect();
         assert_eq!(statuses, ["resolved", "not_observed", BUDGET_EXHAUSTED]);
-        assert_eq!(stats.live, 1);
+        assert_eq!(stats.live_attempted, 2);
+        assert_eq!(stats.live_resolved, 1);
         assert_eq!(stats.budget_exhausted, 1);
 
         let slow = Fake {
@@ -350,16 +414,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_is_checked_once_per_channel_within_a_call() {
+    async fn policy_is_rechecked_for_every_target_and_before_each_live_lookup() {
         let fake = Fake {
-            cached: HashMap::from([
-                ("1".to_string(), view("1", None)),
-                ("2".to_string(), view("2", None)),
-            ]),
+            cached: HashMap::from([("1".to_string(), view("1", None))]),
             ..Fake::default()
         };
         let mut views = vec![view("10", Some("1")), view("11", Some("2"))];
         resolve_replies(&mut views, &fake, budget(5, 1000)).await;
-        assert_eq!(*fake.policy_checks.lock().unwrap(), ["200"]);
+        assert_eq!(*fake.policy_checks.lock().unwrap(), ["200", "200", "200"]);
+
+        let revoked_after_first = Fake {
+            cached: HashMap::from([("1".to_string(), view("1", None))]),
+            permitted_checks: Some(1),
+            ..Fake::default()
+        };
+        let mut views = vec![view("10", Some("1")), view("11", Some("2"))];
+        resolve_replies(&mut views, &revoked_after_first, budget(5, 1000)).await;
+        assert_eq!(statuses(&views), ["resolved", "unknown"]);
+        assert!(revoked_after_first.fetched.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gap_recorded_before_the_live_lookup_prevents_it() {
+        let fake = Fake {
+            permitted_checks: Some(1),
+            ..Fake::default()
+        };
+        let mut views = vec![view("10", Some("1"))];
+        let stats = resolve_replies(&mut views, &fake, budget(5, 1000)).await;
+        assert_eq!(statuses(&views), ["unknown"]);
+        assert!(fake.fetched.lock().unwrap().is_empty());
+        assert_eq!(stats.live_attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn live_targets_stay_attached_when_saving_them_fails_or_outlasts_the_budget() {
+        let failing = Fake {
+            remember_fails: true,
+            ..Fake::default()
+        };
+        let mut views = vec![view("10", Some("1"))];
+        let stats = resolve_replies(&mut views, &failing, budget(5, 1000)).await;
+        assert_eq!(statuses(&views), ["resolved"]);
+        assert_eq!(
+            views[0]
+                .reply_to
+                .as_ref()
+                .unwrap()
+                .referenced
+                .as_ref()
+                .unwrap()
+                .id,
+            "1"
+        );
+        assert_eq!(stats.live_resolved, 1);
+        assert_eq!(stats.cache_writes_failed, 1);
+
+        let slow_save = Fake {
+            remember_delay: Duration::from_millis(500),
+            ..Fake::default()
+        };
+        let mut views = vec![view("10", Some("1")), view("11", Some("2"))];
+        let started = Instant::now();
+        let stats = resolve_replies(&mut views, &slow_save, budget(5, 100)).await;
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(statuses(&views), ["resolved", BUDGET_EXHAUSTED]);
+        assert_eq!(
+            views[0]
+                .reply_to
+                .as_ref()
+                .unwrap()
+                .referenced
+                .as_ref()
+                .unwrap()
+                .id,
+            "1"
+        );
+        assert_eq!(stats.live_attempted, 1);
+        assert_eq!(stats.live_resolved, 1);
+        assert_eq!(stats.cache_writes_failed, 1);
+        assert_eq!(stats.budget_exhausted, 1);
+
+        let saved = Fake::default();
+        let mut views = vec![view("10", Some("1"))];
+        let stats = resolve_replies(&mut views, &saved, budget(5, 1000)).await;
+        assert_eq!(stats.cache_writes_failed, 0);
+        assert_eq!(*saved.remembered.lock().unwrap(), ["1"]);
     }
 }

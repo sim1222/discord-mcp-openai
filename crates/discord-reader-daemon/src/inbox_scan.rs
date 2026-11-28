@@ -255,7 +255,23 @@ enum Unsaved {
     FirstPage,
     /// No matches: exclusions changed since the scan started, so any of them may be excluded now.
     ExclusionsChanged,
+    /// No matches and no per-channel evidence: whether exclusions changed since the scan
+    /// started could not be checked in time.
+    ExclusionsUnverified,
 }
+
+impl Unsaved {
+    fn after(check: ExclusionCheck) -> Self {
+        match check {
+            ExclusionCheck::Same => Self::FirstPage,
+            ExclusionCheck::Changed => Self::ExclusionsChanged,
+            ExclusionCheck::Unverified => Self::ExclusionsUnverified,
+        }
+    }
+}
+
+/// Coverage lists naming individual channels or ranges.
+const PER_CHANNEL_EVIDENCE: [&str; 3] = ["cached_history", "checked_ranges", "uncovered_ranges"];
 
 /// A response that could not be saved as a snapshot; no later page exists.
 fn unsaved_page(mut response: Value, limit: u32, unsaved: Unsaved) -> Result<Value, ScanError> {
@@ -264,7 +280,7 @@ fn unsaved_page(mut response: Value, limit: u32, unsaved: Unsaved) -> Result<Val
         .ok_or_else(|| invalid_data("invalid inbox response"))?;
     let page = match unsaved {
         Unsaved::FirstPage => limit.clamp(1, 100) as usize,
-        Unsaved::ExclusionsChanged => 0,
+        Unsaved::ExclusionsChanged | Unsaved::ExclusionsUnverified => 0,
     };
     let withheld = entries.len().saturating_sub(page);
     entries.truncate(page);
@@ -276,6 +292,14 @@ fn unsaved_page(mut response: Value, limit: u32, unsaved: Unsaved) -> Result<Val
         Unsaved::FirstPage => {}
         Unsaved::ExclusionsChanged => {
             mark_incomplete(&mut response, "exclusions_changed_during_scan")
+        }
+        Unsaved::ExclusionsUnverified => {
+            response["checked"]["refetch_channels"] = json!([]);
+            for listed in PER_CHANNEL_EVIDENCE {
+                response["coverage"][listed] = json!([]);
+            }
+            response["coverage"]["evidence_withheld"] = json!(true);
+            mark_incomplete(&mut response, "exclusion_generation_unverified")
         }
     }
     response["snapshot_id"] = Value::Null;
@@ -1164,30 +1188,44 @@ fn save(
     })
 }
 
-/// Whether the account's exclusions are known, before `until`, to differ from the generation
-/// `observation` ran under; a check that cannot finish in time counts as unchanged.
-fn exclusions_changed(
+/// Whether the account's exclusions still match the generation a scan ran under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusionCheck {
+    Same,
+    Changed,
+    /// The scan's or the current generation could not be read in time.
+    Unverified,
+}
+
+/// Re-read the account's exclusion generation before `until` and compare it with the one
+/// `observation` ran under.
+fn check_exclusions(
     store: &Store,
     request: &ListRequest,
     observation: &Observation,
     until: Instant,
-) -> Result<bool, ScanError> {
+) -> Result<ExclusionCheck, ScanError> {
     let Some(generation) = observation.generation else {
-        return Ok(false);
+        return Ok(ExclusionCheck::Unverified);
     };
     let bounded = phase(store, until);
     let current = within_phase(store.limit(), || {
         Ok(bounded.inbox_exclusions_generation(&request.account_user_id)?)
     })?;
-    Ok(current.is_some_and(|current| current != generation))
+    Ok(match current {
+        None => ExclusionCheck::Unverified,
+        Some(current) if current == generation => ExclusionCheck::Same,
+        Some(_) => ExclusionCheck::Changed,
+    })
 }
 
 /// Classify retained messages for one account and return the first page of a frozen snapshot.
 ///
 /// `store` carries the request's limit (deadline and disconnect). When the snapshot cannot be
-/// saved before `request.deadline`, the first page is returned without one; when exclusions
-/// changed during the scan, it is repeated once if scan time remains, and otherwise no match
-/// is returned.
+/// saved before `request.deadline`, the first page is returned without one, but only after the
+/// exclusion generation is re-read unchanged; when exclusions changed during the scan, it is
+/// repeated once if scan time remains, and otherwise (or when the re-read cannot finish in
+/// time) no match is returned.
 pub(crate) fn list(
     store: &Store,
     request: &ListRequest,
@@ -1216,13 +1254,8 @@ pub(crate) fn list(
                 return unsaved_page(observation.response, limit, Unsaved::ExclusionsChanged)
             }
             None => {
-                let unsaved = if exclusions_changed(store, request, &observation, schedule.verify)?
-                {
-                    Unsaved::ExclusionsChanged
-                } else {
-                    Unsaved::FirstPage
-                };
-                return unsaved_page(observation.response, limit, unsaved);
+                let check = check_exclusions(store, request, &observation, schedule.verify)?;
+                return unsaved_page(observation.response, limit, Unsaved::after(check));
             }
         }
     }
@@ -1809,11 +1842,17 @@ mod tests {
         let schedule = Schedule::new(Instant::now(), request.deadline, &budgets);
         let observation = observe(&store, &request, &budgets, &schedule).unwrap();
         assert_eq!(observation.generation, Some(0));
-        assert!(!exclusions_changed(&store, &request, &observation, schedule.verify).unwrap());
+        assert_eq!(
+            check_exclusions(&store, &request, &observation, schedule.verify).unwrap(),
+            ExclusionCheck::Same
+        );
         store
             .persist_account_exclusions("7", &["42".into()], &[], "2026-01-01")
             .unwrap();
-        assert!(exclusions_changed(&store, &request, &observation, schedule.verify).unwrap());
+        assert_eq!(
+            check_exclusions(&store, &request, &observation, schedule.verify).unwrap(),
+            ExclusionCheck::Changed
+        );
         assert_eq!(
             save(&store, &request, &observation, schedule.save).unwrap(),
             Some(InboxSnapshotSave::ExclusionsChanged)
@@ -1832,5 +1871,86 @@ mod tests {
         assert!(hit_ids(&rescanned).is_empty());
         assert_eq!(rescanned["snapshot_unavailable"], false);
         assert_eq!(rescanned["checked"]["account_exclusions_generation"], 1);
+    }
+
+    #[test]
+    fn exclusion_check_distinguishes_same_changed_and_unverified() {
+        let store = store();
+        insert(&store, BASE, json!({"mentions": [{"id": "7"}]}));
+        let request = request(InboxFilter::default());
+        let budgets = Budgets::default();
+        let schedule = Schedule::new(Instant::now(), request.deadline, &budgets);
+        let observation = observe(&store, &request, &budgets, &schedule).unwrap();
+        assert_eq!(
+            check_exclusions(&store, &request, &observation, schedule.verify).unwrap(),
+            ExclusionCheck::Same
+        );
+        let already_over = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            check_exclusions(&store, &request, &observation, already_over).unwrap(),
+            ExclusionCheck::Unverified
+        );
+        let unknown = Observation {
+            response: observation.response.clone(),
+            generation: None,
+        };
+        assert_eq!(
+            check_exclusions(&store, &request, &unknown, schedule.verify).unwrap(),
+            ExclusionCheck::Unverified
+        );
+        store
+            .persist_account_exclusions("7", &["42".into()], &[], "2026-01-01")
+            .unwrap();
+        assert_eq!(
+            check_exclusions(&store, &request, &observation, schedule.verify).unwrap(),
+            ExclusionCheck::Changed
+        );
+    }
+
+    #[test]
+    fn an_unsaved_scan_returns_matches_only_when_exclusions_are_verified_unchanged() {
+        assert_eq!(Unsaved::after(ExclusionCheck::Same), Unsaved::FirstPage);
+        assert_eq!(
+            Unsaved::after(ExclusionCheck::Changed),
+            Unsaved::ExclusionsChanged
+        );
+        assert_eq!(
+            Unsaved::after(ExclusionCheck::Unverified),
+            Unsaved::ExclusionsUnverified
+        );
+    }
+
+    #[test]
+    fn an_unverified_exclusion_generation_withholds_matches_and_per_channel_evidence() {
+        let store = store();
+        insert(&store, BASE, json!({"mentions": [{"id": "7"}]}));
+        insert(
+            &store,
+            BASE + 1,
+            json!({"mentions": [{"id": "7"}], "channel_id": "201"}),
+        );
+        let request = request(InboxFilter::default());
+        let budgets = Budgets::default();
+        let schedule = Schedule::new(Instant::now(), request.deadline, &budgets);
+        let observation = observe(&store, &request, &budgets, &schedule).unwrap();
+        assert!(!observation.response["coverage"]["cached_history"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let page = unsaved_page(observation.response, 100, Unsaved::ExclusionsUnverified).unwrap();
+        assert!(hit_ids(&page).is_empty());
+        assert_eq!(page["checked"]["mentions_withheld"], 2);
+        assert_eq!(page["checked"]["refetch_channels"], json!([]));
+        for listed in ["cached_history", "checked_ranges", "uncovered_ranges"] {
+            assert_eq!(page["coverage"][listed], json!([]), "{listed}");
+        }
+        assert_eq!(page["coverage"]["evidence_withheld"], true);
+        assert_eq!(page["coverage"]["complete"], false);
+        let reasons = page["coverage"]["reasons"].as_array().unwrap();
+        assert!(reasons.contains(&json!("exclusion_generation_unverified")));
+        assert!(!reasons.contains(&json!("exclusions_changed_during_scan")));
+        assert_eq!(page["snapshot_unavailable"], true);
+        assert_eq!(page["has_more"], false);
+        assert!(page["next_cursor"].is_null());
     }
 }
