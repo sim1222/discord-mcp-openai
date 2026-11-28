@@ -40,7 +40,7 @@ Secure MCP Tunnel → ChatGPT
 | 書き込み tool なし | MCP tool は Discord read-only 35 個 (ローカル状態記録を含む)。tool 名に write 動詞が含まれないことをテストで検証 |
 | 任意 SQL / 任意 FS なし | MCP tool は RPC メソッドのみ経由。SQL も固定ステートメント |
 | ネットワーク分離 | `discord-mcp` は internal network のみ → Internet / Discord / OpenAI に到達不能。`discord-reader` は Discord API、`tunnel-client` は api.openai.com への outbound のみ |
-| rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)、`X-RateLimit-*` と `Retry-After` を尊重。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
+| rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)。bucket は route template + major parameter (channel / guild ID) 単位で、`X-RateLimit-*`・`Retry-After`・429 本文の `retry_after` / `global` を尊重し、global 429 は全リクエストを止める。待機中は permit を保持しない。background 要求は最後の 1 permit を使えず、interactive 要求は 10 秒超の待機を即座に `rate_limited` (`retry_after_ms` 付き) で返す。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
 
 ### リスクについて (重要)
 
@@ -687,7 +687,24 @@ MCPでは `isError=true` の結果内に、`error_source` / `code` / `operation`
 - `GET /users/@me/guilds` は 1 リクエスト最大 200 件。全件取得はページングが必要。
 - `GET /channels/{id}/messages` は 1 リクエスト最大 100 件。
 - user account の rate limit は bot より厳しく、違反するとロックアウトされやすい。
-  本実装は `Retry-After` を尊重し、同時リクエストを 4 に制限している。
+  本実装 (`discord-api::rate_limit`) の挙動:
+  - 同時リクエストは 4 (設定可)。cooldown 待ちや 429 後の待機中は permit を保持しない。
+  - bucket key は route template + major parameter (`/channels/{id}/…` は channel ID、
+    `/guilds/{id}/…` は guild ID)。`/users/@me/guilds/{guild.id}/member` は全 guild で共有扱い。
+    ログ・エラーの `operation` は従来どおり ID を含まない route template。
+    `X-RateLimit-Bucket` の hash 学習は行っていない。
+  - 429 は `Retry-After` ヘッダーと本文 `retry_after` の長い方を採用し (上限 1 時間)、
+    `X-RateLimit-Global: true` / `X-RateLimit-Scope: global` / 本文 `"global": true`
+    なら全リクエストを止める。最終試行 (3 回目) の 429 は待たずに返す。
+  - 優先度: `execute` / `execute_for` は interactive (待機予算 10 秒、全体期限 25 秒)、
+    `execute_background` / `execute_for_background` は background (待機予算 60 秒、全体期限 90 秒)。
+    background は `max(1, n-1)` 個までしか permit を使えず、interactive が permit 待ちの間は
+    短く譲る。同時数 1 の場合は予約なし。
+  - 予算を超える待機は即座に `rate_limited` (`retry_after_ms` 付き、retryable) で失敗し、
+    全体期限超過は `deadline_exceeded` (retryable)。
+  - metrics: `rate_limit_hits` (429 回数)、`rate_limit_waits` / `rate_limit_wait_ms` (429 後の待機)、
+    `rate_limit_pre_waits` / `rate_limit_pre_wait_ms` (送信前の既知 cooldown 待ち)、
+    `rate_limit_fast_fails` (予算超過で即失敗)。
 - `search_messages` はローカルキャッシュ検索であり、Discord のサーバーサイド検索
   (`GET /guilds/{id}/messages/search` は user account で利用不可) は使っていない。
 - メッセージ ID (snowflake) は時系列順と一致するが、桁数が異なる ID の辞書順比較は

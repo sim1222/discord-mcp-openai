@@ -162,6 +162,41 @@ impl DiscordRequest {
         }
     }
 
+    /// Key of the rate limit bucket this request counts against: the route
+    /// template plus Discord's major parameter (channel or guild id), so a
+    /// throttled channel does not block other channels. Routes without a
+    /// major parameter (including `/users/@me/guilds/{guild.id}/member`)
+    /// share one bucket.
+    pub(crate) fn rate_limit_key(&self) -> String {
+        match self.major_parameter() {
+            Some(id) => format!("{}:{id}", self.bucket_key()),
+            None => self.bucket_key(),
+        }
+    }
+
+    fn major_parameter(&self) -> Option<&str> {
+        match self {
+            Self::GetCurrentUser
+            | Self::ListGuilds { .. }
+            | Self::ListUserDmChannels
+            | Self::GetOwnGuildMember { .. } => None,
+            Self::GetGuild { guild_id }
+            | Self::GetGuildChannels { guild_id }
+            | Self::GetGuildActiveThreads { guild_id } => Some(guild_id),
+            Self::GetThread { thread_id } => Some(thread_id),
+            Self::GetChannel { channel_id }
+            | Self::GetMessages { channel_id, .. }
+            | Self::GetMessage { channel_id, .. }
+            | Self::ListChannelThreads { channel_id, .. }
+            | Self::SearchChannelMessages { channel_id, .. }
+            | Self::GetMessageEvents { channel_id, .. }
+            | Self::ListPublicArchivedThreads { channel_id, .. }
+            | Self::ListPrivateArchivedThreads { channel_id, .. }
+            | Self::ListJoinedPrivateArchivedThreads { channel_id, .. }
+            | Self::GetReactions { channel_id, .. } => Some(channel_id),
+        }
+    }
+
     /// Path (without query string) for this request.
     ///
     /// Identifiers are validated as Discord snowflakes (ASCII digits) here so
@@ -498,5 +533,67 @@ mod tests {
             .bucket_key(),
             "GET /channels/{channel.id}/messages"
         );
+    }
+
+    #[test]
+    fn rate_limit_keys_split_by_major_parameter() {
+        let messages = |channel_id: &str| DiscordRequest::GetMessages {
+            channel_id: channel_id.into(),
+            limit: 1,
+            before: None,
+            after: None,
+            around: None,
+        };
+        assert_eq!(
+            messages("1").rate_limit_key(),
+            "GET /channels/{channel.id}/messages:1"
+        );
+        assert_ne!(
+            messages("1").rate_limit_key(),
+            messages("2").rate_limit_key()
+        );
+        assert_eq!(
+            DiscordRequest::GetGuildChannels {
+                guild_id: "7".into()
+            }
+            .rate_limit_key(),
+            "GET /guilds/{guild.id}/channels:7"
+        );
+        assert_eq!(
+            DiscordRequest::ListJoinedPrivateArchivedThreads {
+                channel_id: "2".into(),
+                before: None,
+                limit: 50,
+            }
+            .rate_limit_key(),
+            "GET /channels/{channel.id}/users/@me/threads/archived/private:2"
+        );
+    }
+
+    #[test]
+    fn user_scoped_routes_share_one_rate_limit_bucket() {
+        let member = |guild_id: &str| DiscordRequest::GetOwnGuildMember {
+            guild_id: guild_id.into(),
+        };
+        assert_eq!(member("1").rate_limit_key(), member("2").rate_limit_key());
+        assert_eq!(member("1").rate_limit_key(), member("1").bucket_key());
+        assert_eq!(
+            DiscordRequest::GetCurrentUser.rate_limit_key(),
+            "GET /users/@me"
+        );
+    }
+
+    #[test]
+    fn every_channel_or_guild_route_has_a_major_parameter() {
+        for req in all_requests() {
+            let template = req.bucket_key();
+            let expects_major =
+                template.starts_with("GET /channels/") || template.starts_with("GET /guilds/");
+            assert_eq!(
+                req.rate_limit_key() != template,
+                expects_major,
+                "{template}"
+            );
+        }
     }
 }

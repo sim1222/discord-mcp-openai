@@ -38,7 +38,7 @@ pub struct ApiError {
     pub error_source: ErrorSource,
     /// Stable coarse code: `discord_error`, `not_found`, `forbidden`,
     /// `bot_only`, `rate_limited`, `transport`, `invalid_request`,
-    /// `invalid_response`, `write_forbidden`.
+    /// `invalid_response`, `deadline_exceeded`, `write_forbidden`.
     pub code: &'static str,
     /// HTTP status when Discord answered, `null` for transport/client errors.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,7 +101,7 @@ impl ApiError {
                     ),
                 }
             }
-            DiscordError::RateLimited => Self {
+            DiscordError::RateLimited { retry_after } => Self {
                 error_source: ErrorSource::RateLimit,
                 code: "rate_limited",
                 http_status: None,
@@ -109,7 +109,7 @@ impl ApiError {
                 discord_message: None,
                 details: None,
                 retryable: true,
-                retry_after_ms: None,
+                retry_after_ms: Some(ceil_millis(*retry_after)),
                 operation,
                 message: error.to_string(),
             },
@@ -121,6 +121,18 @@ impl ApiError {
                 discord_message: None,
                 details: None,
                 retryable: !matches!(inner, crate::rate_limit::RateLimitError::ShuttingDown),
+                retry_after_ms: inner.retry_after().map(ceil_millis),
+                operation,
+                message: error.to_string(),
+            },
+            DiscordError::DeadlineExceeded(_) => Self {
+                error_source: ErrorSource::Transport,
+                code: "deadline_exceeded",
+                http_status: None,
+                discord_code: None,
+                discord_message: None,
+                details: None,
+                retryable: true,
                 retry_after_ms: None,
                 operation,
                 message: error.to_string(),
@@ -166,6 +178,10 @@ impl ApiError {
             },
         }
     }
+}
+
+fn ceil_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros().div_ceil(1000)).unwrap_or(u64::MAX)
 }
 
 fn validation_details(body: &str) -> Option<serde_json::Value> {
@@ -246,15 +262,21 @@ fn parse_discord_error_body(body: &str) -> (Option<i64>, Option<String>) {
 /// Cumulative counters for internal HTTP request behaviour.
 ///
 /// All fields are process-lifetime totals for the daemon: `http_requests` is
-/// the number of HTTP requests actually sent to Discord, `rate_limit_waits`
-/// how often a 429 forced a wait, and `rate_limit_wait_ms` how long those
-/// waits added summed. Tools expose these so bulk operations can be costed.
+/// the number of HTTP requests actually sent to Discord, `rate_limit_hits`
+/// how many `429` responses came back, `rate_limit_waits` how often a 429
+/// forced a retry wait, and `rate_limit_wait_ms` how long those waits added
+/// summed. Pre-waits (a request waiting for an already known cooldown before
+/// sending) and fast failures (refusing a wait beyond the request's budget)
+/// are counted separately. Tools expose these so bulk operations can be costed.
 #[derive(Debug, Default)]
 pub struct ClientMetrics {
     http_requests: AtomicU64,
     rate_limit_waits: AtomicU64,
     rate_limit_wait_ms: AtomicU64,
     rate_limit_hits: AtomicU64,
+    rate_limit_pre_waits: AtomicU64,
+    rate_limit_pre_wait_ms: AtomicU64,
+    rate_limit_fast_fails: AtomicU64,
     last_bucket_waits: Mutex<Vec<BucketWait>>,
 }
 
@@ -274,6 +296,9 @@ pub struct MetricsSnapshot {
     pub rate_limit_hits: u64,
     pub rate_limit_waits: u64,
     pub rate_limit_wait_ms: u64,
+    pub rate_limit_pre_waits: u64,
+    pub rate_limit_pre_wait_ms: u64,
+    pub rate_limit_fast_fails: u64,
     pub recent_waits: Vec<BucketWait>,
 }
 
@@ -285,9 +310,25 @@ impl ClientMetrics {
         self.http_requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record a rate-limit wait on `bucket`.
-    pub fn record_wait(&self, bucket: &str, wait: Duration) {
+    /// Record one `429` response.
+    pub fn record_rate_limit_hit(&self) {
         self.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record waiting for an already known cooldown before sending.
+    pub fn record_pre_wait(&self, wait: Duration) {
+        self.rate_limit_pre_waits.fetch_add(1, Ordering::Relaxed);
+        self.rate_limit_pre_wait_ms
+            .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Record a request refused because its rate-limit wait exceeded the budget.
+    pub fn record_fast_fail(&self) {
+        self.rate_limit_fast_fails.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a retry wait on `bucket` forced by a `429`.
+    pub fn record_wait(&self, bucket: &str, wait: Duration) {
         self.rate_limit_waits.fetch_add(1, Ordering::Relaxed);
         self.rate_limit_wait_ms
             .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
@@ -309,6 +350,9 @@ impl ClientMetrics {
             rate_limit_hits: self.rate_limit_hits.load(Ordering::Relaxed),
             rate_limit_waits: self.rate_limit_waits.load(Ordering::Relaxed),
             rate_limit_wait_ms: self.rate_limit_wait_ms.load(Ordering::Relaxed),
+            rate_limit_pre_waits: self.rate_limit_pre_waits.load(Ordering::Relaxed),
+            rate_limit_pre_wait_ms: self.rate_limit_pre_wait_ms.load(Ordering::Relaxed),
+            rate_limit_fast_fails: self.rate_limit_fast_fails.load(Ordering::Relaxed),
             recent_waits: self.last_bucket_waits.lock().expect("metrics lock").clone(),
         }
     }
@@ -402,8 +446,16 @@ mod tests {
             "GET /channels/{channel.id}/messages",
             Duration::from_millis(150),
         );
+        metrics.record_rate_limit_hit();
+        metrics.record_rate_limit_hit();
+        metrics.record_pre_wait(Duration::from_millis(40));
+        metrics.record_fast_fail();
         let snap = metrics.snapshot();
         assert_eq!(snap.http_requests, 2);
+        assert_eq!(snap.rate_limit_hits, 2);
+        assert_eq!(snap.rate_limit_pre_waits, 1);
+        assert_eq!(snap.rate_limit_pre_wait_ms, 40);
+        assert_eq!(snap.rate_limit_fast_fails, 1);
         assert_eq!(snap.rate_limit_waits, 1);
         assert_eq!(snap.rate_limit_wait_ms, 150);
         assert_eq!(snap.recent_waits.len(), 1);
@@ -411,5 +463,38 @@ mod tests {
             snap.recent_waits[0].bucket,
             "GET /channels/{channel.id}/messages"
         );
+    }
+
+    #[test]
+    fn rate_limit_errors_report_retry_after_rounded_up() {
+        let api = ApiError::from_discord_error(
+            &DiscordError::RateLimited {
+                retry_after: Duration::from_micros(1_500_001),
+            },
+            None,
+        );
+        assert_eq!(api.code, "rate_limited");
+        assert!(api.retryable);
+        assert_eq!(api.retry_after_ms, Some(1501));
+
+        let api = ApiError::from_discord_error(
+            &DiscordError::RateLimit(crate::rate_limit::RateLimitError::WaitTooLong(
+                Duration::from_secs(300),
+            )),
+            None,
+        );
+        assert_eq!(api.error_source, ErrorSource::RateLimit);
+        assert_eq!(api.retry_after_ms, Some(300_000));
+    }
+
+    #[test]
+    fn deadline_exceeded_is_retryable_transport_failure() {
+        let api = ApiError::from_discord_error(
+            &DiscordError::DeadlineExceeded(Duration::from_secs(25)),
+            None,
+        );
+        assert_eq!(api.error_source, ErrorSource::Transport);
+        assert_eq!(api.code, "deadline_exceeded");
+        assert!(api.retryable);
     }
 }
