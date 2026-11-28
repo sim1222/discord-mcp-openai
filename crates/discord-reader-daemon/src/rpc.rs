@@ -493,6 +493,13 @@ pub trait ReaderApi: Send + Sync {
     async fn search_messages(&self, params: SearchParams) -> Result<Value, RpcError>;
     async fn search_server_side(&self, params: SearchParams) -> Result<Value, RpcError>;
     async fn list_mentions(&self, params: InboxFilter) -> Result<Value, RpcError>;
+    /// Query a bounded page of cached direct mentions and replies without network access.
+    async fn list_recent_mentions(
+        &self,
+        _params: crate::recent_mentions::Request,
+    ) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("list_recent_mentions"))
+    }
     async fn list_replies(&self, params: InboxFilter) -> Result<Value, RpcError>;
     async fn read_thread(&self, params: ThreadParams) -> Result<Value, RpcError>;
     async fn list_threads(&self, params: ThreadsParams) -> Result<Value, RpcError>;
@@ -686,6 +693,7 @@ pub async fn dispatch(api: &dyn ReaderApi, request: RpcRequest) -> Option<RpcRes
         match method.as_str() {
             "ping" => api.ping().await,
             "get_me" => api.get_me().await,
+            "list_recent_mentions" => api.list_recent_mentions(parse(&params)?).await,
             "get_capabilities" => api.get_capabilities().await,
             "get_read_state" => api.get_read_state(parse(&params)?).await,
             "record_inbox_state" => api.record_inbox_state(parse(&params)?).await,

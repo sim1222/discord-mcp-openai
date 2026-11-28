@@ -11,6 +11,8 @@ pub mod member;
 pub mod observations;
 #[path = "outbox.rs"]
 pub mod outbox;
+#[path = "recent.rs"]
+pub mod recent;
 #[path = "snapshots.rs"]
 pub mod snapshots;
 #[path = "workflow.rs"]
@@ -29,6 +31,8 @@ use crate::search::{self, SearchQuery};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("cache is busy; retry the bounded read later")]
+    Busy,
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("search query error: {0}")]
@@ -51,6 +55,7 @@ impl StoreError {
     /// Stable cache error classification for callers deciding whether to retry.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Busy => "CACHE_BUSY",
             Self::Schema(_) => "CACHE_SCHEMA_MISMATCH",
             Self::Migration { .. } => "CACHE_MIGRATION_FAILED",
             Self::Sqlite(error) => {
@@ -328,6 +333,12 @@ CREATE INDEX IF NOT EXISTS messages_author_idx
     ON messages (author_id);
 CREATE INDEX IF NOT EXISTS messages_timestamp_idx
     ON messages (timestamp);
+CREATE INDEX IF NOT EXISTS messages_recent_idx
+    ON messages (substr('00000000000000000000'||id,-20));
+CREATE INDEX IF NOT EXISTS messages_guild_recent_idx
+    ON messages (guild_id,substr('00000000000000000000'||id,-20));
+CREATE INDEX IF NOT EXISTS messages_channel_recent_idx
+    ON messages (channel_id,substr('00000000000000000000'||id,-20));
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
@@ -512,8 +523,9 @@ impl Store {
     }
 
     pub fn upsert_channel(&self, channel: &Channel) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("store lock");
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO channels (id, guild_id, name, kind, parent_id, topic, last_message_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
@@ -533,6 +545,13 @@ impl Store {
                 channel.last_message_id,
             ],
         )?;
+        tx.execute(
+            "UPDATE messages SET guild_id=(SELECT guild_id FROM channels WHERE id=?1)
+             WHERE channel_id=?1 AND guild_id IS NULL
+               AND EXISTS(SELECT 1 FROM channels WHERE id=?1 AND guild_id IS NOT NULL)",
+            [&channel.id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1940,7 +1959,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
@@ -1972,7 +1991,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, backup_path TEXT); INSERT INTO schema_migrations VALUES(2,'2026-01-01',NULL); PRAGMA user_version=2; INSERT INTO coverage VALUES('200','1','9');").unwrap();
         drop(conn);
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         assert_eq!(store.coverage("200").unwrap()[0].to_id, "9");
         let conn = store.conn.lock().unwrap();
         for table in [

@@ -102,6 +102,16 @@ fn lookup_error(error: LookupError) -> RpcError {
     RpcError::structured(-32005, json!({"error": error.error_payload()}))
 }
 
+fn recent_mentions_timeout() -> RpcError {
+    RpcError::structured(
+        -32005,
+        json!({"error":{
+            "error_source":"daemon", "code":"RECENT_MENTIONS_TIMEOUT", "retryable":true,
+            "message":"Recent mention query exceeded its time budget; retry with a narrower scope"
+        }}),
+    )
+}
+
 /// Map a structured [`ApiError`] to a machine-readable [`RpcError`].
 ///
 /// The `error_source` selects the JSON-RPC code so callers can branch on
@@ -1698,6 +1708,7 @@ impl ReaderApi for DaemonApi {
                 "search_messages": {"supported": true, "notes": "local FTS over cached messages"},
                 "search_server_side": {"supported": "partial", "notes": "channel-scoped for user accounts"},
                 "list_mentions": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
+                "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false},
                 "list_replies": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
                 "read_thread": {"supported": true},
                 "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["active","archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search; user authentication requires live acceptance, guild-wide and joined scopes unsupported"},
@@ -1711,7 +1722,7 @@ impl ReaderApi for DaemonApi {
                 "get_message_events": {"supported": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":6,
+            "tool_contract_revision":7,
             "limitations": [
                 "read-only: only GET requests are issued; no write operations exist",
                 "GetGuildActiveThreads is bot-only (20002) for user accounts; list_threads uses per-channel/thread-search endpoints",
@@ -1833,6 +1844,33 @@ impl ReaderApi for DaemonApi {
 
     async fn list_mentions(&self, params: InboxFilter) -> Result<Value, RpcError> {
         self.inbox_scan(&params, false).await
+    }
+
+    async fn list_recent_mentions(
+        &self,
+        params: crate::recent_mentions::Request,
+    ) -> Result<Value, RpcError> {
+        let user = self.me_id.lock().expect("me_id lock").clone().ok_or_else(|| {
+            RpcError::structured(-32005, json!({"error":{
+                "error_source":"daemon", "code":"IDENTITY_NOT_INITIALIZED", "retryable":false,
+                "message":"Call get_me first to initialize the current account identity"
+            }}))
+        })?;
+        let store = Arc::clone(&self.store);
+        let work = tokio::task::spawn_blocking(move || {
+            crate::recent_mentions::page(store.as_ref(), &user, params)
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), work)
+            .await
+            .map_err(|_| recent_mentions_timeout())?
+            .map_err(|_| RpcError::internal("recent mention cache task failed"))?;
+        use crate::recent_mentions::Error;
+        result.map_err(|error| match error {
+            Error::InvalidParams(message) => RpcError::invalid_params(message),
+            Error::Cache(error) => store_error(error),
+            Error::DeadlineExceeded => recent_mentions_timeout(),
+            _ => RpcError::internal("recent mention cache response could not be rendered"),
+        })
     }
 
     async fn list_replies(&self, params: InboxFilter) -> Result<Value, RpcError> {
@@ -2328,6 +2366,41 @@ fn snowflake_key(id: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn recent_mentions_requires_cached_identity_without_discord_requests() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        let params = serde_json::from_value(json!({"since_message_id":"1"})).unwrap();
+        let error = api.list_recent_mentions(params).await.unwrap_err();
+        assert_eq!(
+            error.data.unwrap()["error"]["code"],
+            "IDENTITY_NOT_INITIALIZED"
+        );
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recent_mentions_rpc_returns_compact_empty_cache_without_network() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let response = crate::rpc::dispatch(
+            &api,
+            crate::rpc::RpcRequest {
+                id: Some(1),
+                method: "list_recent_mentions".into(),
+                params: json!({"since_message_id":"1"}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(response.error.is_none());
+        let value = response.result.unwrap();
+        assert_eq!(value["mentions"], json!([]));
+        assert_eq!(value["complete"], false);
+        assert!(serde_json::to_vec(&value).unwrap().len() <= 12 * 1024);
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
     #[tokio::test]
     async fn unknown_channel_scope_cannot_bypass_persisted_excluded_guild() {
         let mock = spawn_mock(VecDeque::new()).await;
@@ -3015,7 +3088,7 @@ mod tests {
         assert_eq!(all_channels["checked"]["messages_requiring_refetch"], 1);
         assert_eq!(status["cached_messages"], 1);
         assert_eq!(status["channels_tracked"], 1);
-        assert_eq!(status["schema_version"], 5);
+        assert_eq!(status["schema_version"], 6);
         assert_eq!(status["messages_requiring_refetch"], 1);
         assert!(api
             .list_changed_channels(ChangedChannelsParams {
@@ -3646,7 +3719,7 @@ mod tests {
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 6);
+        assert_eq!(value["tool_contract_revision"], 7);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"

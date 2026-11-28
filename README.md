@@ -37,7 +37,7 @@ Secure MCP Tunnel → ChatGPT
 | 任意 URL なし | URL は `API_BASE + DiscordRequest::path()` からのみ生成。識別子は snowflake (数字) 検証でパストラバーソルを遮断 |
 | credential 分離 | Discord token は `discord-reader-daemon` のみが読む。`discord-mcp` / `tunnel-client` には mount しない |
 | credential 漏洩防止 | `Token` 型は `Debug`/`Display`/`Serialize` を `[REDACTED]` に。ログ・RPC・エラー文言に credential を一切出さない (テストで担保) |
-| 書き込み tool なし | MCP tool は Discord read-only 29 個 (ローカル状態記録を含む)。tool 名に write 動詞が含まれないことをテストで検証 |
+| 書き込み tool なし | MCP tool は Discord read-only 35 個 (ローカル状態記録を含む)。tool 名に write 動詞が含まれないことをテストで検証 |
 | 任意 SQL / 任意 FS なし | MCP tool は RPC メソッドのみ経由。SQL も固定ステートメント |
 | ネットワーク分離 | `discord-mcp` は internal network のみ → Internet / Discord / OpenAI に到達不能。`discord-reader` は Discord API、`tunnel-client` は api.openai.com への outbound のみ |
 | rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)、`X-RateLimit-*` と `Retry-After` を尊重。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
@@ -272,6 +272,7 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 | `get_attachment` | `channel_id`, `message_id` | 添付ファイルのメタデータと取得 URL |
 | `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント |
 | `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別) |
+| `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、最大200候補走査、本文プレビュー、JSON最大12 KiB、MCP待機最大3秒 |
 | `list_replies` | 同上 | 自分への返信の一覧 |
 | `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象) |
 | `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定) |

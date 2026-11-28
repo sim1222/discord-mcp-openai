@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::sqlite::StoreError;
 
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 const V4_ADDED_COLUMNS: [(&str, &str); 4] = [
     ("channel_sync", "metadata_fetched_at"),
     ("channel_sync", "body_fetch_attempted_at"),
@@ -52,7 +52,7 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
         log_schema(conn, &database)?;
         return Ok(());
     }
-    if matches!(version, 2..=4) {
+    if matches!(version, 2..=5) {
         validate_versioned(conn, &canonical, version)?;
         let recorded: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
@@ -98,6 +98,22 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
     }
     tx.execute_batch(schema)?;
     tx.execute_batch(HISTORY)?;
+    if version < 6
+        && columns(&tx, "messages")?
+            .iter()
+            .any(|column| column.name == "guild_id")
+        && columns(&tx, "channels")?
+            .iter()
+            .any(|column| column.name == "guild_id")
+    {
+        tx.execute(
+            "UPDATE messages
+             SET guild_id=(SELECT guild_id FROM channels WHERE id=messages.channel_id)
+             WHERE guild_id IS NULL AND EXISTS(
+               SELECT 1 FROM channels WHERE id=messages.channel_id AND guild_id IS NOT NULL)",
+            [],
+        )?;
+    }
     if !had_fts {
         tx.execute(
             "INSERT INTO messages_fts(message_id, content) SELECT id, content FROM messages",
@@ -211,7 +227,12 @@ fn validate_versioned(
         "inbox_workflow",
     ];
     for (kind, name, sql) in objects(canonical)? {
-        if (version < 5 && name == "account_discovery_checkpoints")
+        if (version < 6
+            && matches!(
+                name.as_str(),
+                "messages_recent_idx" | "messages_guild_recent_idx" | "messages_channel_recent_idx"
+            ))
+            || (version < 5 && name == "account_discovery_checkpoints")
             || (version == 2 && V3_OBJECTS.contains(&name.as_str()))
             || (version < 4
                 && matches!(
@@ -350,7 +371,7 @@ mod tests {
         migrate(&mut conn, &schema).unwrap();
         let row: (String, String, bool) = conn.query_row("SELECT last_fetched_at,last_synced_message_id,metadata_fetched_at IS NULL AND body_fetch_attempted_at IS NULL AND body_last_success_at IS NULL FROM channel_sync", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(row, ("2026-01-01".into(), "10".into(), true));
-        assert_eq!(schema_version(&conn).unwrap(), 5);
+        assert_eq!(schema_version(&conn).unwrap(), 6);
     }
 
     #[test]

@@ -10,11 +10,11 @@ log its canonical path, `PRAGMA user_version`, and migration history (version,
 timestamp, backup path). The daemon does not bind its RPC socket until opening,
 migrating, and validating the database succeeds.
 
-Version 5 accepts a fresh database, the original unversioned schema, and the
+Version 6 accepts a fresh database, the original unversioned schema, and the
 previous unversioned v2 schema. Version 1 is also accepted when its shape is
 compatible. Higher versions and incompatible schemas fail startup. Each open
 checks required column types, nullability, defaults, primary keys, declared
-indexes, and the FTS definition against a fresh canonical schema. Version 5
+indexes, and the FTS definition against a fresh canonical schema. Version 6
 must also have its migration history entry; drift is not silently repaired.
 
 Before changing a populated database, SQLite `VACUUM INTO` creates a consistent
@@ -26,11 +26,22 @@ retained for manual recovery and are never overwritten.
 
 Migration runs in an IMMEDIATE transaction, rechecks the version under its
 write lock, adds the three nullable legacy columns, creates the other current tables
-and indexes, validates the complete schema, and records version 5 and its
+and indexes, validates the complete schema, and records version 6 and its
 backup path atomically. Missing FTS is rebuilt from retained message content;
 existing compatible FTS is preserved. Validation failure rolls back the schema
 and history. Reopening a migrated database does not migrate again or create a
 new backup.
+
+Version 6 also upgrades version 5 with three recent-message indexes: global,
+guild, and channel. Each uses a zero-padded 20-digit message-ID expression so
+exclusive keyset ranges seek directly without signed-integer overflow or a
+full sort. Index construction and the backup happen at startup, outside the
+connector request path; allow upgrade time and disk space for large caches.
+The bounded query path fails quickly on Rust or SQLite lock contention with
+retryable `CACHE_BUSY` instead of waiting behind other cache work.
+Migration also fills missing message guild associations from known channel
+metadata. Subsequent channel observations maintain those missing associations
+transactionally; explicit conflicting message guild observations are preserved.
 
 Stop other writers before upgrade. The consistent backup precedes the migration
 transaction: another writer could commit in between. A daemon started with a
@@ -54,7 +65,7 @@ absence.
 `list_mentions` and `list_replies` report classified, known-metadata,
 requiring-refetch, unresolved-classification, and unverified-scope counts in
 `checked`, for the requested time window. They scan retained history and page
-matches by exclusive message-ID cursor. Refreshing a recent page does not erase
+an immutable result snapshot with an opaque continuation cursor. Refreshing a recent page does not erase
 the unknown status of older retained rows. Missing role membership and unknown
 reply authors remain unresolved; successful `roles=[]` is a known empty set.
 RFC3339 timestamps are compared as instants, including subseconds and offsets;

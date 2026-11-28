@@ -1,5 +1,52 @@
 # Inbox query contract
 
+## Bounded connector polling
+
+`list_recent_mentions` is a separate cache-only path for low-latency connectors.
+It never refreshes Discord, enumerates channels, loads all read-state rows, or
+resolves role membership. Initialize the authenticated identity with `get_me`
+after daemon startup; otherwise this tool returns `IDENTITY_NOT_INITIALIZED`.
+
+The required `since_message_id` is an exclusive positive canonical `u64`
+snowflake. Optional `guild_id` and `channel_id` intersect. `limit` defaults to
+20 and accepts 1..50. Queries seek global/guild/channel indexes, inspect at
+most 200 cached candidates, and return direct mentions and locally provable
+replies. Own posts, role/everyone-only posts, and DMs without a direct mention
+or proven reply are excluded. This is a selected notification stream, not the
+full Discord mention badge. Read status remains `unknown`; an old unread badge
+does not trigger history retrieval.
+
+The response has at most 12 KiB of compact UTF-8 JSON, including counters and
+cursor fields. Previews have at most 256 Unicode characters and report
+`preview_truncated`; full bodies remain available through `get_message`.
+Oversized (>64 KiB) or missing cached metadata is counted in `metadata_unknown`,
+and unproven replies in `classification_unresolved`. No nested message history
+or per-channel coverage arrays are returned. The escaped successful MCP response
+fits within 32 KiB for ordinary JSON-RPC request IDs. The daemon stops waiting
+after two seconds, and the MCP tool after three seconds; scheduling, transport,
+and connector overhead are additional. Cache-lock contention returns retryable
+`CACHE_BUSY`. These are waiting budgets, not a guarantee that a live Discord
+notification will be available within that time.
+
+`has_more` means candidates remain, not necessarily matches. Continue with
+`before_message_id = next_before_message_id`, preserving `since_message_id`
+and both scope filters, even after an empty page. A matched candidate rejected
+by the count/byte budget is not consumed. All bounds are exclusive. Pages read
+a changing cache, not the immutable snapshots used by `list_mentions`.
+
+For polling, retain the first page's `newest_candidate_message_id` as a proposed
+next lower bound, finish the current round before advancing it, then omit
+`before_message_id` for the next round. A first poll can start at a chosen
+cutoff snowflake (for example an already observed recent message ID) to ignore
+the old backlog. This checkpoint is independent of Discord's read position.
+Late-fetched older messages, edits, and deletions are not guaranteed by ID-only
+polling; use a deliberate overlap and deduplicate by message ID if needed.
+
+All results retain `complete=false` and `coverage_reason=cache_only_not_live`.
+`cache_fetched_at_min/max` describe consumed rows, not live channel freshness.
+Sync a selected scope separately before polling when current Discord data is
+needed. A full-account refresh must not be coupled to this short request path.
+
 `list_mentions` and `list_replies` assess cached observations for the current
 account. An empty result is meaningful only together with classification counts
 and evidence for the requested window. Neither result count nor retained
