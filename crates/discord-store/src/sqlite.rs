@@ -605,6 +605,12 @@ impl Store {
         ReadGuard::acquire(&self.readers, &self.conn, limit, Wait::UpToLimit)
     }
 
+    /// Test support: lease one read connection until the returned guard drops.
+    #[cfg(feature = "test-support")]
+    pub fn lease_reader_for_test(&self) -> Result<impl Sized + '_, StoreError> {
+        self.reader()
+    }
+
     /// A read connection only if one is idle right now, else `CACHE_BUSY`.
     pub(crate) fn try_reader(&self) -> Result<ReadGuard<'_>, StoreError> {
         ReadGuard::acquire(&self.readers, &self.conn, &self.limit, Wait::Never)

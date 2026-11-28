@@ -323,9 +323,11 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
   `resolved` (本文を内包) / `deleted` (削除の明示的な観測) /
   `forbidden` / `bot_only` / `not_observed` (取得ページに対象なし) /
   `unavailable` (その他の取得失敗) / `resolution_budget_exhausted` (呼び出し単位の
-  返信先取得予算 (最大5件・合計5秒) を超えたため未取得) / `unknown` (未取得)。
+  返信先解決予算 (ポリシー確認・キャッシュ参照・Discord 取得を合わせて合計5秒、
+  取得は最大5件) を超えたため未取得) / `unknown` (未取得)。
   返信先はまずローカルキャッシュ (同一チャンネルの完全な行) から解決し、無い場合だけ
-  Discord に問い合わせます。
+  Discord に問い合わせます。キャッシュ fallback の応答ではキャッシュのみで解決します。
+  返信先の解決が予算切れでもメッセージ本体は常に返ります。
 - `mentions` / `mention_roles` / `mention_everyone` は API のまま。ロール名の
   解決は `get_member` や `list_mentions` の `matched_role_ids` を使う。
 - `metadata_state="requires_refetch"` は旧行等の情報不足です。空のmentionsや
@@ -713,6 +715,11 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
   メソッドで `true`、`start_sync` などジョブ起動・ローカル状態更新では `false` です。
   起動済みのバックグラウンドジョブは別タスクなので打ち切られません。
 - deadline を 85 秒以上にすると MCP 側が先に `DAEMON_TIMEOUT` を返します。
+- 各 RPC のキャッシュ (SQLite) 処理は blocking スレッドで予算付きに実行します
+  (参照 5 秒、書き込み 10 秒、`search_messages` などの大きな照会 20 秒)。
+  他のジョブが書き込みロックや読み取り接続を占有していても RPC deadline と切断検知は
+  止まらず、予算切れは retryable な `CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`
+  (`error.code = -32004`) で返ります。打ち切られた RPC のキャッシュ処理も中断されます。
 - クライアントが接続を閉じた RPC は、結果を待たずにその場で打ち切ります
   (`client disconnected; rpc cancelled` を `WARN`)。書き込み側だけを閉じた
   (`shutdown(SHUT_WR)`) クライアントには、送信済みの全リクエストへの応答を返します。

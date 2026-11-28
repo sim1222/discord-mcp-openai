@@ -15,5 +15,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# Lets dependent crates hold read connections in their own contention tests.
+test-support = []
+
 [dev-dependencies]
 tempfile = "3"

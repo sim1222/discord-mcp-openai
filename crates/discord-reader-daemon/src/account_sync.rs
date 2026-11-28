@@ -199,13 +199,15 @@ trait AccountSource: Send + Sync {
     async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, Value>;
 }
 
+#[async_trait::async_trait]
 trait AccountSyncState: Send + Sync {
-    /// Due targets within `scope`, in schedule order.
-    fn targets(
+    /// Due targets within `scope`, in schedule order, ranked within `budget`.
+    async fn targets(
         &self,
         user: &str,
         at: &str,
         scope: &AccountScope,
+        budget: std::time::Duration,
     ) -> Result<AccountSchedule, StoreError>;
     fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
@@ -226,15 +228,20 @@ trait AccountSyncState: Send + Sync {
 struct SqliteAccountState {
     store: Arc<Store>,
 }
+#[async_trait::async_trait]
 impl AccountSyncState for SqliteAccountState {
-    fn targets(
+    async fn targets(
         &self,
         user: &str,
         at: &str,
         scope: &AccountScope,
+        budget: std::time::Duration,
     ) -> Result<AccountSchedule, StoreError> {
-        self.store
-            .due_account_schedule(user, at, |target| scope.target(target))
+        let (user, at, scope) = (user.to_owned(), at.to_owned(), scope.clone());
+        crate::cache_task::run(&self.store, budget, move |store| {
+            store.due_account_schedule(&user, &at, |target| scope.target(target))
+        })
+        .await
     }
     fn withheld(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
         Ok(self.store.target_sync_withheld(user, channel)?
@@ -605,7 +612,10 @@ async fn run_round(
             })
     });
     let at = now_iso();
-    let mut schedule = state.targets(&job.account_user_id, &at, &options.scope)?;
+    let ranking = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut schedule = state
+        .targets(&job.account_user_id, &at, &options.scope, ranking)
+        .await?;
     let candidates = schedule.len();
     let mut body_budget = HttpAttemptBudget::new(options.max_body_http_requests);
     let mut selected = 0;
@@ -1449,12 +1459,14 @@ mod tests {
         cancelled: AtomicBool,
         save_failure: bool,
     }
+    #[async_trait::async_trait]
     impl AccountSyncState for State {
-        fn targets(
+        async fn targets(
             &self,
             _: &str,
             _: &str,
             scope: &AccountScope,
+            _: std::time::Duration,
         ) -> Result<AccountSchedule, StoreError> {
             let targets = vec![self.target.clone()];
             Ok(AccountSchedule::from(
@@ -1724,6 +1736,8 @@ mod tests {
             .is_none());
     }
 
+    const RANKING: std::time::Duration = std::time::Duration::from_secs(5);
+
     struct DeadlineState {
         state: State,
         deadline: tokio::time::Instant,
@@ -1737,14 +1751,16 @@ mod tests {
             }
         }
     }
+    #[async_trait::async_trait]
     impl AccountSyncState for DeadlineState {
-        fn targets(
+        async fn targets(
             &self,
             user: &str,
             at: &str,
             scope: &AccountScope,
+            budget: std::time::Duration,
         ) -> Result<AccountSchedule, StoreError> {
-            self.state.targets(user, at, scope)
+            self.state.targets(user, at, scope, budget).await
         }
         fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
             self.state.attempt(user, channel, at)
@@ -1866,7 +1882,8 @@ mod tests {
             store: Arc::clone(&store),
         };
         let candidates = state
-            .targets("9", &now_iso(), &AccountScope::default())
+            .targets("9", &now_iso(), &AccountScope::default(), RANKING)
+            .await
             .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(state.withheld("9", "2").unwrap());
@@ -1895,8 +1912,8 @@ mod tests {
         assert_eq!(report["withheld_count"], 1);
     }
 
-    #[test]
-    fn scoped_candidates_alternate_lanes_within_the_scope() {
+    #[tokio::test]
+    async fn scoped_candidates_alternate_lanes_within_the_scope() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .begin_account_inventory("9", "g", "2026-01-01")
@@ -1932,7 +1949,8 @@ mod tests {
             ..Default::default()
         };
         let ids: Vec<_> = state
-            .targets("9", "2026-01-03", &scope)
+            .targets("9", "2026-01-03", &scope, RANKING)
+            .await
             .unwrap()
             .map(|target| target.channel_id)
             .collect();
@@ -1945,14 +1963,18 @@ mod tests {
         inner: SqliteAccountState,
         withheld: &'static str,
     }
+    #[async_trait::async_trait]
     impl AccountSyncState for SpacedRoundsState {
-        fn targets(
+        async fn targets(
             &self,
             user: &str,
             _: &str,
             scope: &AccountScope,
+            budget: std::time::Duration,
         ) -> Result<AccountSchedule, StoreError> {
-            self.inner.targets(user, "2100-01-01T00:00:00Z", scope)
+            self.inner
+                .targets(user, "2100-01-01T00:00:00Z", scope, budget)
+                .await
         }
         fn withheld(&self, _: &str, channel: &str) -> Result<bool, StoreError> {
             Ok(channel == self.withheld)
@@ -2091,7 +2113,8 @@ mod tests {
         assert!(blocked.last_attempt_at.is_none());
         assert!(blocked.last_checked_at.is_none());
         assert!(state
-            .targets("9", &now_iso(), &AccountScope::default())
+            .targets("9", &now_iso(), &AccountScope::default(), RANKING)
+            .await
             .unwrap()
             .all(|target| target.channel_id != "2"));
     }
@@ -3139,5 +3162,58 @@ mod tests {
         assert!(failed.contains("status=\"failed\""), "{failed}");
         assert!(failed.contains("elapsed_ms="), "{failed}");
         assert!(failed.contains("code=\"account_mismatch\""), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn ranking_waits_off_the_runtime_and_stops_at_the_round_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("cache.sqlite3")).unwrap());
+        let (leased_tx, leased) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let readers = (
+                    store.lease_reader_for_test().unwrap(),
+                    store.lease_reader_for_test().unwrap(),
+                );
+                leased_tx.send(()).unwrap();
+                let _ = released.recv_timeout(std::time::Duration::from_secs(4));
+                drop(readers);
+            })
+        };
+        leased.recv().unwrap();
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        let state = SqliteAccountState {
+            store: Arc::clone(&store),
+        };
+        let source = ObservedSource(Arc::new(AtomicBool::new(false)));
+        let started = std::time::Instant::now();
+        let outcome = run_round(
+            &state,
+            &source,
+            job(),
+            &AccountSyncOptions {
+                execution_timeout: Some(std::time::Duration::from_millis(300)),
+                ..Default::default()
+            },
+        )
+        .await;
+        ticker.abort();
+        let error = outcome.unwrap_err().payload();
+        assert_eq!(error["retryable"], true, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(ticks.load(Ordering::Relaxed) >= 3, "runtime stalled");
+        let _ = release.send(());
+        holder.join().unwrap();
     }
 }
