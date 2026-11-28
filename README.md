@@ -691,7 +691,7 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 |---|---|---|
 | `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` |
 | `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` / `cycle_complete` |
-| `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` |
+| `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
 | `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
 | `account sync finished` / `paused` / `cancelled` | `INFO` | `status` / `elapsed_ms` / `attempted` / `synced` / `failed`。時間予算切れ (`code=budget_timeout`) は `paused` |
 | `account sync failed` | `WARN` | `status=failed` / `elapsed_ms` / `code` |

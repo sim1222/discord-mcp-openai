@@ -266,29 +266,72 @@ fn target(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountTarget> {
     })
 }
 
-/// Alternate between `priority` order and the `fair` permutation of it, skipping
-/// targets the other lane already took.
-fn interleave_lanes(
-    priority: Vec<AccountTarget>,
-    fair: &[usize],
-    priority_first: bool,
-    limit: u32,
-) -> Vec<AccountTarget> {
-    let total = priority.len().min(limit as usize);
-    let mut slots: Vec<Option<AccountTarget>> = priority.into_iter().map(Some).collect();
-    let mut priority_lane = 0..slots.len();
-    let mut fair_lane = fair.iter().copied();
-    let mut scheduled = Vec::with_capacity(total);
-    // Both lanes order every target, so each still holds an untaken one until `total`.
-    while scheduled.len() < total {
-        let next = if (scheduled.len() % 2 == 0) == priority_first {
-            priority_lane.find_map(|index| slots[index].take())
-        } else {
-            fair_lane.find_map(|index| slots[index].take())
-        };
-        scheduled.extend(next);
+/// Due account targets drawn alternately from a priority lane and a fair lane.
+///
+/// Iterating alternates lanes on every item. A caller that may reject candidates
+/// uses [`AccountSchedule::next_in_turn`] and passes the turn only after accepting
+/// one, so a rejected candidate is replaced from the same lane.
+#[derive(Debug)]
+pub struct AccountSchedule {
+    slots: Vec<Option<AccountTarget>>,
+    priority: std::ops::Range<usize>,
+    fair: std::vec::IntoIter<usize>,
+    priority_turn: bool,
+}
+
+impl AccountSchedule {
+    fn new(priority: Vec<AccountTarget>, fair: Vec<usize>, priority_first: bool) -> Self {
+        Self {
+            priority: 0..priority.len(),
+            slots: priority.into_iter().map(Some).collect(),
+            fair: fair.into_iter(),
+            priority_turn: priority_first,
+        }
     }
-    scheduled
+
+    /// Number of candidates in the schedule, including ones already drawn.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether the schedule has no candidates at all.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Next undrawn target from the lane whose turn it is; the turn stays put.
+    pub fn next_in_turn(&mut self) -> Option<AccountTarget> {
+        let slots = &mut self.slots;
+        // Both lanes order every target, so the current lane holds every undrawn one.
+        if self.priority_turn {
+            self.priority.find_map(|index| slots[index].take())
+        } else {
+            self.fair.find_map(|index| slots[index].take())
+        }
+    }
+
+    /// Give the next draw to the other lane.
+    pub fn pass_turn(&mut self) {
+        self.priority_turn = !self.priority_turn;
+    }
+}
+
+/// One order for both lanes, for callers that already hold a schedule order.
+impl From<Vec<AccountTarget>> for AccountSchedule {
+    fn from(targets: Vec<AccountTarget>) -> Self {
+        let fair = (0..targets.len()).collect();
+        Self::new(targets, fair, true)
+    }
+}
+
+impl Iterator for AccountSchedule {
+    type Item = AccountTarget;
+
+    fn next(&mut self) -> Option<AccountTarget> {
+        let target = self.next_in_turn();
+        self.pass_turn();
+        target
+    }
 }
 
 const TARGET_COLUMN_COUNT: usize = 16;
@@ -672,17 +715,20 @@ impl Store {
         Ok(ranges)
     }
 
-    /// Due targets in schedule order; see [`Store::due_account_targets_matching`].
+    /// The first `limit` due targets in schedule order; see [`Store::due_account_schedule`].
     pub fn due_account_targets(
         &self,
         user: &str,
         at: &str,
         limit: u32,
     ) -> Result<Vec<AccountTarget>, StoreError> {
-        self.due_account_targets_matching(user, at, limit, |_| true)
+        Ok(self
+            .due_account_schedule(user, at, |_| true)?
+            .take(limit as usize)
+            .collect())
     }
 
-    /// Due targets accepted by `include`, alternating two lanes slot by slot.
+    /// Due targets accepted by `include`, scheduled from two alternating lanes.
     ///
     /// * Priority lane: direct messages first, then the most recently active targets.
     ///   Targets attempted within the last 15 minutes yield to all others.
@@ -690,15 +736,31 @@ impl Store {
     ///
     /// The leading lane flips with every recorded attempt, so even one-target rounds
     /// alternate and priority cannot starve quiet targets. `include` is applied before
-    /// the lanes are interleaved, so a caller's scope does not skew the alternation.
-    /// Blocked and withheld targets need intervention and are never due.
-    pub fn due_account_targets_matching(
+    /// the lanes are built, so a caller's scope does not skew the alternation; it runs
+    /// without the store lock held. Blocked and withheld targets are never due.
+    pub fn due_account_schedule(
         &self,
         user: &str,
         at: &str,
-        limit: u32,
         include: impl Fn(&AccountTarget) -> bool,
-    ) -> Result<Vec<AccountTarget>, StoreError> {
+    ) -> Result<AccountSchedule, StoreError> {
+        let (attempts, ranked) = self.ranked_due_account_targets(user, at)?;
+        let (priority, fair_ranks): (Vec<_>, Vec<_>) = ranked
+            .into_iter()
+            .filter(|(target, _)| include(target))
+            .unzip();
+        let mut fair: Vec<usize> = (0..priority.len()).collect();
+        fair.sort_by_key(|&index| fair_ranks[index]);
+        Ok(AccountSchedule::new(priority, fair, attempts % 2 == 0))
+    }
+
+    /// The account's attempt counter and its due targets in priority order, each with
+    /// its fair-lane rank.
+    fn ranked_due_account_targets(
+        &self,
+        user: &str,
+        at: &str,
+    ) -> Result<(i64, Vec<(AccountTarget, i64)>), StoreError> {
         let conn = self.conn.lock().expect("store lock");
         let attempts: i64 = conn.query_row(
             "SELECT COALESCE(MAX(attempt_sequence),0) FROM account_targets WHERE account_user_id=?1",
@@ -711,13 +773,7 @@ impl Store {
                 Ok((target(row)?, row.get::<_, i64>(TARGET_COLUMN_COUNT)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let (priority, fair_ranks): (Vec<_>, Vec<_>) = ranked
-            .into_iter()
-            .filter(|(target, _)| include(target))
-            .unzip();
-        let mut fair: Vec<usize> = (0..priority.len()).collect();
-        fair.sort_by_key(|&index| fair_ranks[index]);
-        Ok(interleave_lanes(priority, &fair, attempts % 2 == 0, limit))
+        Ok((attempts, ranked))
     }
 
     /// Rotate a target in the fair schedule before attempting network retrieval.
@@ -1864,16 +1920,51 @@ mod tests {
             .unwrap();
         let in_guild = |target: &AccountTarget| target.guild_id.as_deref() == Some("41");
         let due: Vec<_> = store
-            .due_account_targets_matching("me", "2026-01-03", 10, in_guild)
+            .due_account_schedule("me", "2026-01-03", in_guild)
             .unwrap()
-            .into_iter()
             .map(|target| target.channel_id)
             .collect();
         assert_eq!(due, vec!["40", "30"]);
-        let due = store
-            .due_account_targets_matching("me", "2026-01-03", 1, |_| false)
+        let mut none = store
+            .due_account_schedule("me", "2026-01-03", |_| false)
             .unwrap();
-        assert!(due.is_empty());
+        assert!(none.is_empty());
+        assert!(none.next().is_none());
+    }
+
+    #[test]
+    fn rejected_candidate_is_replaced_from_the_same_lane() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let targets = [
+            listed("10", None, 1, Some("900")),
+            listed("20", Some("42"), 0, Some("800")),
+            listed("30", Some("42"), 0, Some("5")),
+            listed("40", Some("42"), 0, None),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01")
+            .unwrap();
+        store
+            .record_account_attempt("me", "20", "2026-01-01")
+            .unwrap();
+        // Odd attempt count: the fair lane leads with the untouched 10, 30, 40.
+        let mut schedule = store
+            .due_account_schedule("me", "2026-01-03", |_| true)
+            .unwrap();
+        assert_eq!(schedule.len(), 4);
+        assert_eq!(schedule.next_in_turn().unwrap().channel_id, "10");
+        assert_eq!(schedule.next_in_turn().unwrap().channel_id, "30");
+        schedule.pass_turn();
+        assert_eq!(schedule.next_in_turn().unwrap().channel_id, "20");
+        schedule.pass_turn();
+        assert_eq!(schedule.next_in_turn().unwrap().channel_id, "40");
+        assert!(schedule.next_in_turn().is_none());
     }
 
     #[test]

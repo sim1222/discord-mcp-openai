@@ -529,7 +529,11 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
   target in this lane.
 - **Fair lane**: untouched targets first, then the oldest attempt sequence.
 
-A target taken by one lane is skipped by the other. The leading lane flips with the
+A target taken by one lane is skipped by the other. The turn passes to the other lane
+only after a target is attempted: a candidate withheld at execution time (for example,
+unknown execution scope while exclusions exist) is replaced from the same lane, so a
+permanently withheld fair-lane head cannot hand its slots to the priority lane. The
+leading lane flips with the
 parity of the account's attempt counter (the highest `attempt_sequence`, which grows
 by one per recorded attempt): an even count leads with priority, an odd count with
 fair. A one-target round (`max_targets=1`) therefore alternates between a priority

@@ -403,6 +403,7 @@ mod tests {
         use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
         const FAKE_TOKEN: &str = "FAKE-TOKEN-must-not-appear-0123456789";
+        const FAKE_HEADER: &str = "FAKE-HEADER-must-not-appear-9876543210";
         let variants = [
             "trace",
             "tungstenite=trace,tokio_tungstenite=trace",
@@ -439,20 +440,22 @@ mod tests {
         let identify = format!(r#"{{"op":2,"d":{{"token":"{FAKE_TOKEN}"}}}}"#);
         client.send(Message::Text(identify.into())).await.unwrap();
         server.next().await.unwrap().unwrap();
-        for target_event in ["hyper", "h2", "reqwest", "hyper_util::client"] {
-            tracing::trace!(target: "discord_reader_daemon", target_event, "own trace event");
-        }
-        tracing::trace!(target: "hyper::proto::h1", "authorization: {FAKE_TOKEN}");
-        tracing::trace!(target: "h2::frame", "authorization: {FAKE_TOKEN}");
-        tracing::trace!(target: "reqwest::connect", "authorization: {FAKE_TOKEN}");
+        tracing::trace!(target: "discord_reader_daemon", "own trace event");
+        tracing::trace!(target: "hyper::proto::h1", "authorization: {FAKE_HEADER}");
+        tracing::trace!(target: "hyper_util::client::legacy", "authorization: {FAKE_HEADER}");
+        tracing::trace!(target: "h2::frame", "authorization: {FAKE_HEADER}");
+        tracing::trace!(target: "reqwest::connect", "authorization: {FAKE_HEADER}");
 
+        let control = control.text();
         assert!(
-            control.text().contains(FAKE_TOKEN),
-            "control layer must observe the leak this test guards against"
+            control.contains(FAKE_TOKEN),
+            "the real tungstenite frame log must reach an uncapped layer: {control}"
         );
+        assert!(control.contains(FAKE_HEADER), "{control}");
         for (variant, logs) in variants.iter().zip(&capped) {
             let text = logs.text();
             assert!(!text.contains(FAKE_TOKEN), "{variant}: {text}");
+            assert!(!text.contains(FAKE_HEADER), "{variant}: {text}");
             if variant.split(',').any(|directive| directive == "trace") {
                 assert!(text.contains("own trace event"), "{variant}: {text}");
             }

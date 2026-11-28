@@ -352,10 +352,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Request priorities recorded by the client's per-request span, in order.
-    async fn priorities_of(
+    /// Request lines received by a local Discord stub and the priorities recorded by the
+    /// client's per-request span, both in order.
+    async fn requests_of(
         listing: impl FnOnce(SharedDiscordClient) -> DiscordThreadListing,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<String>) {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tracing_subscriber::{fmt::format::FmtSpan, layer::SubscriberExt};
@@ -374,12 +375,15 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let mut lines = BufReader::new(read).lines();
                 let request_line = lines.next_line().await.unwrap().unwrap();
+                recorded.lock().unwrap().push(request_line.clone());
                 while let Some(line) = lines.next_line().await.unwrap() {
                     if line.is_empty() {
                         break;
@@ -416,7 +420,8 @@ mod tests {
         let query = ThreadQuery::new(Some("200"), None, Some("all"), None, 25, None).unwrap();
         listing(Arc::new(client)).list(&query).await.unwrap();
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        text.lines()
+        let priorities = text
+            .lines()
             .filter(|line| line.ends_with("new"))
             .filter_map(|line| line.split("priority=").nth(1))
             .map(|rest| {
@@ -426,19 +431,26 @@ mod tests {
                     .trim_matches('"')
                     .to_string()
             })
-            .collect()
+            .collect();
+        let received = received.lock().unwrap().clone();
+        (received, priorities)
     }
 
     #[tokio::test]
     async fn background_listing_runs_every_request_at_background_priority() {
-        assert_eq!(
-            priorities_of(DiscordThreadListing::background).await,
-            vec!["background", "background"]
-        );
-        assert_eq!(
-            priorities_of(DiscordThreadListing::new).await,
-            vec!["interactive", "interactive"]
-        );
+        for (listing, priority) in [
+            (DiscordThreadListing::background as fn(_) -> _, "background"),
+            (DiscordThreadListing::new, "interactive"),
+        ] {
+            let (requests, priorities) = requests_of(listing).await;
+            assert_eq!(priorities, vec![priority, priority]);
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert_eq!(requests[0], "GET /channels/200 HTTP/1.1");
+            assert!(
+                requests[1].starts_with("GET /channels/200/threads/search?"),
+                "{requests:?}"
+            );
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use discord_api::{
 };
 use discord_store::{
     sqlite::{
-        account::{AccountInventory, AccountJob, AccountTarget, TargetCheckpoint},
+        account::{AccountInventory, AccountJob, AccountSchedule, AccountTarget, TargetCheckpoint},
         now_iso,
     },
     Store, StoreError,
@@ -205,9 +205,8 @@ trait AccountSyncState: Send + Sync {
         &self,
         user: &str,
         at: &str,
-        limit: u32,
         scope: &AccountScope,
-    ) -> Result<Vec<AccountTarget>, StoreError>;
+    ) -> Result<AccountSchedule, StoreError>;
     fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
@@ -232,11 +231,10 @@ impl AccountSyncState for SqliteAccountState {
         &self,
         user: &str,
         at: &str,
-        limit: u32,
         scope: &AccountScope,
-    ) -> Result<Vec<AccountTarget>, StoreError> {
+    ) -> Result<AccountSchedule, StoreError> {
         self.store
-            .due_account_targets_matching(user, at, limit, |target| scope.target(target))
+            .due_account_schedule(user, at, |target| scope.target(target))
     }
     fn withheld(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
         Ok(self.store.target_sync_withheld(user, channel)?
@@ -453,7 +451,6 @@ pub(crate) async fn run_account_sync(
             data: json!({"error_source":"transport","code":"budget_timeout","retryable":true,"complete":false}),
         }),
     };
-    log_account_sync_outcome(&id, &result, started.elapsed());
     if let Err(error) = &result {
         let reason = error.data["code"].as_str().unwrap_or("failed");
         store.interrupt_account_inventory(&inventory_generation(&id), &now_iso(), reason)?;
@@ -481,6 +478,7 @@ pub(crate) async fn run_account_sync(
             store.save_account_job(&job)?;
         }
     }
+    log_account_sync_outcome(&id, &result, started.elapsed());
     result
 }
 
@@ -607,11 +605,8 @@ async fn run_round(
             })
     });
     let at = now_iso();
-    let targets: Vec<_> = state
-        .targets(&job.account_user_id, &at, u32::MAX, &options.scope)?
-        .into_iter()
-        .filter(|target| options.scope.target(target))
-        .collect();
+    let mut schedule = state.targets(&job.account_user_id, &at, &options.scope)?;
+    let candidates = schedule.len();
     let mut body_budget = HttpAttemptBudget::new(options.max_body_http_requests);
     let mut selected = 0;
     let mut failures = Vec::new();
@@ -620,7 +615,8 @@ async fn run_round(
     let mut saved = 0;
     let mut messages_saved = 0;
     job.status = "running".into();
-    for target in &targets {
+    // A withheld candidate keeps the lane's turn, so its replacement comes from the same lane.
+    while let Some(target) = schedule.next_in_turn() {
         if attempted >= options.max_targets {
             break;
         }
@@ -649,6 +645,7 @@ async fn run_round(
         let attempt_at = now_iso();
         state.attempt(&job.account_user_id, &target.channel_id, &attempt_at)?;
         attempted += 1;
+        schedule.pass_turn();
         job.progress["active_channel_id"] = json!(target.channel_id);
         job.updated_at = attempt_at.clone();
         state.progress(&job)?;
@@ -656,7 +653,7 @@ async fn run_round(
             job.status = "paused".into();
             break;
         }
-        let result = match tokio::time::timeout_at(deadline, source.page(target, limit)).await {
+        let result = match tokio::time::timeout_at(deadline, source.page(&target, limit)).await {
             Ok(result) => result,
             Err(_) => {
                 job.status = "paused".into();
@@ -667,7 +664,7 @@ async fn run_round(
             job.status = "cancelled".into();
             break;
         }
-        match result.and_then(|messages| validate_page(target, messages, limit)) {
+        match result.and_then(|messages| validate_page(&target, messages, limit)) {
             Ok(messages) => {
                 let oldest = messages.last().map(|m| m.id.clone());
                 let newest = messages.first().map(|m| m.id.clone());
@@ -776,7 +773,7 @@ async fn run_round(
             }
         }
         job.updated_at = now_iso();
-        job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":targets.len(),"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
+        job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
         state.progress(&job)?;
         if attempted % PROGRESS_LOG_TARGETS == 0 {
             tracing::info!(
@@ -784,9 +781,8 @@ async fn run_round(
                 attempted,
                 succeeded = saved,
                 failed = failures.len(),
-                remaining_due = targets
-                    .len()
-                    .saturating_sub(attempted as usize + withheld_targets.len()),
+                remaining_due =
+                    candidates.saturating_sub(attempted as usize + withheld_targets.len()),
                 "account sync progress"
             );
         }
@@ -809,7 +805,7 @@ async fn run_round(
         .into();
     }
     job.updated_at = now_iso();
-    job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":targets.len(),"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
+    job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
     job.progress["withheld_count"] = json!(withheld_targets.len());
     job.progress["withheld_targets"] = json!(withheld_targets.iter().take(20).collect::<Vec<_>>());
     job.progress["withheld_omitted"] = json!(withheld_targets.len().saturating_sub(20));
@@ -828,14 +824,12 @@ async fn run_round(
     tracing::info!(
         job_id = job.job_id.as_str(),
         status = job.status.as_str(),
-        candidates = targets.len(),
+        candidates,
         attempted,
         succeeded = saved,
         failed = failures.len(),
         withheld = withheld_targets.len(),
-        remaining_due = targets
-            .len()
-            .saturating_sub(attempted as usize + withheld_targets.len()),
+        remaining_due = candidates.saturating_sub(attempted as usize + withheld_targets.len()),
         messages_saved,
         "account sync round finished"
     );
@@ -1295,6 +1289,7 @@ async fn discover_inventory(
         checkpoint.completed_at = Some(now_iso());
     }
     store.save_account_discovery_checkpoint(user, &key, &json!(checkpoint), &now_iso())?;
+    store.finish_account_inventory(&generation,&now_iso(),&json!({"scope":"account","complete":false,"cancelled":store.account_cancel_requested(job)?,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"blocked_discovery_resources":store.account_discovery_blocked_operations(user)?,"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]}))?;
     tracing::info!(
         job_id = job,
         tasks,
@@ -1306,7 +1301,6 @@ async fn discover_inventory(
         cycle_complete = checkpoint.completed_at.is_some(),
         "account discovery finished"
     );
-    store.finish_account_inventory(&generation,&now_iso(),&json!({"scope":"account","complete":false,"cancelled":store.account_cancel_requested(job)?,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"blocked_discovery_resources":store.account_discovery_blocked_operations(user)?,"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]}))?;
     Ok(generation)
 }
 
@@ -1460,10 +1454,15 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: u32,
-            _: &AccountScope,
-        ) -> Result<Vec<AccountTarget>, StoreError> {
-            Ok(vec![self.target.clone()])
+            scope: &AccountScope,
+        ) -> Result<AccountSchedule, StoreError> {
+            let targets = vec![self.target.clone()];
+            Ok(AccountSchedule::from(
+                targets
+                    .into_iter()
+                    .filter(|t| scope.target(t))
+                    .collect::<Vec<_>>(),
+            ))
         }
         fn attempt(&self, _: &str, _: &str, _: &str) -> Result<(), StoreError> {
             Ok(())
@@ -1743,10 +1742,9 @@ mod tests {
             &self,
             user: &str,
             at: &str,
-            limit: u32,
             scope: &AccountScope,
-        ) -> Result<Vec<AccountTarget>, StoreError> {
-            self.state.targets(user, at, limit, scope)
+        ) -> Result<AccountSchedule, StoreError> {
+            self.state.targets(user, at, scope)
         }
         fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
             self.state.attempt(user, channel, at)
@@ -1868,7 +1866,7 @@ mod tests {
             store: Arc::clone(&store),
         };
         let candidates = state
-            .targets("9", &now_iso(), 100, &AccountScope::default())
+            .targets("9", &now_iso(), &AccountScope::default())
             .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(state.withheld("9", "2").unwrap());
@@ -1934,12 +1932,115 @@ mod tests {
             ..Default::default()
         };
         let ids: Vec<_> = state
-            .targets("9", "2026-01-03", u32::MAX, &scope)
+            .targets("9", "2026-01-03", &scope)
             .unwrap()
-            .into_iter()
             .map(|target| target.channel_id)
             .collect();
         assert_eq!(ids, vec!["3", "2"]);
+    }
+
+    /// Real store state, listed as of a fixed far-future instant so no attempt counts as
+    /// recent (rounds spaced more than 15 minutes apart), with one target always withheld.
+    struct SpacedRoundsState {
+        inner: SqliteAccountState,
+        withheld: &'static str,
+    }
+    impl AccountSyncState for SpacedRoundsState {
+        fn targets(
+            &self,
+            user: &str,
+            _: &str,
+            scope: &AccountScope,
+        ) -> Result<AccountSchedule, StoreError> {
+            self.inner.targets(user, "2100-01-01T00:00:00Z", scope)
+        }
+        fn withheld(&self, _: &str, channel: &str) -> Result<bool, StoreError> {
+            Ok(channel == self.withheld)
+        }
+        fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
+            self.inner.attempt(user, channel, at)
+        }
+        fn save_page(
+            &self,
+            user: &str,
+            channel: &str,
+            messages: &[Message],
+            checkpoint: TargetCheckpoint,
+        ) -> Result<(), StoreError> {
+            self.inner.save_page(user, channel, messages, checkpoint)
+        }
+        fn fail(
+            &self,
+            user: &str,
+            channel: &str,
+            at: &str,
+            error: &Value,
+        ) -> Result<(), StoreError> {
+            self.inner.fail(user, channel, at, error)
+        }
+        fn cancelled(&self, job: &str) -> Result<bool, StoreError> {
+            self.inner.cancelled(job)
+        }
+        fn progress(&self, job: &AccountJob) -> Result<(), StoreError> {
+            self.inner.progress(job)
+        }
+    }
+    struct RecordingSource(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl AccountSource for RecordingSource {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+            self.0.lock().unwrap().push(target.channel_id.clone());
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn withheld_fair_candidate_is_replaced_from_the_fair_lane() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = [
+            ("10", None, Some("900")),
+            ("20", Some("41"), None),
+            ("30", Some("41"), None),
+        ]
+        .into_iter()
+        .map(
+            |(id, guild, last): (&str, Option<&str>, Option<&str>)| Channel {
+                id: id.into(),
+                guild_id: guild.map(Into::into),
+                kind: if guild.is_none() { 1 } else { 0 },
+                last_message_id: last.map(Into::into),
+                ..Default::default()
+            },
+        )
+        .collect();
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01")
+            .unwrap();
+        let state = SpacedRoundsState {
+            inner: SqliteAccountState {
+                store: Arc::clone(&store),
+            },
+            withheld: "20",
+        };
+        let source = RecordingSource(Mutex::new(vec![]));
+        let options = AccountSyncOptions {
+            max_targets: 1,
+            page_size: 1,
+            refresh_inventory: false,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            let mut job = job();
+            job.account_user_id = "9".into();
+            run_round(&state, &source, job, &options).await.unwrap();
+        }
+        assert_eq!(*source.0.lock().unwrap(), vec!["10", "30", "10", "30"]);
     }
 
     #[tokio::test]
@@ -1990,9 +2091,8 @@ mod tests {
         assert!(blocked.last_attempt_at.is_none());
         assert!(blocked.last_checked_at.is_none());
         assert!(state
-            .targets("9", &now_iso(), 100, &AccountScope::default())
+            .targets("9", &now_iso(), &AccountScope::default())
             .unwrap()
-            .iter()
             .all(|target| target.channel_id != "2"));
     }
 
@@ -2412,6 +2512,7 @@ mod tests {
             let subscriber = tracing_subscriber::registry().with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
+                    .without_time()
                     .with_writer(move || writer.clone()),
             );
             Self {
