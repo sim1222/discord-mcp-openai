@@ -32,7 +32,7 @@ impl Store {
             .map_err(|_| StoreError::Data("invalid member observation timestamp".into()))?;
         let json = serde_json::to_string(roles)
             .map_err(|_| StoreError::Data("invalid role observation".into()))?;
-        self.conn.lock().expect("store lock").execute("INSERT INTO member_observations(account_user_id,guild_id,observed_at,roles_json) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,guild_id) DO UPDATE SET observed_at=excluded.observed_at,roles_json=excluded.roles_json WHERE julianday(excluded.observed_at)>=julianday(member_observations.observed_at)",params![user,guild,at,json])?;
+        self.writer()?.execute("INSERT INTO member_observations(account_user_id,guild_id,observed_at,roles_json) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,guild_id) DO UPDATE SET observed_at=excluded.observed_at,roles_json=excluded.roles_json WHERE julianday(excluded.observed_at)>=julianday(member_observations.observed_at)",params![user,guild,at,json])?;
         Ok(())
     }
     /// Load historical membership after a current fetch fails.
@@ -41,7 +41,7 @@ impl Store {
         user: &str,
         guild: &str,
     ) -> Result<Option<MemberObservation>, StoreError> {
-        let value:Option<(String,String)>=self.conn.lock().expect("store lock").query_row("SELECT roles_json,observed_at FROM member_observations WHERE account_user_id=?1 AND guild_id=?2",params![user,guild],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+        let value:Option<(String,String)>=self.reader()?.query_row("SELECT roles_json,observed_at FROM member_observations WHERE account_user_id=?1 AND guild_id=?2",params![user,guild],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
         value
             .map(|(json, observed_at)| {
                 Ok(MemberObservation {

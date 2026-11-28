@@ -3,9 +3,15 @@
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 const DISCORD_EPOCH_MILLIS: i64 = 1_420_070_400_000;
 const SNOWFLAKE_SEQUENCE_BITS: u128 = (1 << 22) - 1;
+/// Listed entries of `checked_ranges` and of `uncovered_ranges`.
+const LISTED_RANGES: usize = 1_000;
+/// Listed `cached_history` channels, and stored ranges listed per channel.
+const LISTED_CHANNELS: usize = 200;
+const LISTED_CHANNEL_RANGES: usize = 10;
 
 pub(crate) struct ChannelEvidence {
     pub channel_id: String,
@@ -24,11 +30,18 @@ pub(crate) enum CoverageError {
     InvalidWindow,
 }
 
+/// Assess a requested window. `scan_reasons` are incompleteness reasons the caller
+/// established itself (for example an exhausted scan budget); any of them makes the
+/// result incomplete. Every channel counts toward the assessment, but listed ranges and
+/// channels are capped so the evidence stays bounded in size. Channels are assessed until
+/// `deadline`; the rest are left out with reason `coverage_time_budget`.
 pub(crate) fn evaluate(
     after: Option<DateTime<Utc>>,
     before: Option<DateTime<Utc>>,
     channels: &[ChannelEvidence],
     explicit_channel_scope: bool,
+    scan_reasons: &[&'static str],
+    deadline: Instant,
 ) -> Result<Value, CoverageError> {
     if after
         .zip(before)
@@ -44,7 +57,7 @@ pub(crate) fn evaluate(
             .map(|boundary| boundary.start | SNOWFLAKE_SEQUENCE_BITS)
             .unwrap_or(u64::MAX as u128),
     };
-    let mut reasons = BTreeSet::new();
+    let mut reasons: BTreeSet<&'static str> = scan_reasons.iter().copied().collect();
     if after_boundary.is_some_and(|boundary| boundary.beyond_horizon)
         || before_boundary.is_some_and(|boundary| boundary.beyond_horizon)
     {
@@ -63,7 +76,15 @@ pub(crate) fn evaluate(
     let mut uncovered_ranges = Vec::new();
     let mut cached_history = Vec::new();
     let mut channels_checked = 0;
+    let (mut checked_total, mut uncovered_total) = (0, 0);
+    let mut truncated = false;
+    let mut channels_evaluated = 0;
     for channel in channels {
+        if Instant::now() >= deadline {
+            reasons.insert("coverage_time_budget");
+            break;
+        }
+        channels_evaluated += 1;
         let ranges = IdInterval::normalize(&channel.ranges)?;
         let checked: Vec<_> = ranges
             .iter()
@@ -89,23 +110,33 @@ pub(crate) fn evaluate(
             channel_reasons.insert("guild_unverified");
         }
         reasons.extend(channel_reasons.iter().copied());
-        checked_ranges.extend(
-            checked
-                .iter()
-                .map(|range| range.describe(&channel.channel_id)),
-        );
-        uncovered_ranges.extend(
-            uncovered
-                .iter()
-                .map(|range| range.describe(&channel.channel_id)),
-        );
+        checked_total += checked.len();
+        uncovered_total += uncovered.len();
+        for (listed, ranges) in [
+            (&mut checked_ranges, &checked),
+            (&mut uncovered_ranges, &uncovered),
+        ] {
+            let room = LISTED_RANGES.saturating_sub(listed.len());
+            listed.extend(
+                ranges
+                    .iter()
+                    .take(room)
+                    .map(|range| range.describe(&channel.channel_id)),
+            );
+        }
+        if cached_history.len() == LISTED_CHANNELS {
+            truncated = true;
+            continue;
+        }
+        truncated |= ranges.len() > LISTED_CHANNEL_RANGES;
         cached_history.push(json!({
             "channel_id": channel.channel_id,
             "representation": "message_id",
             "from_id": ranges.first().map(|range| range.from.to_string()),
             "to_id": ranges.last().map(|range| range.to.to_string()),
             "has_gaps": ranges.len() > 1,
-            "ranges": ranges.iter().map(|range| range.describe(&channel.channel_id)).collect::<Vec<_>>(),
+            "ranges": ranges.iter().take(LISTED_CHANNEL_RANGES).map(|range| range.describe(&channel.channel_id)).collect::<Vec<_>>(),
+            "ranges_total": ranges.len(),
             "history_complete": false,
             "messages_classified": channel.messages_classified,
             "messages_requiring_refetch": channel.messages_requiring_refetch,
@@ -133,9 +164,14 @@ pub(crate) fn evaluate(
         },
         "observation_scope": "cached_observations",
         "checked_ranges": checked_ranges,
+        "checked_ranges_total": checked_total,
         "uncovered_ranges": uncovered_ranges,
+        "uncovered_ranges_total": uncovered_total,
         "cached_history": cached_history,
+        "cached_history_total": channels.len(),
+        "evidence_truncated": truncated || checked_total > LISTED_RANGES || uncovered_total > LISTED_RANGES,
         "channels_checked": channels_checked,
+        "channels_evaluated": channels_evaluated,
         "channels_total_known": channels.len(),
         "complete": reasons.is_empty(),
         "history_complete": false,
@@ -241,6 +277,10 @@ mod tests {
         DateTime::from_timestamp_millis(EPOCH + milliseconds).unwrap()
     }
 
+    fn later() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
     fn evidence(ranges: &[(u64, u64)]) -> ChannelEvidence {
         ChannelEvidence {
             channel_id: "200".into(),
@@ -256,9 +296,38 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_stops_at_its_deadline_and_is_incomplete() {
+        let channel = evidence(&[(0, (20 << 22) | BITS)]);
+        let result = evaluate(
+            Some(time(10)),
+            Some(time(20)),
+            &[channel],
+            true,
+            &[],
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["channels_evaluated"], 0);
+        assert_eq!(result["channels_total_known"], 1);
+        assert!(result["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from("coverage_time_budget")));
+    }
+
+    #[test]
     fn bounded_known_zero_is_complete_when_every_possible_id_is_covered() {
         let channel = evidence(&[(0, (20 << 22) | BITS)]);
-        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true).unwrap();
+        let result = evaluate(
+            Some(time(10)),
+            Some(time(20)),
+            &[channel],
+            true,
+            &[],
+            later(),
+        )
+        .unwrap();
         assert_eq!(result["complete"], true);
         assert_eq!(result["history_complete"], false);
         assert_eq!(result["observation_scope"], "cached_observations");
@@ -273,7 +342,15 @@ mod tests {
     #[test]
     fn disjoint_cached_history_does_not_count_as_requested_window_checked() {
         let channel = evidence(&[(0, (9 << 22) | BITS)]);
-        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true).unwrap();
+        let result = evaluate(
+            Some(time(10)),
+            Some(time(20)),
+            &[channel],
+            true,
+            &[],
+            later(),
+        )
+        .unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["channels_checked"], 0);
         assert!(result["checked_ranges"].as_array().unwrap().is_empty());
@@ -290,7 +367,15 @@ mod tests {
         let from = 10_u64 << 22;
         let to = (20_u64 << 22) | BITS;
         let channel = evidence(&[(0, from + 5), (from + 9, to + 10)]);
-        let result = evaluate(Some(time(10)), Some(time(20)), &[channel], true).unwrap();
+        let result = evaluate(
+            Some(time(10)),
+            Some(time(20)),
+            &[channel],
+            true,
+            &[],
+            later(),
+        )
+        .unwrap();
         assert_eq!(result["checked_ranges"].as_array().unwrap().len(), 2);
         assert_eq!(result["checked_ranges"][0]["from_id"], from.to_string());
         assert_eq!(result["checked_ranges"][1]["to_id"], to.to_string());
@@ -325,6 +410,8 @@ mod tests {
                 Some(time(20)),
                 &[channel],
                 reason != "unknown_channel_inventory",
+                &[],
+                later(),
             )
             .unwrap();
             assert_eq!(result["complete"], false, "{reason}");
@@ -338,7 +425,15 @@ mod tests {
     #[test]
     fn open_windows_are_never_complete() {
         for (after, before) in [(None, None), (Some(time(10)), None), (None, Some(time(20)))] {
-            let result = evaluate(after, before, &[evidence(&[(0, u64::MAX)])], true).unwrap();
+            let result = evaluate(
+                after,
+                before,
+                &[evidence(&[(0, u64::MAX)])],
+                true,
+                &[],
+                later(),
+            )
+            .unwrap();
             assert_eq!(result["complete"], false);
             assert!(result["reasons"]
                 .as_array()
@@ -360,6 +455,8 @@ mod tests {
             Some(before),
             &[evidence(&[(0, (20 << 22) | BITS)])],
             true,
+            &[],
+            later(),
         )
         .unwrap();
         assert_eq!(result["complete"], true);
@@ -376,6 +473,8 @@ mod tests {
             Some(before),
             &[evidence(&[((10 << 22) + 1, (20 << 22) | BITS)])],
             true,
+            &[],
+            later(),
         )
         .unwrap();
         assert_eq!(result["complete"], false);
@@ -387,7 +486,8 @@ mod tests {
         let to = (20_u64 << 22) | BITS;
         let mut first = evidence(&[(from + 10, to), (from, from + 9), (from + 5, from + 11)]);
         first.messages_classified = 2;
-        let result = evaluate(Some(time(10)), Some(time(20)), &[first], true).unwrap();
+        let result =
+            evaluate(Some(time(10)), Some(time(20)), &[first], true, &[], later()).unwrap();
         assert_eq!(result["complete"], true);
         assert_eq!(result["checked_ranges"].as_array().unwrap().len(), 1);
         assert_eq!(result["cached_history"][0]["messages_classified"], 2);
@@ -398,6 +498,8 @@ mod tests {
             Some(time(20)),
             &[evidence(&[(from, to)]), second],
             true,
+            &[],
+            later(),
         )
         .unwrap();
         assert_eq!(result["complete"], false);
@@ -407,7 +509,7 @@ mod tests {
 
     #[test]
     fn no_channel_evidence_is_not_complete_even_for_explicit_scope() {
-        let result = evaluate(Some(time(10)), Some(time(20)), &[], true).unwrap();
+        let result = evaluate(Some(time(10)), Some(time(20)), &[], true, &[], later()).unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["channels_checked"], 0);
         assert!(result["reasons"]
@@ -422,8 +524,15 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         for after in [Some(time(10)), Some(future)] {
-            let result =
-                evaluate(after, Some(future), &[evidence(&[(0, u64::MAX)])], true).unwrap();
+            let result = evaluate(
+                after,
+                Some(future),
+                &[evidence(&[(0, u64::MAX)])],
+                true,
+                &[],
+                later(),
+            )
+            .unwrap();
             assert_eq!(result["complete"], false);
             assert_eq!(result["requested_window"]["before"], future.to_rfc3339());
             assert_eq!(result["requested_id_window"]["to_id"], u64::MAX.to_string());
@@ -440,6 +549,8 @@ mod tests {
             Some(future),
             &[evidence(&[(0, u64::MAX)])],
             true,
+            &[],
+            later(),
         )
         .unwrap();
         assert_eq!(
@@ -454,11 +565,18 @@ mod tests {
         let mut channel = evidence(&[]);
         channel.ranges.push(("bad".into(), "20".into()));
         assert!(matches!(
-            evaluate(Some(time(10)), Some(time(20)), &[channel], true),
+            evaluate(
+                Some(time(10)),
+                Some(time(20)),
+                &[channel],
+                true,
+                &[],
+                later()
+            ),
             Err(CoverageError::InvalidRange)
         ));
         assert!(matches!(
-            evaluate(Some(time(20)), Some(time(10)), &[], true),
+            evaluate(Some(time(20)), Some(time(10)), &[], true, &[], later()),
             Err(CoverageError::InvalidWindow)
         ));
         let result = evaluate(
@@ -466,9 +584,57 @@ mod tests {
             Some(time(20)),
             &[evidence(&[(0, (20 << 22) | BITS)])],
             true,
+            &[],
+            later(),
         )
         .unwrap();
         assert_eq!(result["requested_id_window"]["from_id"], "0");
         assert_eq!(result["complete"], true);
+    }
+
+    #[test]
+    fn listed_evidence_is_capped_while_completeness_uses_all_of_it() {
+        let channels: Vec<_> = (0..1_100)
+            .map(|index| ChannelEvidence {
+                channel_id: (1_000 + index).to_string(),
+                ..evidence(&[(0, (20 << 22) | BITS)])
+            })
+            .collect();
+        let result = evaluate(
+            Some(time(10)),
+            Some(time(20)),
+            &channels,
+            true,
+            &[],
+            later(),
+        )
+        .unwrap();
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["channels_checked"], 1_100);
+        assert_eq!(
+            result["checked_ranges"].as_array().unwrap().len(),
+            LISTED_RANGES
+        );
+        assert_eq!(result["checked_ranges_total"], 1_100);
+        assert_eq!(
+            result["cached_history"].as_array().unwrap().len(),
+            LISTED_CHANNELS
+        );
+        assert_eq!(result["cached_history_total"], 1_100);
+        assert_eq!(result["evidence_truncated"], true);
+        let gaps: Vec<_> = (0..50_u64)
+            .map(|index| (index * 10, index * 10 + 5))
+            .collect();
+        let fragmented = evaluate(None, None, &[evidence(&gaps)], true, &[], later()).unwrap();
+        let history = &fragmented["cached_history"][0];
+        assert_eq!(
+            history["ranges"].as_array().unwrap().len(),
+            LISTED_CHANNEL_RANGES
+        );
+        assert_eq!(history["ranges_total"], 50);
+        assert_eq!(history["to_id"], "495");
+        assert_eq!(fragmented["evidence_truncated"], true);
+        let small = evaluate(None, None, &[evidence(&[(0, 5)])], true, &[], later()).unwrap();
+        assert_eq!(small["evidence_truncated"], false);
     }
 }

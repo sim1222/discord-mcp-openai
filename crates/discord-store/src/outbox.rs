@@ -207,7 +207,7 @@ impl Store {
     ) -> Result<NotificationEntry, OutboxError> {
         key.validate()?;
         instant(available_at)?;
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -246,7 +246,7 @@ impl Store {
         if expected_entry_version == 0 {
             return Err(StoreError::Data("outbox version must be positive".into()).into());
         }
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -287,7 +287,7 @@ impl Store {
         if !(1..=3600).contains(&lease_seconds) {
             return Err(StoreError::Data("claim lease must be 1..3600 seconds".into()).into());
         }
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -341,7 +341,7 @@ impl Store {
         key.validate()?;
         text(token)?;
         let now = instant(now)?;
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -368,7 +368,7 @@ impl Store {
         key.validate()?;
         text(token)?;
         let at = instant(now)?;
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -419,7 +419,7 @@ impl Store {
         key.validate()?;
         text(receipt)?;
         instant(at)?;
-        let mut conn = self.conn.lock().expect("store lock");
+        let mut conn = self.writer()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
@@ -463,7 +463,7 @@ impl Store {
         message: &str,
     ) -> Result<NotificationDeliverySummary, StoreError> {
         validate_ids(user, channel, message)?;
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let (delivered, ambiguous, pending, total, latest): (i64,i64,i64,i64,Option<String>) = conn.query_row(
             "SELECT COALESCE(SUM(json_extract(entry_json,'$.status')='delivered'),0), COALESCE(SUM(json_extract(entry_json,'$.status')='ambiguous_delivery'),0), COALESCE(SUM(json_extract(entry_json,'$.status') IN ('queued','claimed','sending')),0), COUNT(*), (SELECT json_extract(delivery.entry_json,'$.delivered_at') FROM notification_outbox delivery WHERE delivery.account_user_id=?1 AND delivery.channel_id=?2 AND delivery.message_id=?3 AND json_extract(delivery.entry_json,'$.status')='delivered' ORDER BY julianday(json_extract(delivery.entry_json,'$.delivered_at')) DESC,delivery.rowid DESC LIMIT 1) FROM notification_outbox WHERE account_user_id=?1 AND channel_id=?2 AND message_id=?3",
             params![user,channel,message], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?;
@@ -517,7 +517,7 @@ impl Store {
             NotificationStatus::Delivered => "delivered",
             NotificationStatus::AmbiguousDelivery => "ambiguous_delivery",
         });
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare("SELECT rowid,entry_json FROM notification_outbox WHERE account_user_id=?1 AND rowid>?2 AND ((?3 IS NULL AND json_extract(entry_json,'$.status')!='delivered') OR json_extract(entry_json,'$.status')=?3) ORDER BY rowid LIMIT ?4")?;
         let rows = stmt.query_map(
             params![account_user_id, after_rowid.unwrap_or(0), status, limit + 1],
@@ -557,7 +557,7 @@ impl Store {
         if !(1..=100).contains(&limit) {
             return Err(StoreError::Data("outbox limit must be 1..100".into()));
         }
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt=conn.prepare("SELECT entry_json FROM notification_outbox WHERE account_user_id=?1 ORDER BY channel_id,message_id,material_version,notification_kind LIMIT ?2")?;
         let rows = stmt.query_map(params![account_user_id, limit], |row| {
             row.get::<_, String>(0)
@@ -583,6 +583,60 @@ mod tests {
         }
     }
     const NOW: &str = "2026-10-13T10:00:00Z";
+
+    fn held_out(store: &Store) -> Store {
+        store.bounded(crate::sqlite::AccessLimit::until(
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+        ))
+    }
+
+    #[test]
+    fn a_claim_that_outlived_its_limit_waiting_for_the_writer_never_commits() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .enqueue_notification(&key("v1"), NOW, 0, false)
+            .unwrap();
+        let bounded = held_out(&store);
+        let error = super::super::access::while_writer_held(
+            &store,
+            std::time::Duration::from_millis(200),
+            || bounded.claim_notification(&key("v1"), "worker", NOW, 60),
+        )
+        .unwrap_err();
+        let OutboxError::Store(error) = error else {
+            panic!("expected a cache error, got {error:?}");
+        };
+        assert!(error.retryable(), "{error:?}");
+        let entry = store.notification_outbox("7", 10).unwrap().remove(0);
+        assert_eq!(entry.status, NotificationStatus::Queued);
+        assert!(entry.claim_token.is_none());
+        assert_eq!(entry.revision, 1);
+    }
+
+    #[test]
+    fn outbox_listing_reads_while_a_write_holds_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("cache.sqlite3")).unwrap();
+        store
+            .enqueue_notification(&key("v1"), NOW, 0, false)
+            .unwrap();
+        let bounded = held_out(&store);
+        let (listed, page, elapsed) = super::super::access::while_writer_held(
+            &store,
+            std::time::Duration::from_millis(200),
+            || {
+                let started = std::time::Instant::now();
+                (
+                    bounded.notification_outbox("7", 10),
+                    bounded.notification_outbox_page("7", None, 10, None),
+                    started.elapsed(),
+                )
+            },
+        );
+        assert!(elapsed < std::time::Duration::from_millis(150));
+        assert_eq!(listed.unwrap().len(), 1);
+        assert_eq!(page.unwrap().entries.len(), 1);
+    }
     #[test]
     fn queued_revalidation_reschedules_after_snooze_clear_and_rejects_stale_writers() {
         let store = Store::open_in_memory().unwrap();

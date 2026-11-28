@@ -7,7 +7,7 @@
 //! * the MCP tool surface contains no write operations,
 //! * the HTTP surface is `POST /mcp` (Streamable HTTP) plus health endpoints.
 
-use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{io::IsTerminal, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use anyhow::Context;
 use axum::response::IntoResponse;
@@ -15,8 +15,13 @@ use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde_json::json;
-use tracing::info;
-use tracing_subscriber::EnvFilter;
+use tracing::{info, Level};
+use tracing_subscriber::{
+    filter::{FilterExt, Targets},
+    layer::Filter,
+    registry::LookupSpan,
+    EnvFilter,
+};
 
 mod protocol;
 mod tools;
@@ -25,6 +30,8 @@ use protocol::RpcClient;
 use tools::DiscordReaderTools;
 
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
+/// Grace period for open MCP sessions after a shutdown signal.
+const SESSION_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Options {
     listen: SocketAddr,
@@ -104,11 +111,43 @@ fn parse_args() -> anyhow::Result<Options> {
     })
 }
 
+/// Crates whose verbose output carries payloads: `rmcp` logs tool arguments,
+/// results and client-supplied text; the HTTP stack logs request headers.
+const PAYLOAD_LOG_CAPS: [(&str, Level); 4] = [
+    ("rmcp", Level::WARN),
+    ("hyper", Level::WARN),
+    ("hyper_util", Level::WARN),
+    ("h2", Level::WARN),
+];
+
+/// `RUST_LOG` filter (default `info`), capped by [`PAYLOAD_LOG_CAPS`].
+///
+/// The cap is a separate filter rather than extra `EnvFilter` directives, so
+/// no `RUST_LOG` directive (a more specific module path or a span filter)
+/// can re-enable those targets.
+fn log_filter<S>(rust_log: Option<&str>) -> impl Filter<S>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    let requested = rust_log
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let cap = Targets::new()
+        .with_default(Level::TRACE)
+        .with_targets(PAYLOAD_LOG_CAPS);
+    requested.and(cap)
+}
+
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref());
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(std::io::stdout().is_terminal())
+                .with_filter(filter),
+        )
         .init();
 }
 
@@ -130,8 +169,7 @@ async fn main() -> ExitCode {
     match serve(options).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(%error, "mcp server failed");
-            eprintln!("error: {error:#}");
+            tracing::error!(error = %format_args!("{error:#}"), "mcp server failed");
             ExitCode::FAILURE
         }
     }
@@ -146,6 +184,9 @@ async fn serve(options: Options) -> anyhow::Result<()> {
     } else {
         StreamableHttpServerConfig::default().with_allowed_hosts(options.allowed_hosts.clone())
     };
+    // Cancelling this ends open MCP sessions (long-lived SSE streams), which
+    // would otherwise keep the graceful HTTP shutdown waiting.
+    let sessions = config.cancellation_token.clone();
 
     let service = StreamableHttpService::new(
         {
@@ -166,12 +207,44 @@ async fn serve(options: Options) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind {}", options.listen))?;
     info!(
+        version = env!("CARGO_PKG_VERSION"),
         listen = %options.listen,
         socket = %options.socket.display(),
+        allowed_hosts = options.allowed_hosts.len(),
+        daemon_call_timeout_secs = protocol::CALL_TIMEOUT.as_secs(),
         "mcp server listening (read-only, no discord credential)"
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let reason = wait_for_shutdown().await;
+            info!(reason, "shutting down");
+            // Give in-flight tool calls a moment to answer, then end the
+            // sessions so long-lived SSE streams cannot hold shutdown open.
+            tokio::spawn(async move {
+                tokio::time::sleep(SESSION_DRAIN).await;
+                sessions.cancel();
+            });
+        })
+        .await?;
+    info!("mcp server stopped");
     Ok(())
+}
+
+/// Waits for a termination signal and names it.
+#[cfg(unix)]
+async fn wait_for_shutdown() -> &'static str {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() -> &'static str {
+    let _ = tokio::signal::ctrl_c().await;
+    "ctrl-c"
 }
 
 /// Liveness: the process is up.
@@ -248,5 +321,48 @@ mod tests {
                 || usage.contains("never sees a Discord credential")
         );
         assert!(!usage.contains("sk-"));
+    }
+
+    #[test]
+    fn payload_and_header_logs_stay_off_even_with_trace_rust_log() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+        #[derive(Clone, Default)]
+        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for rust_log in [
+            None,
+            Some("debug"),
+            Some("rmcp=trace,debug"),
+            Some("rmcp::service=trace,hyper::proto=trace,h2::codec=trace,trace"),
+        ] {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(move || writer.clone())
+                    .with_filter(log_filter(rust_log)),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "rmcp::service", "SENTINEL payload");
+                tracing::debug!(target: "rmcp::service", "SENTINEL payload");
+                tracing::trace!(target: "hyper::proto::h1::role", "SENTINEL authorization");
+                tracing::trace!(target: "hyper_util::server", "SENTINEL headers");
+                tracing::debug!(target: "h2::codec", "SENTINEL frame");
+                tracing::warn!(target: "rmcp::service", "rmcp warning");
+                tracing::info!(target: "discord_reader_mcp", "own event");
+            });
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(!text.contains("SENTINEL"), "{rust_log:?}: {text}");
+            assert!(text.contains("rmcp warning"), "{rust_log:?}: {text}");
+            assert!(text.contains("own event"), "{rust_log:?}: {text}");
+        }
     }
 }

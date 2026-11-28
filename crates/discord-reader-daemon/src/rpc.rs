@@ -11,17 +11,23 @@
 //! The protocol is read-only by construction: it only contains the methods of
 //! [`ReaderApi`], and there is no method that can write to Discord.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+mod server;
+
+pub use server::{handle_connection, serve, ServerConfig};
 
 /// Maximum accepted RPC request line (1 MiB).
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 pub(crate) const CACHE_ERROR: i64 = -32004;
+const METHOD_NOT_FOUND: i64 = -32601;
+/// JSON-RPC code of `DAEMON_DEADLINE_EXCEEDED` errors.
+pub const DEADLINE_EXCEEDED: i64 = -32008;
 
 /// Socket file mode: owner + group read/write only.
 #[cfg(unix)]
@@ -54,7 +60,7 @@ impl RpcError {
     }
 
     pub fn method_not_found(method: &str) -> Self {
-        Self::new(-32601, format!("unknown method: {method}"))
+        Self::new(METHOD_NOT_FOUND, format!("unknown method: {method}"))
     }
 
     pub fn invalid_params(message: impl Into<String>) -> Self {
@@ -72,6 +78,20 @@ impl RpcError {
             message: data.to_string(),
             data: Some(data),
         }
+    }
+
+    /// The request ran out of its daemon-side time budget and was cancelled.
+    pub fn deadline_exceeded(operation: &str, elapsed: Duration, deadline: Duration) -> Self {
+        Self::structured(
+            DEADLINE_EXCEEDED,
+            serde_json::json!({"error": {
+                "error_source": "daemon", "code": "DAEMON_DEADLINE_EXCEEDED", "stage": "rpc",
+                "retryable": is_retry_safe(operation),
+                "elapsed_ms": elapsed.as_millis() as u64, "deadline_ms": deadline.as_millis() as u64,
+                "message": "daemon RPC deadline exceeded; the request was cancelled"
+            }}),
+        )
+        .with_operation(operation)
     }
 
     fn with_operation(mut self, operation: &str) -> Self {
@@ -323,7 +343,13 @@ pub struct SyncStartParams {
     /// Exclusive per-channel boundaries from a previous refetch job.
     #[serde(default)]
     pub refetch_before: Option<std::collections::HashMap<String, String>>,
+    /// Cap on selected channels, 1..=2000, defaults to 200; applied before policy checks.
+    #[serde(default)]
+    pub max_channels: Option<u32>,
 }
+
+/// Upper bound for `start_sync` `max_channels` and explicit `channel_ids`.
+pub(crate) const MAX_SYNC_CHANNELS: u32 = 2000;
 
 /// Scope for a read-state observation; IDs are Discord snowflake strings.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -493,6 +519,13 @@ pub trait ReaderApi: Send + Sync {
     async fn search_messages(&self, params: SearchParams) -> Result<Value, RpcError>;
     async fn search_server_side(&self, params: SearchParams) -> Result<Value, RpcError>;
     async fn list_mentions(&self, params: InboxFilter) -> Result<Value, RpcError>;
+    /// Query a bounded page of cached direct mentions and replies without network access.
+    async fn list_recent_mentions(
+        &self,
+        _params: crate::recent_mentions::Request,
+    ) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("list_recent_mentions"))
+    }
     async fn list_replies(&self, params: InboxFilter) -> Result<Value, RpcError>;
     async fn read_thread(&self, params: ThreadParams) -> Result<Value, RpcError>;
     async fn list_threads(&self, params: ThreadsParams) -> Result<Value, RpcError>;
@@ -652,6 +685,19 @@ pub(crate) fn validate_sync_start(params: &SyncStartParams) -> Result<(), RpcErr
                 "channel_ids must be a nonempty list of positive Discord ID strings",
             ));
         }
+        if channels.len() > MAX_SYNC_CHANNELS as usize {
+            return Err(RpcError::invalid_params(format!(
+                "channel_ids must contain at most {MAX_SYNC_CHANNELS} IDs"
+            )));
+        }
+    }
+    if params
+        .max_channels
+        .is_some_and(|max| !(1..=MAX_SYNC_CHANNELS).contains(&max))
+    {
+        return Err(RpcError::invalid_params(format!(
+            "max_channels must be between 1 and {MAX_SYNC_CHANNELS}"
+        )));
     }
     if let Some(boundaries) = &params.refetch_before {
         if scope != "refetch" {
@@ -678,6 +724,20 @@ pub(crate) fn validate_sync_start(params: &SyncStartParams) -> Result<(), RpcErr
     Ok(())
 }
 
+/// Whether repeating a cancelled request cannot duplicate a side effect.
+fn is_retry_safe(method: &str) -> bool {
+    !matches!(
+        method,
+        "start_sync"
+            | "start_account_sync"
+            | "cancel_sync"
+            | "record_inbox_state"
+            | "patch_inbox_state"
+            | "record_account_gap"
+            | "notification_outbox"
+    )
+}
+
 /// Dispatch one request. Returns `None` for notification-style requests (no
 /// `id`), which get no response line.
 pub async fn dispatch(api: &dyn ReaderApi, request: RpcRequest) -> Option<RpcResponse> {
@@ -686,6 +746,7 @@ pub async fn dispatch(api: &dyn ReaderApi, request: RpcRequest) -> Option<RpcRes
         match method.as_str() {
             "ping" => api.ping().await,
             "get_me" => api.get_me().await,
+            "list_recent_mentions" => api.list_recent_mentions(parse(&params)?).await,
             "get_capabilities" => api.get_capabilities().await,
             "get_read_state" => api.get_read_state(parse(&params)?).await,
             "record_inbox_state" => api.record_inbox_state(parse(&params)?).await,
@@ -855,62 +916,6 @@ fn set_socket_mode(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Serve RPC requests until the listener is closed.
-pub async fn serve(listener: UnixListener, api: Arc<dyn ReaderApi>) -> anyhow::Result<()> {
-    loop {
-        let (stream, _addr) = listener.accept().await?;
-        let api = Arc::clone(&api);
-        tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, api).await {
-                tracing::debug!(%error, "rpc connection ended");
-            }
-        });
-    }
-}
-
-/// Serve a single connection. Reads JSON-lines, writes JSON-lines.
-pub async fn handle_connection(stream: UnixStream, api: Arc<dyn ReaderApi>) -> anyhow::Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
-
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if line.len() > MAX_LINE_BYTES {
-            let response = RpcResponse::err(
-                None,
-                RpcError::new(-32600, "request line too large").with_operation("rpc_request"),
-            );
-            write_response(&mut write_half, &response).await?;
-            continue;
-        }
-        let response = match serde_json::from_str::<RpcRequest>(&line) {
-            Ok(request) => dispatch(api.as_ref(), request).await,
-            Err(error) => Some(RpcResponse::err(
-                None,
-                RpcError::new(-32700, format!("invalid request: {error}"))
-                    .with_operation("rpc_request"),
-            )),
-        };
-        if let Some(response) = response {
-            write_response(&mut write_half, &response).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn write_response(
-    write_half: &mut tokio::net::unix::OwnedWriteHalf,
-    response: &RpcResponse,
-) -> anyhow::Result<()> {
-    let mut payload = serde_json::to_string(response)?;
-    payload.push('\n');
-    write_half.write_all(payload.as_bytes()).await?;
-    write_half.flush().await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -964,6 +969,8 @@ mod tests {
     }
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[derive(Default)]
     struct FakeApi {
@@ -1266,7 +1273,7 @@ mod tests {
         let socket_path = dir.path().join("reader.sock");
         let listener = bind_socket(&socket_path).await.unwrap();
         let api = api();
-        let server = tokio::spawn(serve(listener, api));
+        let server = tokio::spawn(serve(listener, api, ServerConfig::default()));
 
         let stream = UnixStream::connect(&socket_path).await.unwrap();
         let (read_half, mut write_half) = stream.into_split();

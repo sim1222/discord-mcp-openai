@@ -1,6 +1,8 @@
 //! Account discovery and fair, resumable, bounded message retrieval.
 
 use crate::{
+    account_jobs::AccountJobHandle,
+    job_cache::JobCache,
     message_lookup::parse_message,
     thread_listing::{DiscordThreadListing, ThreadListing, ThreadQuery},
 };
@@ -11,7 +13,7 @@ use discord_api::{
 };
 use discord_store::{
     sqlite::{
-        account::{AccountInventory, AccountJob, AccountTarget, TargetCheckpoint},
+        account::{AccountInventory, AccountJob, AccountSchedule, AccountTarget, TargetCheckpoint},
         now_iso,
     },
     Store, StoreError,
@@ -182,6 +184,7 @@ pub(crate) struct AccountSyncError {
     data: Value,
 }
 impl AccountSyncError {
+    #[cfg(test)]
     pub(crate) fn payload(&self) -> Value {
         self.data.clone()
     }
@@ -199,57 +202,114 @@ trait AccountSource: Send + Sync {
     async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, Value>;
 }
 
+/// Job state the round reads and persists; every call may wait on the cache.
+#[async_trait::async_trait]
 trait AccountSyncState: Send + Sync {
-    fn targets(&self, user: &str, at: &str, limit: u32) -> Result<Vec<AccountTarget>, StoreError>;
-    fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
+    /// Due targets within `scope`, in schedule order, ranked within `budget`.
+    async fn targets(
+        &self,
+        user: &str,
+        at: &str,
+        scope: &AccountScope,
+        budget: std::time::Duration,
+    ) -> Result<AccountSchedule, StoreError>;
+    async fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
-    fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError>;
-    fn save_page(
+    async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError>;
+    async fn save_page(
         &self,
         user: &str,
         channel: &str,
-        messages: &[Message],
+        messages: Vec<Message>,
         checkpoint: TargetCheckpoint,
     ) -> Result<(), StoreError>;
-    fn fail(&self, user: &str, channel: &str, at: &str, error: &Value) -> Result<(), StoreError>;
-    fn cancelled(&self, job: &str) -> Result<bool, StoreError>;
-    fn progress(&self, job: &AccountJob) -> Result<(), StoreError>;
+    async fn fail(
+        &self,
+        user: &str,
+        channel: &str,
+        at: &str,
+        error: &Value,
+    ) -> Result<(), StoreError>;
+    async fn cancelled(&self, job: &str) -> Result<bool, StoreError>;
+    async fn progress(&self, job: &AccountJob) -> Result<(), StoreError>;
 }
 
 struct SqliteAccountState {
-    store: Arc<Store>,
+    cache: JobCache,
 }
+#[async_trait::async_trait]
 impl AccountSyncState for SqliteAccountState {
-    fn targets(&self, user: &str, at: &str, limit: u32) -> Result<Vec<AccountTarget>, StoreError> {
-        self.store.due_account_targets(user, at, limit)
+    async fn targets(
+        &self,
+        user: &str,
+        at: &str,
+        scope: &AccountScope,
+        budget: std::time::Duration,
+    ) -> Result<AccountSchedule, StoreError> {
+        let (user, at, scope) = (user.to_owned(), at.to_owned(), scope.clone());
+        self.cache
+            .within(budget, move |store| {
+                store.due_account_schedule(&user, &at, |target| scope.target(target))
+            })
+            .await
     }
-    fn withheld(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
-        Ok(self.store.target_sync_withheld(user, channel)?
-            || (self.store.has_execution_restrictions()?
-                && !self.store.target_execution_scope_known(user, channel)?))
+    async fn withheld(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
+        let (user, channel) = (user.to_owned(), channel.to_owned());
+        self.cache
+            .read(move |store| {
+                Ok(store.target_sync_withheld(&user, &channel)?
+                    || (store.has_execution_restrictions()?
+                        && !store.target_execution_scope_known(&user, &channel)?))
+            })
+            .await
     }
-    fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
-        self.store.record_account_attempt(user, channel, at)
+    async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
+        let (user, channel, at) = (user.to_owned(), channel.to_owned(), at.to_owned());
+        self.cache
+            .write(move |store| store.record_account_attempt(&user, &channel, &at))
+            .await
     }
-    fn save_page(
+    async fn save_page(
         &self,
         user: &str,
         channel: &str,
-        messages: &[Message],
+        messages: Vec<Message>,
         checkpoint: TargetCheckpoint,
     ) -> Result<(), StoreError> {
-        self.store
-            .save_account_page(user, channel, messages, &checkpoint)
+        let (user, channel) = (user.to_owned(), channel.to_owned());
+        self.cache
+            .write(move |store| store.save_account_page(&user, &channel, &messages, &checkpoint))
+            .await
     }
-    fn fail(&self, user: &str, channel: &str, at: &str, error: &Value) -> Result<(), StoreError> {
-        self.store.fail_account_target(user, channel, at, error)
+    async fn fail(
+        &self,
+        user: &str,
+        channel: &str,
+        at: &str,
+        error: &Value,
+    ) -> Result<(), StoreError> {
+        let (user, channel, at, error) = (
+            user.to_owned(),
+            channel.to_owned(),
+            at.to_owned(),
+            error.clone(),
+        );
+        self.cache
+            .write(move |store| store.fail_account_target(&user, &channel, &at, &error))
+            .await
     }
-    fn cancelled(&self, job: &str) -> Result<bool, StoreError> {
-        self.store.account_cancel_requested(job)
+    async fn cancelled(&self, job: &str) -> Result<bool, StoreError> {
+        let job = job.to_owned();
+        self.cache
+            .read(move |store| store.account_cancel_requested(&job))
+            .await
     }
-    fn progress(&self, job: &AccountJob) -> Result<(), StoreError> {
-        self.store.save_account_job(job)
+    async fn progress(&self, job: &AccountJob) -> Result<(), StoreError> {
+        let job = job.clone();
+        self.cache
+            .write(move |store| store.save_account_job(&job))
+            .await
     }
 }
 
@@ -272,7 +332,7 @@ impl GuildInventorySource for DiscordAccountSource {
         };
         let raw = self
             .client
-            .execute_for(&request)
+            .execute_for_background(&request)
             .await
             .map_err(|error| json!(error))?;
         serde_json::from_value(raw).map_err(|_|json!({"code":"invalid_response","retryable":false,"operation":request.bucket_key()}))
@@ -356,7 +416,7 @@ impl AccountSource for DiscordAccountSource {
         let request = message_page_request(target, limit);
         let raw = self
             .client
-            .execute_for(&request)
+            .execute_for_background(&request)
             .await
             .map_err(|error| json!(error))?;
         let array=raw.as_array().ok_or_else(||json!({"code":"invalid_response","retryable":false,"message":"message page is not an array"}))?;
@@ -405,97 +465,248 @@ pub(crate) fn create_account_job(store: &Store, id: &str, user: &str) -> Result<
 }
 
 /// Observe inventory and perform one fair bounded retrieval round.
+///
+/// The job's time budget bounds Discord requests only: none starts after the
+/// deadline and an unfinished one is abandoned at it. A response that arrived
+/// in time is validated and committed under `cache`'s write budget even when
+/// the deadline passes meanwhile; the job pauses afterwards.
+///
+/// Every cache access runs off the async runtime under `cache`'s budgets. A
+/// retryable cache failure (busy cache, expired budget) pauses the job like an
+/// expired time budget: the active target records the retryable failure and no
+/// cursor advances past what was persisted.
 pub(crate) async fn run_account_sync(
     client: SharedDiscordClient,
-    store: Arc<Store>,
-    id: String,
+    cache: JobCache,
+    mut job: AccountJobHandle,
     user: String,
     mut options: AccountSyncOptions,
 ) -> Result<Value, AccountSyncError> {
+    let started = std::time::Instant::now();
+    let id = job.job_id().to_owned();
+    tracing::info!(
+        job_id = id.as_str(),
+        max_targets = options.max_targets,
+        max_discovery_http_requests = options.max_discovery_http_requests,
+        max_body_http_requests = options.max_body_http_requests,
+        max_messages = options.max_messages,
+        max_duration_seconds = options.max_duration_seconds,
+        refresh_inventory = options.refresh_inventory,
+        "account sync started"
+    );
     let budget = options
         .execution_timeout
         .unwrap_or_else(|| std::time::Duration::from_secs(options.max_duration_seconds.into()));
-    let deadline = tokio::time::Instant::now() + budget;
-    options.execution_deadline = Some(deadline);
-    let result = match tokio::time::timeout_at(
-        deadline,
-        run_account_sync_inner(client, Arc::clone(&store), id.clone(), user, options),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(AccountSyncError {
-            data: json!({"error_source":"transport","code":"budget_timeout","retryable":true,"complete":false}),
-        }),
-    };
+    options.execution_deadline = Some(tokio::time::Instant::now() + budget);
+    let result =
+        run_account_sync_inner(client, cache.clone(), id.clone(), user.clone(), options).await;
+    job.settle(match &result {
+        Ok(report) => report.clone(),
+        Err(error) => json!({"job_id":id,"scope":"account","account_user_id":user,"status":if pauses_job(&error.data) {"paused"} else {"failed"},"error":error.data,"complete":false}),
+    });
     if let Err(error) = &result {
-        if let Some(mut job) = store.account_job(&id)? {
-            if error.data["code"] == "budget_timeout" {
-                if let Some(channel) = job.progress["active_channel_id"].as_str() {
-                    store.fail_account_target(
-                        &job.account_user_id,
-                        channel,
-                        &now_iso(),
-                        &error.data,
-                    )?;
-                }
-            }
-            job.status = if error.data["code"] == "budget_timeout" {
-                "paused"
-            } else {
-                "failed"
-            }
-            .into();
-            job.updated_at = now_iso();
-            job.progress["status"] = json!(job.status);
-            job.progress["error"] = error.payload();
-            job.progress["as_of"] = json!(job.updated_at);
-            store.save_account_job(&job)?;
+        persist_interruption(&cache, &id, &error.data).await;
+    }
+    log_account_sync_outcome(&id, &result, started.elapsed());
+    result
+}
+
+/// Retry delays of a terminal record that met a busy cache.
+const SETTLE_BACKOFF: (std::time::Duration, std::time::Duration) = (
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_secs(5),
+);
+
+/// Record the interruption durably, retrying retryable cache failures with
+/// backoff within the cache's settle window. A record still missing at the
+/// next startup is normalized by `interrupt_account_jobs`.
+async fn persist_interruption(cache: &JobCache, id: &str, error: &Value) {
+    let window_end = tokio::time::Instant::now() + cache.settle_window();
+    let (mut delay, max_delay) = SETTLE_BACKOFF;
+    loop {
+        let (job, data) = (id.to_owned(), error.clone());
+        let failure = match cache
+            .write(move |store| record_interruption(store, &job, &data))
+            .await
+        {
+            Ok(()) => return,
+            Err(failure) => failure,
+        };
+        if !failure.retryable() || tokio::time::Instant::now() + delay >= window_end {
+            tracing::warn!(
+                job_id = id,
+                code = failure.code(),
+                "account sync interruption not recorded"
+            );
+            return;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(max_delay);
+    }
+}
+
+/// Whether an error leaves the job resumable (`paused`) rather than `failed`.
+fn pauses_job(error: &Value) -> bool {
+    error["retryable"] == true
+}
+
+/// Mark the job's discovery interrupted and settle the job as paused or failed.
+fn record_interruption(store: &Store, id: &str, error: &Value) -> Result<(), StoreError> {
+    let reason = error["code"].as_str().unwrap_or("failed");
+    store.interrupt_account_inventory(&inventory_generation(id), &now_iso(), reason)?;
+    let Some(mut job) = store.account_job(id)? else {
+        return Ok(());
+    };
+    let paused = pauses_job(error);
+    if paused {
+        if let Some(channel) = job.progress["active_channel_id"].as_str() {
+            store.fail_account_target(&job.account_user_id, channel, &now_iso(), error)?;
         }
     }
-    result
+    job.status = if paused { "paused" } else { "failed" }.into();
+    job.updated_at = now_iso();
+    job.progress["status"] = json!(job.status);
+    job.progress["error"] = error.clone();
+    job.progress["as_of"] = json!(job.updated_at);
+    store.save_account_job(&job)
+}
+
+/// Counts and status only: no target IDs, names or content.
+fn log_account_sync_outcome(
+    job_id: &str,
+    result: &Result<Value, AccountSyncError>,
+    elapsed: std::time::Duration,
+) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(report) => {
+            let status = report["status"].as_str().unwrap_or("unknown");
+            let attempted = report["attempted"].as_u64();
+            let synced = report["synced"].as_u64();
+            let failed = report["failures_total"].as_u64();
+            match status {
+                "paused" => tracing::info!(
+                    job_id,
+                    status,
+                    elapsed_ms,
+                    attempted,
+                    synced,
+                    failed,
+                    "account sync paused"
+                ),
+                "cancelled" => tracing::info!(
+                    job_id,
+                    status,
+                    elapsed_ms,
+                    attempted,
+                    synced,
+                    failed,
+                    "account sync cancelled"
+                ),
+                _ => tracing::info!(
+                    job_id,
+                    status,
+                    elapsed_ms,
+                    attempted,
+                    synced,
+                    failed,
+                    "account sync finished"
+                ),
+            }
+        }
+        Err(error) => {
+            let code = error.data["code"].as_str().unwrap_or("unknown");
+            if pauses_job(&error.data) {
+                tracing::info!(
+                    job_id,
+                    status = "paused",
+                    elapsed_ms,
+                    code,
+                    "account sync paused"
+                );
+            } else {
+                tracing::warn!(
+                    job_id,
+                    status = "failed",
+                    elapsed_ms,
+                    code,
+                    "account sync failed"
+                );
+            }
+        }
+    }
 }
 
 async fn run_account_sync_inner(
     client: SharedDiscordClient,
-    store: Arc<Store>,
+    cache: JobCache,
     id: String,
     user: String,
-    mut options: AccountSyncOptions,
+    options: AccountSyncOptions,
 ) -> Result<Value, AccountSyncError> {
-    let mut job = store.account_job(&id)?.ok_or_else(|| AccountSyncError {
-        data: json!({"code":"unknown_job","retryable":false}),
-    })?;
+    let job_id = id.clone();
+    let job = cache
+        .read(move |store| store.account_job(&job_id))
+        .await?
+        .ok_or_else(|| AccountSyncError {
+            data: json!({"code":"unknown_job","retryable":false}),
+        })?;
     if job.account_user_id != user {
         return Err(AccountSyncError {
             data: json!({"code":"account_mismatch","retryable":false}),
         });
     }
-    merge_persistent_exclusions(&store, &user, &mut options)?;
-    job.progress["target_scope"] = json!(options.scope);
-    job.progress["identity_http_attempt_upper_bound"] = json!(options.identity_http_reservation);
-    job.progress["budgets"] = json!({"max_discovery_http_requests":options.max_discovery_http_requests,"max_body_http_requests":options.max_body_http_requests,"max_messages":options.max_messages,"max_duration_seconds":options.max_duration_seconds,"concurrency":1});
-    store.save_account_job(&job)?;
-    if options.refresh_inventory && !store.account_cancel_requested(&id)? {
+    let owner = user.clone();
+    let (mut job, options) = cache
+        .write(move |store| {
+            let (mut job, mut options) = (job, options);
+            merge_persistent_exclusions(store, &owner, &mut options)?;
+            job.progress["target_scope"] = json!(options.scope);
+            job.progress["identity_http_attempt_upper_bound"] =
+                json!(options.identity_http_reservation);
+            job.progress["budgets"] = json!({"max_discovery_http_requests":options.max_discovery_http_requests,"max_body_http_requests":options.max_body_http_requests,"max_messages":options.max_messages,"max_duration_seconds":options.max_duration_seconds,"concurrency":1});
+            store.save_account_job(&job)?;
+            Ok((job, options))
+        })
+        .await?;
+    let state = SqliteAccountState {
+        cache: cache.clone(),
+    };
+    if options.refresh_inventory && !state.cancelled(&id).await? {
         job.status = "running".into();
         job.updated_at = now_iso();
-        store.save_account_job(&job)?;
-        job.generation = refresh_inventory(&client, &store, &id, &user, &options).await?;
-    } else if let Some(inventory) = store.account_inventory(&user)? {
-        job.generation = inventory.generation;
+        state.progress(&job).await?;
+        job.generation = refresh_inventory(&client, &cache, &id, &user, &options).await?;
+    } else {
+        let owner = user.clone();
+        if let Some(inventory) = cache
+            .read(move |store| store.account_inventory(&owner))
+            .await?
+        {
+            job.generation = inventory.generation;
+        }
     }
     let source = DiscordAccountSource { client };
-    let state = SqliteAccountState {
-        store: Arc::clone(&store),
-    };
     let mut report = run_round(&state, &source, job, &options).await?;
-    report["coverage"] = account_coverage(&store, &user)?;
-    if let Some(mut saved) = store.account_job(&id)? {
-        saved.progress = report.clone();
-        store.save_account_job(&saved)?;
-    }
+    let owner = user.clone();
+    report["coverage"] = cache
+        .read(move |store| account_coverage(store, &owner))
+        .await?;
+    let saved_report = report.clone();
+    cache
+        .write(move |store| {
+            if let Some(mut saved) = store.account_job(&id)? {
+                saved.progress = saved_report;
+                store.save_account_job(&saved)?;
+            }
+            Ok(())
+        })
+        .await?;
     Ok(report)
 }
+
+/// Round progress is logged after this many attempted targets.
+const PROGRESS_LOG_TARGETS: u32 = 10;
 
 async fn run_round(
     state: &dyn AccountSyncState,
@@ -510,11 +721,11 @@ async fn run_round(
             })
     });
     let at = now_iso();
-    let targets: Vec<_> = state
-        .targets(&job.account_user_id, &at, u32::MAX)?
-        .into_iter()
-        .filter(|target| options.scope.target(target))
-        .collect();
+    let ranking = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut schedule = state
+        .targets(&job.account_user_id, &at, &options.scope, ranking)
+        .await?;
+    let candidates = schedule.len();
     let mut body_budget = HttpAttemptBudget::new(options.max_body_http_requests);
     let mut selected = 0;
     let mut failures = Vec::new();
@@ -523,11 +734,12 @@ async fn run_round(
     let mut saved = 0;
     let mut messages_saved = 0;
     job.status = "running".into();
-    for target in &targets {
+    // A withheld candidate keeps the lane's turn, so its replacement comes from the same lane.
+    while let Some(target) = schedule.next_in_turn() {
         if attempted >= options.max_targets {
             break;
         }
-        if state.cancelled(&job.job_id)? {
+        if state.cancelled(&job.job_id).await? {
             job.status = "cancelled".into();
             break;
         }
@@ -535,7 +747,10 @@ async fn run_round(
             job.status = "paused".into();
             break;
         }
-        if state.withheld(&job.account_user_id, &target.channel_id)? {
+        if state
+            .withheld(&job.account_user_id, &target.channel_id)
+            .await?
+        {
             withheld_targets.push(target.channel_id.clone());
             continue;
         }
@@ -550,27 +765,29 @@ async fn run_round(
         }
         let limit = options.page_size.min(remaining_messages.min(100) as u8);
         let attempt_at = now_iso();
-        state.attempt(&job.account_user_id, &target.channel_id, &attempt_at)?;
+        state
+            .attempt(&job.account_user_id, &target.channel_id, &attempt_at)
+            .await?;
         attempted += 1;
+        schedule.pass_turn();
         job.progress["active_channel_id"] = json!(target.channel_id);
         job.updated_at = attempt_at.clone();
-        state.progress(&job)?;
+        state.progress(&job).await?;
         if tokio::time::Instant::now() >= deadline {
             job.status = "paused".into();
             break;
         }
-        let result = match tokio::time::timeout_at(deadline, source.page(target, limit)).await {
-            Ok(result) => result,
-            Err(_) => {
-                job.status = "paused".into();
-                Err(json!({"error_source":"transport","code":"budget_timeout","retryable":true}))
-            }
+        // A request abandoned at the job's own deadline is not a target failure.
+        let Ok(result) = tokio::time::timeout_at(deadline, source.page(&target, limit)).await
+        else {
+            job.status = "paused".into();
+            break;
         };
-        if state.cancelled(&job.job_id)? {
+        if state.cancelled(&job.job_id).await? {
             job.status = "cancelled".into();
             break;
         }
-        match result.and_then(|messages| validate_page(target, messages, limit)) {
+        match result.and_then(|messages| validate_page(&target, messages, limit)) {
             Ok(messages) => {
                 let oldest = messages.last().map(|m| m.id.clone());
                 let newest = messages.first().map(|m| m.id.clone());
@@ -655,37 +872,49 @@ async fn run_round(
                     }
                     .into(),
                 };
-                if tokio::time::Instant::now() >= deadline {
-                    job.status = "paused".into();
-                    break;
-                }
-                state.save_page(
-                    &job.account_user_id,
-                    &target.channel_id,
-                    &messages,
-                    checkpoint,
-                )?;
+                let count = messages.len();
+                state
+                    .save_page(
+                        &job.account_user_id,
+                        &target.channel_id,
+                        messages,
+                        checkpoint,
+                    )
+                    .await?;
                 saved += 1;
-                messages_saved += messages.len();
+                messages_saved += count;
             }
             Err(error) => {
-                state.fail(
-                    &job.account_user_id,
-                    &target.channel_id,
-                    &attempt_at,
-                    &error,
-                )?;
+                state
+                    .fail(
+                        &job.account_user_id,
+                        &target.channel_id,
+                        &attempt_at,
+                        &error,
+                    )
+                    .await?;
                 failures.push(json!({"channel_id":target.channel_id,"error":error}));
             }
         }
         job.updated_at = now_iso();
-        job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":targets.len(),"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
-        state.progress(&job)?;
+        job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
+        state.progress(&job).await?;
+        if attempted % PROGRESS_LOG_TARGETS == 0 {
+            tracing::info!(
+                job_id = job.job_id.as_str(),
+                attempted,
+                succeeded = saved,
+                failed = failures.len(),
+                remaining_due =
+                    candidates.saturating_sub(attempted as usize + withheld_targets.len()),
+                "account sync progress"
+            );
+        }
         if job.status == "paused" {
             break;
         }
     }
-    if state.cancelled(&job.job_id)? {
+    if state.cancelled(&job.job_id).await? {
         job.status = "cancelled".into();
     }
     if job.status != "cancelled" && tokio::time::Instant::now() >= deadline {
@@ -700,7 +929,7 @@ async fn run_round(
         .into();
     }
     job.updated_at = now_iso();
-    job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":targets.len(),"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
+    job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
     job.progress["withheld_count"] = json!(withheld_targets.len());
     job.progress["withheld_targets"] = json!(withheld_targets.iter().take(20).collect::<Vec<_>>());
     job.progress["withheld_omitted"] = json!(withheld_targets.len().saturating_sub(20));
@@ -715,7 +944,19 @@ async fn run_round(
     job.progress["identity_http_attempt_upper_bound"] = json!(options.identity_http_reservation);
     job.progress["budget_accounting"] = json!("conservative_maximum_client_retry_reservation");
     job.progress["cancel_actor"] = json!("unknown");
-    state.progress(&job)?;
+    state.progress(&job).await?;
+    tracing::info!(
+        job_id = job.job_id.as_str(),
+        status = job.status.as_str(),
+        candidates,
+        attempted,
+        succeeded = saved,
+        failed = failures.len(),
+        withheld = withheld_targets.len(),
+        remaining_due = candidates.saturating_sub(attempted as usize + withheld_targets.len()),
+        messages_saved,
+        "account sync round finished"
+    );
     Ok(job.progress)
 }
 
@@ -760,7 +1001,7 @@ async fn fetch_channels(
     request: DiscordRequest,
 ) -> Result<Vec<Channel>, Value> {
     let raw = client
-        .execute_for(&request)
+        .execute_for_background(&request)
         .await
         .map_err(|error| json!(error))?;
     serde_json::from_value(raw).map_err(
@@ -864,7 +1105,7 @@ impl InventorySource for DiscordAccountSource {
         if matches!(request, DiscordRequest::GetChannel { .. }) {
             let raw = self
                 .client
-                .execute_for(&request)
+                .execute_for_background(&request)
                 .await
                 .map_err(|error| json!(error))?;
             serde_json::from_value(raw)
@@ -888,7 +1129,7 @@ impl InventorySource for DiscordAccountSource {
             cursor,
         )
         .map_err(|error| error.payload())?;
-        DiscordThreadListing::new(Arc::clone(&self.client))
+        DiscordThreadListing::background(Arc::clone(&self.client))
             .list(&query)
             .await
             .map_err(|error| error.payload())
@@ -911,7 +1152,7 @@ fn discovery_scope_key(scope: &AccountScope) -> String {
 }
 async fn refresh_inventory(
     client: &SharedDiscordClient,
-    store: &Store,
+    cache: &JobCache,
     job: &str,
     user: &str,
     options: &AccountSyncOptions,
@@ -920,7 +1161,7 @@ async fn refresh_inventory(
         &DiscordAccountSource {
             client: Arc::clone(client),
         },
-        store,
+        cache,
         job,
         user,
         options,
@@ -944,9 +1185,16 @@ fn discovery_requires_explicit_resume(error: &Value) -> bool {
             && matches!(error["discord_code"].as_u64(), Some(50001 | 50013 | 20002)))
 }
 
+/// The inventory generation a job's discovery writes; unfinished rows are marked interrupted.
+fn inventory_generation(job: &str) -> String {
+    format!("inventory:{job}")
+}
+
+/// Run queued discovery tasks within the job's budgets, persisting the
+/// checkpoint after each task; a failed persist propagates before the next one.
 async fn discover_inventory(
     source: &dyn InventorySource,
-    store: &Store,
+    cache: &JobCache,
     job: &str,
     user: &str,
     options: &AccountSyncOptions,
@@ -960,7 +1208,11 @@ async fn discover_inventory(
                 )))
     });
     let key = discovery_scope_key(&options.scope);
-    let mut checkpoint = match store.account_discovery_checkpoint(user, &key)? {
+    let (owner, scope_key) = (user.to_owned(), key.clone());
+    let persisted = cache
+        .read(move |store| store.account_discovery_checkpoint(&owner, &scope_key))
+        .await?;
+    let mut checkpoint = match persisted {
         Some(value) => serde_json::from_value::<DiscoveryCheckpoint>(value)
             .map_err(|_| StoreError::Data("invalid persisted discovery checkpoint".into()))?,
         None => DiscoveryCheckpoint::initial(&options.scope),
@@ -977,47 +1229,67 @@ async fn discover_inventory(
         checkpoint.failures = failures;
         checkpoint.blocked = blocked;
     }
-    let generation = format!("inventory:{job}");
-    store.begin_account_inventory(user, &generation, &now_iso())?;
+    let generation = inventory_generation(job);
+    let (owner, started) = (user.to_owned(), generation.clone());
+    let (retained_blocks, (excluded_guilds, excluded_channels)) = cache
+        .write(move |store| {
+            store.begin_account_inventory(&owner, &started, &now_iso())?;
+            Ok((
+                store.account_discovery_blocked_operations(&owner)?,
+                store.account_exclusions(&owner)?,
+            ))
+        })
+        .await?;
     let mut budget = HttpAttemptBudget::new(options.max_discovery_http_requests);
     budget.reserved = options.identity_http_reservation;
     let mut visited = std::collections::HashSet::new();
     let mut budget_blocked = Vec::new();
+    let mut tasks = 0_usize;
+    let mut failed = 0_usize;
+    let mut withheld_tasks = 0_usize;
     while let Some(task) = checkpoint.pending.pop_front() {
         let task_key = serde_json::to_string(&task)
             .map_err(|_| StoreError::Data("invalid discovery task".into()))?;
         let resource_key = task.resource_key();
-        if store
-            .account_discovery_blocked_operations(user)?
-            .contains(&resource_key)
-            || checkpoint.blocked.contains(&resource_key)
-        {
+        if retained_blocks.contains(&resource_key) || checkpoint.blocked.contains(&resource_key) {
             continue;
         }
-        let (excluded_guilds, excluded_channels) = store.account_exclusions(user)?;
-        let withheld = match &task {
-            DiscoveryTask::GuildChannels { guild_id } => excluded_guilds.contains(guild_id),
-            DiscoveryTask::Channel { channel_id } => {
-                excluded_channels.contains(channel_id)
-                    || store.target_sync_withheld(user, channel_id)?
-            }
-            DiscoveryTask::Threads { parent, .. } => {
-                excluded_channels.contains(&parent.id)
-                    || parent
-                        .guild_id
-                        .as_ref()
-                        .is_some_and(|id| excluded_guilds.contains(id))
-                    || store.target_sync_withheld(user, &parent.id)?
-            }
-            _ => false,
+        let checked_channel = match &task {
+            DiscoveryTask::Channel { channel_id } => Some(channel_id.clone()),
+            DiscoveryTask::Threads { parent, .. } => Some(parent.id.clone()),
+            _ => None,
         };
+        let (owner, job_id) = (user.to_owned(), job.to_owned());
+        let (target_withheld, cancelled) = cache
+            .read(move |store| {
+                let withheld = match checked_channel {
+                    Some(channel) => store.target_sync_withheld(&owner, &channel)?,
+                    None => false,
+                };
+                Ok((withheld, store.account_cancel_requested(&job_id)?))
+            })
+            .await?;
+        let withheld = target_withheld
+            || match &task {
+                DiscoveryTask::GuildChannels { guild_id } => excluded_guilds.contains(guild_id),
+                DiscoveryTask::Channel { channel_id } => excluded_channels.contains(channel_id),
+                DiscoveryTask::Threads { parent, .. } => {
+                    excluded_channels.contains(&parent.id)
+                        || parent
+                            .guild_id
+                            .as_ref()
+                            .is_some_and(|id| excluded_guilds.contains(id))
+                }
+                _ => false,
+            };
         if withheld {
+            withheld_tasks += 1;
             checkpoint.failures.push(json!({"source":"discovery","code":"execution_withheld","retryable":false,"resource":resource_key}));
             checkpoint.blocked.push(resource_key);
             continue;
         }
 
-        if !visited.insert(task_key.clone()) || store.account_cancel_requested(job)? {
+        if !visited.insert(task_key.clone()) || cancelled {
             checkpoint.pending.push_front(task);
             break;
         }
@@ -1036,94 +1308,106 @@ async fn discover_inventory(
                 continue;
             }
         }
-        let result: Result<Vec<Channel>, Value> = match &task {
-            DiscoveryTask::GuildPage { after } => match source.guilds(after.clone()).await {
-                Ok(guilds) => {
-                    let last = guilds.last().map(|guild| guild.id.clone());
-                    if guilds.iter().any(|guild| {
-                        guild
-                            .id
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|id| {
-                                *id > 0
-                                    && after
-                                        .as_deref()
-                                        .and_then(snowflake)
-                                        .is_none_or(|after| *id > after)
-                            })
-                            .is_none()
-                    }) || (guilds.len() == 200
-                        && last.as_deref().is_none_or(|last| {
-                            snowflake(last).unwrap_or(0)
-                                <= after.as_deref().and_then(snowflake).unwrap_or(0)
-                        }))
-                    {
-                        Err(json!({"code":"invalid_guild_pagination","retryable":false}))
-                    } else {
-                        for guild in &guilds {
-                            if !options.scope.exclude_guild_ids.contains(&guild.id) {
-                                checkpoint.pending.push_back(DiscoveryTask::GuildChannels {
-                                    guild_id: guild.id.clone(),
-                                });
+        tasks += 1;
+        let request = async {
+            Ok::<Result<Vec<Channel>, Value>, AccountSyncError>(match &task {
+                DiscoveryTask::GuildPage { after } => match source.guilds(after.clone()).await {
+                    Ok(guilds) => {
+                        let last = guilds.last().map(|guild| guild.id.clone());
+                        if guilds.iter().any(|guild| {
+                            guild
+                                .id
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|id| {
+                                    *id > 0
+                                        && after
+                                            .as_deref()
+                                            .and_then(snowflake)
+                                            .is_none_or(|after| *id > after)
+                                })
+                                .is_none()
+                        }) || (guilds.len() == 200
+                            && last.as_deref().is_none_or(|last| {
+                                snowflake(last).unwrap_or(0)
+                                    <= after.as_deref().and_then(snowflake).unwrap_or(0)
+                            }))
+                        {
+                            Err(json!({"code":"invalid_guild_pagination","retryable":false}))
+                        } else {
+                            for guild in &guilds {
+                                if !options.scope.exclude_guild_ids.contains(&guild.id) {
+                                    checkpoint.pending.push_back(DiscoveryTask::GuildChannels {
+                                        guild_id: guild.id.clone(),
+                                    });
+                                }
                             }
+                            if guilds.len() == 200 {
+                                checkpoint
+                                    .pending
+                                    .push_back(DiscoveryTask::GuildPage { after: last });
+                            }
+                            Ok(vec![])
                         }
-                        if guilds.len() == 200 {
-                            checkpoint
-                                .pending
-                                .push_back(DiscoveryTask::GuildPage { after: last });
-                        }
-                        Ok(vec![])
                     }
-                }
-                Err(error) => Err(error),
-            },
-            DiscoveryTask::Dms => source.channels(DiscordRequest::ListUserDmChannels).await,
-            DiscoveryTask::GuildChannels { guild_id } => source
-                .channels(DiscordRequest::GetGuildChannels {
-                    guild_id: guild_id.clone(),
-                })
-                .await
-                .map(|mut channels| {
-                    for channel in &mut channels {
-                        channel.guild_id = Some(guild_id.clone());
-                    }
-                    channels
-                }),
-            DiscoveryTask::Channel { channel_id } => {
-                source
-                    .channels(DiscordRequest::GetChannel {
-                        channel_id: channel_id.clone(),
+                    Err(error) => Err(error),
+                },
+                DiscoveryTask::Dms => source.channels(DiscordRequest::ListUserDmChannels).await,
+                DiscoveryTask::GuildChannels { guild_id } => source
+                    .channels(DiscordRequest::GetGuildChannels {
+                        guild_id: guild_id.clone(),
                     })
                     .await
-            }
-            DiscoveryTask::Threads { parent, cursor } => {
-                if store.target_sync_withheld(user, &parent.id)? {
-                    Err(json!({"code":"execution_withheld","retryable":false}))
-                } else {
-                    match source.threads(parent, cursor.as_deref()).await {
-                        Ok(page) => {
-                            if let Some(cursor) = page.next_cursor {
-                                checkpoint.pending.push_back(DiscoveryTask::Threads {
-                                    parent: parent.clone(),
-                                    cursor: Some(cursor),
-                                });
-                            }
-                            if page.search_window_exhausted {
-                                checkpoint.failures.push(json!({"source":"threads","parent_id":parent.id,"code":"search_window_exhausted","retryable":false}));
-                            }
-                            Ok(page.threads)
+                    .map(|mut channels| {
+                        for channel in &mut channels {
+                            channel.guild_id = Some(guild_id.clone());
                         }
-                        Err(error) => Err(error),
+                        channels
+                    }),
+                DiscoveryTask::Channel { channel_id } => {
+                    source
+                        .channels(DiscordRequest::GetChannel {
+                            channel_id: channel_id.clone(),
+                        })
+                        .await
+                }
+                DiscoveryTask::Threads { parent, cursor } => {
+                    let (owner, parent_id) = (user.to_owned(), parent.id.clone());
+                    if cache
+                        .read(move |store| store.target_sync_withheld(&owner, &parent_id))
+                        .await?
+                    {
+                        Err(json!({"code":"execution_withheld","retryable":false}))
+                    } else {
+                        match source.threads(parent, cursor.as_deref()).await {
+                            Ok(page) => {
+                                if let Some(cursor) = page.next_cursor {
+                                    checkpoint.pending.push_back(DiscoveryTask::Threads {
+                                        parent: parent.clone(),
+                                        cursor: Some(cursor),
+                                    });
+                                }
+                                if page.search_window_exhausted {
+                                    checkpoint.failures.push(json!({"source":"threads","parent_id":parent.id,"code":"search_window_exhausted","retryable":false}));
+                                }
+                                Ok(page.threads)
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                 }
-            }
+            })
         };
-        match result {
+        // Results persist under the cache's own budget even if the deadline passes meanwhile.
+        let Ok(result) = tokio::time::timeout_at(deadline, request).await else {
+            return Err(AccountSyncError {
+                data: json!({"error_source":"transport","code":"budget_timeout","retryable":true,"complete":false}),
+            });
+        };
+        match result? {
             Ok(mut channels) => {
                 channels.retain(|channel| options.scope.channel(channel));
                 for channel in &channels {
-                    store.upsert_channel(channel)?;
                     if options.scope.include_threads
                         && !matches!(task, DiscoveryTask::Threads { .. })
                         && matches!(channel.kind, 0 | 5 | 15 | 16)
@@ -1134,9 +1418,18 @@ async fn discover_inventory(
                         });
                     }
                 }
-                store.observe_account_targets(user, &generation, &channels, &now_iso())?;
+                let (owner, observed) = (user.to_owned(), generation.clone());
+                cache
+                    .write(move |store| {
+                        for channel in &channels {
+                            store.upsert_channel(channel)?;
+                        }
+                        store.observe_account_targets(&owner, &observed, &channels, &now_iso())
+                    })
+                    .await?;
             }
             Err(error) => {
+                failed += 1;
                 let (guild_id, channel_id, parent_id) = match &task {
                     DiscoveryTask::GuildChannels { guild_id } => {
                         (Some(guild_id.as_str()), None, None)
@@ -1158,13 +1451,43 @@ async fn discover_inventory(
             }
         }
         checkpoint.failures.truncate(100);
-        store.save_account_discovery_checkpoint(user, &key, &json!(checkpoint), &now_iso())?;
+        let (owner, scope_key, saved) = (user.to_owned(), key.clone(), json!(checkpoint));
+        cache
+            .write(move |store| {
+                store.save_account_discovery_checkpoint(&owner, &scope_key, &saved, &now_iso())
+            })
+            .await?;
     }
     if checkpoint.pending.is_empty() && checkpoint.completed_at.is_none() {
         checkpoint.completed_at = Some(now_iso());
     }
-    store.save_account_discovery_checkpoint(user, &key, &json!(checkpoint), &now_iso())?;
-    store.finish_account_inventory(&generation,&now_iso(),&json!({"scope":"account","complete":false,"cancelled":store.account_cancel_requested(job)?,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"blocked_discovery_resources":store.account_discovery_blocked_operations(user)?,"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]}))?;
+    let mut discovery = json!({"scope":"account","complete":false,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]});
+    let (owner, job_id, finished, saved) = (
+        user.to_owned(),
+        job.to_owned(),
+        generation.clone(),
+        json!(checkpoint),
+    );
+    cache
+        .write(move |store| {
+            store.save_account_discovery_checkpoint(&owner, &key, &saved, &now_iso())?;
+            discovery["cancelled"] = json!(store.account_cancel_requested(&job_id)?);
+            discovery["blocked_discovery_resources"] =
+                json!(store.account_discovery_blocked_operations(&owner)?);
+            store.finish_account_inventory(&finished, &now_iso(), &discovery)
+        })
+        .await?;
+    tracing::info!(
+        job_id = job,
+        tasks,
+        http_attempt_upper_bound = budget.reserved,
+        failures = failed,
+        withheld = withheld_tasks,
+        pending = checkpoint.pending.len(),
+        budget_blocked = budget_blocked.len(),
+        cycle_complete = checkpoint.completed_at.is_some(),
+        "account discovery finished"
+    );
     Ok(generation)
 }
 
@@ -1199,7 +1522,7 @@ fn inventory_summary(inventory: &AccountInventory) -> Value {
         .filter_map(Value::as_str)
         .map(|s| s.chars().take(256).collect::<String>())
         .collect();
-    json!({"generation":inventory.generation,"account_user_id":inventory.account_user_id,"started_at":inventory.started_at,"refreshed_at":inventory.refreshed_at,"status":inventory.status,"discovery":{"source":discovery["source"].as_str(),"partial":discovery["partial"].as_bool(),"inventory_errors":displayed_inventory_errors,"inventory_errors_total":inventory_errors.len(),"inventory_errors_omitted":inventory_errors.len().saturating_sub(20),"complete":false,"cancelled":discovery["cancelled"].as_bool(),"guilds_observed":discovery["guilds_observed"].as_u64(),"guild_inventory_exhausted":discovery["guild_inventory_exhausted"].as_bool(),"failures_total":failures.len(),"failures":displayed,"failures_omitted":failures.len().saturating_sub(20),"pending_discovery_operations":discovery["pending_discovery_operations"].as_u64(),"discovery_cycle_completed_at":discovery["discovery_cycle_completed_at"],"blocked_discovery_resource_count":discovery["blocked_discovery_resources"].as_array().map(Vec::len),"budget_blocked":discovery["budget_blocked"].as_array().map(|entries|entries.iter().take(20).cloned().collect::<Vec<_>>()),"thread_resume_cursor_count":discovery["thread_resume_cursors"].as_object().map(|map|map.len()),"reasons":reasons}})
+    json!({"generation":inventory.generation,"account_user_id":inventory.account_user_id,"started_at":inventory.started_at,"refreshed_at":inventory.refreshed_at,"status":inventory.status,"discovery":{"interruption":discovery["interruption"].as_str(),"interrupted_at":discovery["interrupted_at"].as_str(),"source":discovery["source"].as_str(),"partial":discovery["partial"].as_bool(),"inventory_errors":displayed_inventory_errors,"inventory_errors_total":inventory_errors.len(),"inventory_errors_omitted":inventory_errors.len().saturating_sub(20),"complete":false,"cancelled":discovery["cancelled"].as_bool(),"guilds_observed":discovery["guilds_observed"].as_u64(),"guild_inventory_exhausted":discovery["guild_inventory_exhausted"].as_bool(),"failures_total":failures.len(),"failures":displayed,"failures_omitted":failures.len().saturating_sub(20),"pending_discovery_operations":discovery["pending_discovery_operations"].as_u64(),"discovery_cycle_completed_at":discovery["discovery_cycle_completed_at"],"blocked_discovery_resource_count":discovery["blocked_discovery_resources"].as_array().map(Vec::len),"budget_blocked":discovery["budget_blocked"].as_array().map(|entries|entries.iter().take(20).cloned().collect::<Vec<_>>()),"thread_resume_cursor_count":discovery["thread_resume_cursors"].as_object().map(|map|map.len()),"reasons":reasons}})
 }
 
 fn coverage_summary(
@@ -1313,18 +1636,31 @@ mod tests {
         cancelled: AtomicBool,
         save_failure: bool,
     }
+    #[async_trait::async_trait]
     impl AccountSyncState for State {
-        fn targets(&self, _: &str, _: &str, _: u32) -> Result<Vec<AccountTarget>, StoreError> {
-            Ok(vec![self.target.clone()])
-        }
-        fn attempt(&self, _: &str, _: &str, _: &str) -> Result<(), StoreError> {
-            Ok(())
-        }
-        fn save_page(
+        async fn targets(
             &self,
             _: &str,
             _: &str,
-            _: &[Message],
+            scope: &AccountScope,
+            _: std::time::Duration,
+        ) -> Result<AccountSchedule, StoreError> {
+            let targets = vec![self.target.clone()];
+            Ok(AccountSchedule::from(
+                targets
+                    .into_iter()
+                    .filter(|t| scope.target(t))
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        async fn attempt(&self, _: &str, _: &str, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn save_page(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<Message>,
             checkpoint: TargetCheckpoint,
         ) -> Result<(), StoreError> {
             if self.save_failure {
@@ -1333,13 +1669,13 @@ mod tests {
             self.saved.lock().unwrap().push(checkpoint);
             Ok(())
         }
-        fn fail(&self, _: &str, _: &str, _: &str, _: &Value) -> Result<(), StoreError> {
+        async fn fail(&self, _: &str, _: &str, _: &str, _: &Value) -> Result<(), StoreError> {
             Ok(())
         }
-        fn cancelled(&self, _: &str) -> Result<bool, StoreError> {
+        async fn cancelled(&self, _: &str) -> Result<bool, StoreError> {
             Ok(self.cancelled.load(Ordering::SeqCst))
         }
-        fn progress(&self, _: &AccountJob) -> Result<(), StoreError> {
+        async fn progress(&self, _: &AccountJob) -> Result<(), StoreError> {
             Ok(())
         }
     }
@@ -1436,7 +1772,7 @@ mod tests {
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
         let state = SqliteAccountState {
-            store: Arc::clone(&store),
+            cache: JobCache::new(Arc::clone(&store)),
         };
         let source = FairFixtureSource {
             calls: Mutex::new(vec![]),
@@ -1536,7 +1872,8 @@ mod tests {
             },
             Channel {
                 id: "2".into(),
-                kind: 1,
+                guild_id: Some("5".into()),
+                kind: 0,
                 ..Default::default()
             },
         ];
@@ -1544,7 +1881,7 @@ mod tests {
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
         let state = SqliteAccountState {
-            store: Arc::clone(&store),
+            cache: JobCache::new(Arc::clone(&store)),
         };
         let source = RestrictionDuringRoundSource {
             store: Arc::clone(&store),
@@ -1576,6 +1913,8 @@ mod tests {
             .is_none());
     }
 
+    const RANKING: std::time::Duration = std::time::Duration::from_secs(5);
+
     struct DeadlineState {
         state: State,
         deadline: tokio::time::Instant,
@@ -1589,47 +1928,51 @@ mod tests {
             }
         }
     }
+    #[async_trait::async_trait]
     impl AccountSyncState for DeadlineState {
-        fn targets(
+        async fn targets(
             &self,
             user: &str,
             at: &str,
-            limit: u32,
-        ) -> Result<Vec<AccountTarget>, StoreError> {
-            self.state.targets(user, at, limit)
+            scope: &AccountScope,
+            budget: std::time::Duration,
+        ) -> Result<AccountSchedule, StoreError> {
+            self.state.targets(user, at, scope, budget).await
         }
-        fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
-            self.state.attempt(user, channel, at)
+        async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
+            self.state.attempt(user, channel, at).await
         }
-        fn save_page(
+        async fn save_page(
             &self,
             user: &str,
             channel: &str,
-            messages: &[Message],
+            messages: Vec<Message>,
             checkpoint: TargetCheckpoint,
         ) -> Result<(), StoreError> {
-            self.state.save_page(user, channel, messages, checkpoint)
+            self.state
+                .save_page(user, channel, messages, checkpoint)
+                .await
         }
-        fn fail(
+        async fn fail(
             &self,
             user: &str,
             channel: &str,
             at: &str,
             error: &Value,
         ) -> Result<(), StoreError> {
-            self.state.fail(user, channel, at, error)
+            self.state.fail(user, channel, at, error).await
         }
-        fn cancelled(&self, job: &str) -> Result<bool, StoreError> {
+        async fn cancelled(&self, job: &str) -> Result<bool, StoreError> {
             if !self.delay_before_request && self.fetched.load(Ordering::SeqCst) {
                 self.wait_for_deadline();
             }
-            self.state.cancelled(job)
+            self.state.cancelled(job).await
         }
-        fn progress(&self, job: &AccountJob) -> Result<(), StoreError> {
+        async fn progress(&self, job: &AccountJob) -> Result<(), StoreError> {
             if self.delay_before_request {
                 self.wait_for_deadline();
             }
-            self.state.progress(job)
+            self.state.progress(job).await
         }
     }
     struct ObservedSource(Arc<AtomicBool>);
@@ -1641,7 +1984,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn synchronous_state_work_cannot_start_http_or_save_after_deadline() {
+    async fn state_work_past_the_deadline_blocks_new_http_but_keeps_a_fetched_page() {
         for delay_before_request in [true, false] {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
             let fetched = Arc::new(AtomicBool::new(false));
@@ -1664,7 +2007,10 @@ mod tests {
             .unwrap();
             assert_eq!(report["status"], "paused");
             assert_eq!(fetched.load(Ordering::SeqCst), !delay_before_request);
-            assert!(state.state.saved.lock().unwrap().is_empty());
+            assert_eq!(
+                state.state.saved.lock().unwrap().len(),
+                usize::from(!delay_before_request)
+            );
         }
     }
 
@@ -1715,11 +2061,14 @@ mod tests {
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
         let state = SqliteAccountState {
-            store: Arc::clone(&store),
+            cache: JobCache::new(Arc::clone(&store)),
         };
-        let candidates = state.targets("9", &now_iso(), 100).unwrap();
+        let candidates = state
+            .targets("9", &now_iso(), &AccountScope::default(), RANKING)
+            .await
+            .unwrap();
         assert_eq!(candidates.len(), 2);
-        assert!(state.withheld("9", "2").unwrap());
+        assert!(state.withheld("9", "2").await.unwrap());
         let source = RestrictionDuringRoundSource {
             store,
             calls: Mutex::new(vec![]),
@@ -1746,6 +2095,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_candidates_alternate_lanes_within_the_scope() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = [
+            ("1", "40", Some("900")),
+            ("2", "41", Some("5")),
+            ("3", "41", None),
+        ]
+        .into_iter()
+        .map(|(id, guild, last)| Channel {
+            id: id.into(),
+            guild_id: Some(guild.into()),
+            kind: 0,
+            last_message_id: last.map(Into::into),
+            ..Default::default()
+        })
+        .collect();
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01")
+            .unwrap();
+        store
+            .record_account_attempt("9", "2", "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let scope = AccountScope {
+            guild_ids: Some(vec!["41".into()]),
+            ..Default::default()
+        };
+        let ids: Vec<_> = state
+            .targets("9", "2026-01-03", &scope, RANKING)
+            .await
+            .unwrap()
+            .map(|target| target.channel_id)
+            .collect();
+        assert_eq!(ids, vec!["3", "2"]);
+    }
+
+    /// Real store state, listed as of a fixed far-future instant so no attempt counts as
+    /// recent (rounds spaced more than 15 minutes apart), with one target always withheld.
+    struct SpacedRoundsState {
+        inner: SqliteAccountState,
+        withheld: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl AccountSyncState for SpacedRoundsState {
+        async fn targets(
+            &self,
+            user: &str,
+            _: &str,
+            scope: &AccountScope,
+            budget: std::time::Duration,
+        ) -> Result<AccountSchedule, StoreError> {
+            self.inner
+                .targets(user, "2100-01-01T00:00:00Z", scope, budget)
+                .await
+        }
+        async fn withheld(&self, _: &str, channel: &str) -> Result<bool, StoreError> {
+            Ok(channel == self.withheld)
+        }
+        async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
+            self.inner.attempt(user, channel, at).await
+        }
+        async fn save_page(
+            &self,
+            user: &str,
+            channel: &str,
+            messages: Vec<Message>,
+            checkpoint: TargetCheckpoint,
+        ) -> Result<(), StoreError> {
+            self.inner
+                .save_page(user, channel, messages, checkpoint)
+                .await
+        }
+        async fn fail(
+            &self,
+            user: &str,
+            channel: &str,
+            at: &str,
+            error: &Value,
+        ) -> Result<(), StoreError> {
+            self.inner.fail(user, channel, at, error).await
+        }
+        async fn cancelled(&self, job: &str) -> Result<bool, StoreError> {
+            self.inner.cancelled(job).await
+        }
+        async fn progress(&self, job: &AccountJob) -> Result<(), StoreError> {
+            self.inner.progress(job).await
+        }
+    }
+    struct RecordingSource(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl AccountSource for RecordingSource {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+            self.0.lock().unwrap().push(target.channel_id.clone());
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn withheld_fair_candidate_is_replaced_from_the_fair_lane() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = [
+            ("10", None, Some("900")),
+            ("20", Some("41"), None),
+            ("30", Some("41"), None),
+        ]
+        .into_iter()
+        .map(
+            |(id, guild, last): (&str, Option<&str>, Option<&str>)| Channel {
+                id: id.into(),
+                guild_id: guild.map(Into::into),
+                kind: if guild.is_none() { 1 } else { 0 },
+                last_message_id: last.map(Into::into),
+                ..Default::default()
+            },
+        )
+        .collect();
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01")
+            .unwrap();
+        let state = SpacedRoundsState {
+            inner: SqliteAccountState {
+                cache: JobCache::new(Arc::clone(&store)),
+            },
+            withheld: "20",
+        };
+        let source = RecordingSource(Mutex::new(vec![]));
+        let options = AccountSyncOptions {
+            max_targets: 1,
+            page_size: 1,
+            refresh_inventory: false,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            let mut job = job();
+            job.account_user_id = "9".into();
+            run_round(&state, &source, job, &options).await.unwrap();
+        }
+        assert_eq!(*source.0.lock().unwrap(), vec!["10", "30", "10", "30"]);
+    }
+
+    #[tokio::test]
     async fn restrictions_inserted_during_round_skip_preselected_targets_before_attempt() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
@@ -1762,7 +2266,7 @@ mod tests {
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
         let state = SqliteAccountState {
-            store: Arc::clone(&store),
+            cache: JobCache::new(Arc::clone(&store)),
         };
         let source = RestrictionDuringRoundSource {
             store: Arc::clone(&store),
@@ -1793,15 +2297,15 @@ mod tests {
         assert!(blocked.last_attempt_at.is_none());
         assert!(blocked.last_checked_at.is_none());
         assert!(state
-            .targets("9", &now_iso(), 100)
+            .targets("9", &now_iso(), &AccountScope::default(), RANKING)
+            .await
             .unwrap()
-            .iter()
             .all(|target| target.channel_id != "2"));
     }
 
     #[tokio::test]
     async fn persisted_exclusion_cannot_be_bypassed_by_new_default_or_allowlisted_round() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .persist_account_exclusions("me", &[], &["1".into()], "2026-01-01")
             .unwrap();
@@ -1829,7 +2333,7 @@ mod tests {
 
     #[test]
     fn coverage_detail_and_summary_share_body_success_evidence() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .begin_account_inventory("me", "g", "2026-01-01")
             .unwrap();
@@ -1880,7 +2384,7 @@ mod tests {
 
     #[test]
     fn cache_preview_preserves_unfetched_state_and_creates_no_job() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .begin_account_inventory("me", "g", "2026-01-01")
             .unwrap();
@@ -1908,7 +2412,7 @@ mod tests {
     }
     #[tokio::test]
     async fn discovery_zero_budget_leaves_guild_page_unrequested() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         create_account_job(&store, "guilds", "me").unwrap();
         let source = GuildPages {
             pages: Mutex::new([vec![]].into()),
@@ -2170,7 +2674,7 @@ mod tests {
             .request_account_cancel("cancelled", &now_iso())
             .unwrap();
         let state = SqliteAccountState {
-            store: Arc::clone(&store),
+            cache: JobCache::new(Arc::clone(&store)),
         };
         let report = run_round(
             &state,
@@ -2186,6 +2690,122 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report["status"], "cancelled");
+    }
+
+    /// Captures this thread's tracing output while the guard is alive.
+    struct LogCapture {
+        logs: Arc<Mutex<Vec<u8>>>,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+    impl LogCapture {
+        fn start() -> Self {
+            use tracing_subscriber::layer::SubscriberExt;
+            #[derive(Clone)]
+            struct Writer(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Writer {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            // A permanent level-less global dispatcher keeps tracing's cached max level and
+            // callsite interest from being lowered by other tests' short-lived subscribers.
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let writer = Writer(Arc::clone(&logs));
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone()),
+            );
+            Self {
+                logs,
+                _guard: tracing::subscriber::set_default(subscriber),
+            }
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.logs.lock().unwrap().clone()).unwrap()
+        }
+        fn line(&self, message: &str) -> String {
+            self.text()
+                .lines()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("no {message:?} log in {}", self.text()))
+                .to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn round_logs_counts_without_target_ids() {
+        let mut state = state(false);
+        state.target.channel_id = "555000111".into();
+        let logs = LogCapture::start();
+        run_round(
+            &state,
+            &Source { messages: vec![] },
+            job(),
+            &AccountSyncOptions {
+                max_targets: 10,
+                page_size: 50,
+                refresh_inventory: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let line = logs.line("account sync round finished");
+        for field in [
+            "job_id=\"j\"",
+            "status=\"finished\"",
+            "attempted=1",
+            "succeeded=1",
+            "failed=0",
+            "remaining_due=0",
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+        assert!(!logs.text().contains("555000111"), "{}", logs.text());
+        assert!(!logs.text().contains("\"me\""), "{}", logs.text());
+    }
+
+    #[tokio::test]
+    async fn discovery_logs_task_budget_and_failure_counts() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let source = DiscoveryFixture {
+            calls: Mutex::new(vec![]),
+        };
+        let mut options = AccountSyncOptions {
+            max_discovery_http_requests: 3,
+            ..Default::default()
+        };
+        options.scope.include_dms = false;
+        options.scope.exclude_guild_ids = (1..200).map(|id| id.to_string()).collect();
+        create_account_job(&store, "disc", "424242").unwrap();
+        let logs = LogCapture::start();
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "disc",
+            "424242",
+            &options,
+        )
+        .await
+        .unwrap();
+        let line = logs.line("account discovery finished");
+        for field in [
+            "job_id=\"disc\"",
+            "tasks=",
+            "http_attempt_upper_bound=",
+            "failures=0",
+            "pending=",
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+        assert!(!logs.text().contains("424242"), "{}", logs.text());
     }
 
     struct DiscoveryFixture {
@@ -2220,7 +2840,7 @@ mod tests {
     }
     #[tokio::test]
     async fn small_discovery_budget_resumes_guild_pages_and_rotates_guild_channels() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let source = DiscoveryFixture {
             calls: Mutex::new(vec![]),
         };
@@ -2232,9 +2852,15 @@ mod tests {
         options.scope.exclude_guild_ids = (1..200).map(|id| id.to_string()).collect();
         for job in ["one", "two", "three"] {
             create_account_job(&store, job, "9").unwrap();
-            discover_inventory(&source, &store, job, "9", &options)
-                .await
-                .unwrap();
+            discover_inventory(
+                &source,
+                &JobCache::new(Arc::clone(&store)),
+                job,
+                "9",
+                &options,
+            )
+            .await
+            .unwrap();
         }
         let calls = source.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
@@ -2246,7 +2872,7 @@ mod tests {
     }
     #[tokio::test]
     async fn explicit_guild_discovery_does_not_restart_first_guild_with_small_budget() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let source = DiscoveryFixture {
             calls: Mutex::new(vec![]),
         };
@@ -2257,9 +2883,15 @@ mod tests {
         options.scope.guild_ids = Some(vec!["10".into(), "20".into()]);
         for job in ["one", "two", "three"] {
             create_account_job(&store, job, "9").unwrap();
-            discover_inventory(&source, &store, job, "9", &options)
-                .await
-                .unwrap();
+            discover_inventory(
+                &source,
+                &JobCache::new(Arc::clone(&store)),
+                job,
+                "9",
+                &options,
+            )
+            .await
+            .unwrap();
         }
         let calls = source.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -2313,7 +2945,7 @@ mod tests {
                 panic!("no parent")
             }
         }
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let source = RecoveringInventory {
             fail: AtomicBool::new(true),
             calls: Mutex::new(vec![]),
@@ -2321,9 +2953,15 @@ mod tests {
         let mut options = AccountSyncOptions::default();
         options.scope.guild_ids = Some(vec!["10".into()]);
         create_account_job(&store, "bad", "9").unwrap();
-        discover_inventory(&source, &store, "bad", "9", &options)
-            .await
-            .unwrap();
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "bad",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
         let key = discovery_scope_key(&options.scope);
         let mut saved = store
             .account_discovery_checkpoint("9", &key)
@@ -2335,9 +2973,15 @@ mod tests {
             .unwrap();
         source.fail.store(false, Ordering::SeqCst);
         create_account_job(&store, "recover", "9").unwrap();
-        discover_inventory(&source, &store, "recover", "9", &options)
-            .await
-            .unwrap();
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "recover",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
         assert_eq!(source.calls.lock().unwrap().len(), 2);
         assert!(store
             .account_discovery_blocked_operations("9")
@@ -2345,9 +2989,15 @@ mod tests {
             .is_empty());
         options.scope.guild_ids = Some(vec!["10".into(), "20".into()]);
         create_account_job(&store, "newscope", "9").unwrap();
-        discover_inventory(&source, &store, "newscope", "9", &options)
-            .await
-            .unwrap();
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "newscope",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
         assert_eq!(source.calls.lock().unwrap().len(), 4);
     }
 
@@ -2397,7 +3047,7 @@ mod tests {
     }
     #[tokio::test]
     async fn discovery_resumes_later_thread_parent_and_reports_too_small_budget() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let source = ThreadDiscoveryFixture {
             calls: Mutex::new(vec![]),
             deny: false,
@@ -2408,14 +3058,26 @@ mod tests {
         };
         options.scope.guild_ids = Some(vec!["10".into(), "20".into()]);
         create_account_job(&store, "one", "9").unwrap();
-        discover_inventory(&source, &store, "one", "9", &options)
-            .await
-            .unwrap();
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "one",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
         options.max_discovery_http_requests = 3;
         create_account_job(&store, "small", "9").unwrap();
-        discover_inventory(&source, &store, "small", "9", &options)
-            .await
-            .unwrap();
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "small",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
         assert!(source.calls.lock().unwrap().is_empty());
         assert_eq!(
             store.account_inventory("9").unwrap().unwrap().discovery["budget_blocked"][0]
@@ -2425,9 +3087,15 @@ mod tests {
         options.max_discovery_http_requests = 6;
         for job in ["two", "three"] {
             create_account_job(&store, job, "9").unwrap();
-            discover_inventory(&source, &store, job, "9", &options)
-                .await
-                .unwrap();
+            discover_inventory(
+                &source,
+                &JobCache::new(Arc::clone(&store)),
+                job,
+                "9",
+                &options,
+            )
+            .await
+            .unwrap();
         }
         let mut calls = source.calls.lock().unwrap().clone();
         calls.sort();
@@ -2435,7 +3103,7 @@ mod tests {
     }
     #[tokio::test]
     async fn discovery_denial_is_retained_across_new_scope_and_parent_metadata() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let source = ThreadDiscoveryFixture {
             calls: Mutex::new(vec![]),
             deny: true,
@@ -2450,9 +3118,15 @@ mod tests {
                 options.scope.guild_ids = Some(vec!["10".into(), "20".into()]);
             }
             create_account_job(&store, job, "9").unwrap();
-            discover_inventory(&source, &store, job, "9", &options)
-                .await
-                .unwrap();
+            discover_inventory(
+                &source,
+                &JobCache::new(Arc::clone(&store)),
+                job,
+                "9",
+                &options,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(*source.calls.lock().unwrap(), vec!["100", "200"]);
     }
@@ -2470,7 +3144,7 @@ mod tests {
     }
     #[tokio::test]
     async fn guild_inventory_continues_full_page_until_confirmed_exhaustion() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         create_account_job(&store, "guilds", "me").unwrap();
         let first = (1..=200)
             .map(|id| serde_json::from_value(json!({"id":id.to_string(),"name":"g"})).unwrap())
@@ -2530,7 +3204,7 @@ mod tests {
     }
     #[tokio::test]
     async fn cancellation_during_discovery_does_not_claim_exhaustion() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         create_account_job(&store, "guilds", "me").unwrap();
         let result = collect_guild_inventory(
             &CancelGuildRead { store: &store },
@@ -2602,7 +3276,7 @@ mod tests {
 
     #[test]
     fn large_account_summary_and_scoped_details_are_bounded() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
             .unwrap();
@@ -2647,5 +3321,494 @@ mod tests {
         assert_eq!(empty["scope"], "account");
         assert_eq!(empty["targets_total"], 0);
         assert_eq!(empty["complete"], false);
+    }
+
+    #[tokio::test]
+    async fn timed_out_discovery_does_not_leave_inventory_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            1,
+        )
+        .unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        create_account_job(&store, "slow", "9").unwrap();
+        let options = AccountSyncOptions {
+            execution_timeout: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let logs = LogCapture::start();
+        let error = run_account_sync(
+            Arc::new(client),
+            JobCache::new(Arc::clone(&store)),
+            crate::account_jobs::AccountJobs::new().start("slow"),
+            "9".into(),
+            options,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data["code"], "budget_timeout");
+        let inventory = store.account_inventory("9").unwrap().unwrap();
+        assert_eq!(inventory.generation, "inventory:slow");
+        assert_eq!(inventory.status, "interrupted");
+        assert_eq!(inventory.discovery["interruption"], "budget_timeout");
+        assert_eq!(store.account_job("slow").unwrap().unwrap().status, "paused");
+        let started = logs.line("account sync started");
+        for field in [
+            "job_id=\"slow\"",
+            "max_targets=50",
+            "max_discovery_http_requests=3000",
+            "max_body_http_requests=3000",
+            "max_messages=100000",
+        ] {
+            assert!(started.contains(field), "{field}: {started}");
+        }
+        let paused = logs.line("account sync paused");
+        assert!(paused.contains("status=\"paused\""), "{paused}");
+        assert!(paused.contains("elapsed_ms="), "{paused}");
+        assert!(paused.contains("code=\"budget_timeout\""), "{paused}");
+        assert!(!logs.text().contains("SECRET-TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn failed_account_sync_warns_with_status_and_elapsed() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        create_account_job(&store, "mismatch", "9").unwrap();
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            "http://127.0.0.1:9".into(),
+            1,
+        )
+        .unwrap();
+        let logs = LogCapture::start();
+        let error = run_account_sync(
+            Arc::new(client),
+            JobCache::new(Arc::clone(&store)),
+            crate::account_jobs::AccountJobs::new().start("mismatch"),
+            "8".into(),
+            AccountSyncOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data["code"], "account_mismatch");
+        let failed = logs.line("account sync failed");
+        assert!(failed.contains("WARN"), "{failed}");
+        assert!(failed.contains("status=\"failed\""), "{failed}");
+        assert!(failed.contains("elapsed_ms="), "{failed}");
+        assert!(failed.contains("code=\"account_mismatch\""), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn ranking_waits_off_the_runtime_and_stops_at_the_round_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("cache.sqlite3")).unwrap());
+        let (leased_tx, leased) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let readers = (
+                    store.lease_reader_for_test().unwrap(),
+                    store.lease_reader_for_test().unwrap(),
+                );
+                leased_tx.send(()).unwrap();
+                let _ = released.recv_timeout(std::time::Duration::from_secs(4));
+                drop(readers);
+            })
+        };
+        leased.recv().unwrap();
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let source = ObservedSource(Arc::new(AtomicBool::new(false)));
+        let started = std::time::Instant::now();
+        let outcome = run_round(
+            &state,
+            &source,
+            job(),
+            &AccountSyncOptions {
+                execution_timeout: Some(std::time::Duration::from_millis(300)),
+                ..Default::default()
+            },
+        )
+        .await;
+        ticker.abort();
+        let error = outcome.unwrap_err().payload();
+        assert_eq!(error["retryable"], true, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(ticks.load(Ordering::Relaxed) >= 3, "runtime stalled");
+        let _ = release.send(());
+        holder.join().unwrap();
+    }
+
+    fn ticker() -> (
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        (task, ticks)
+    }
+
+    fn short_budgets(store: &Arc<Store>, write: std::time::Duration) -> JobCache {
+        JobCache::with_budgets(
+            Arc::clone(store),
+            crate::job_cache::JobCacheBudgets {
+                read: std::time::Duration::from_millis(100),
+                write,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn contended_cache_pauses_the_job_without_stalling_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let store = Arc::new(Store::open(&path).unwrap());
+        create_account_job(&store, "busy", "9").unwrap();
+        let (leased_tx, leased) = std::sync::mpsc::channel();
+        let holder = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let readers = (
+                    store.lease_reader_for_test().unwrap(),
+                    store.lease_reader_for_test().unwrap(),
+                );
+                let external = rusqlite::Connection::open(&path).unwrap();
+                external.execute_batch("BEGIN IMMEDIATE").unwrap();
+                leased_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                external.execute_batch("ROLLBACK").unwrap();
+                drop(readers);
+            })
+        };
+        leased.recv().unwrap();
+        let (ticker, ticks) = ticker();
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            "http://127.0.0.1:9".into(),
+            1,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let error = run_account_sync(
+            Arc::new(client),
+            short_budgets(&store, std::time::Duration::from_secs(5)),
+            crate::account_jobs::AccountJobs::new().start("busy"),
+            "9".into(),
+            AccountSyncOptions {
+                refresh_inventory: false,
+                max_duration_seconds: 30,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .payload();
+        let ticked_while_contended = ticks.load(Ordering::Relaxed);
+        ticker.abort();
+        holder.join().unwrap();
+        assert_eq!(error["error_source"], "cache", "{error}");
+        assert_eq!(error["retryable"], true, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(ticked_while_contended >= 20, "runtime stalled");
+        let job = store.account_job("busy").unwrap().unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.progress["error"]["retryable"], true);
+    }
+
+    /// Takes the database write lock from another connection while the page is in flight.
+    struct LockingSource {
+        path: std::path::PathBuf,
+        lock: Mutex<Option<rusqlite::Connection>>,
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for LockingSource {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+            let external = rusqlite::Connection::open(&self.path).unwrap();
+            external.execute_batch("BEGIN IMMEDIATE").unwrap();
+            *self.lock.lock().unwrap() = Some(external);
+            Ok(vec![Message {
+                id: "500".into(),
+                channel_id: target.channel_id.clone(),
+                ..Default::default()
+            }])
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn busy_page_persistence_stops_the_round_without_advancing_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let store = Arc::new(Store::open(&path).unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channel = Channel {
+            id: "1".into(),
+            guild_id: Some("10".into()),
+            kind: 0,
+            ..Default::default()
+        };
+        store
+            .observe_account_targets("9", "g", &[channel], "2026-01-01")
+            .unwrap();
+        let before = store.account_targets("9").unwrap();
+        let state = SqliteAccountState {
+            cache: short_budgets(&store, std::time::Duration::from_millis(200)),
+        };
+        let source = LockingSource {
+            path,
+            lock: Mutex::new(None),
+        };
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let started = std::time::Instant::now();
+        let error = run_round(&state, &source, job, &AccountSyncOptions::default())
+            .await
+            .unwrap_err()
+            .payload();
+        assert_eq!(error["retryable"], true, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        source.lock.lock().unwrap().take();
+        let after = store.account_targets("9").unwrap();
+        assert_eq!(after[0].backfill_before, before[0].backfill_before);
+        assert_eq!(after[0].increment_after, before[0].increment_after);
+        assert_eq!(after[0].history_status, "unfetched");
+        assert!(store
+            .channel_messages("1", 10, None, None)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// One observed guild text channel `1` owned by account `9`.
+    fn seeded_store() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channel = Channel {
+            id: "1".into(),
+            guild_id: Some("10".into()),
+            kind: 0,
+            ..Default::default()
+        };
+        store
+            .observe_account_targets("9", "g", &[channel], "2026-01-01")
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn request_abandoned_at_the_deadline_keeps_the_target_due_without_a_failure() {
+        struct Hanging;
+        #[async_trait::async_trait]
+        impl AccountSource for Hanging {
+            async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+                std::future::pending().await
+            }
+        }
+        let store = seeded_store();
+        let before = store.account_targets("9").unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let report = run_round(
+            &state,
+            &Hanging,
+            job,
+            &AccountSyncOptions {
+                execution_timeout: Some(std::time::Duration::from_millis(200)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["status"], "paused");
+        assert_eq!(report["attempted"], 1);
+        assert_eq!(report["failures_total"], 0);
+        let after = &store.account_targets("9").unwrap()[0];
+        assert!(after.last_error.is_none(), "{:?}", after.last_error);
+        assert_eq!(after.next_check_at, before[0].next_check_at);
+    }
+
+    #[tokio::test]
+    async fn page_fetched_just_before_the_deadline_is_saved_and_advances_the_cursor() {
+        let store = seeded_store();
+        create_account_job(&store, "edge", "9").unwrap();
+        let budget = std::time::Duration::from_millis(800);
+        let started = tokio::time::Instant::now();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let contended = Arc::clone(&store);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            // Holding the in-memory store's only connection delays every cache
+            // call after the response until past the deadline.
+            let hold = (started + budget + std::time::Duration::from_millis(300))
+                .saturating_duration_since(tokio::time::Instant::now());
+            let (leased_tx, leased) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let lease = contended.lease_reader_for_test().unwrap();
+                leased_tx.send(()).unwrap();
+                std::thread::sleep(hold);
+                drop(lease);
+            });
+            leased.recv().unwrap();
+            tokio::time::sleep_until(started + budget - std::time::Duration::from_millis(150))
+                .await;
+            let body = r#"[{"id":"500","channel_id":"1","content":"edge","timestamp":"2026-10-07T08:30:00Z","author":{"id":"7"}}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            write.write_all(response.as_bytes()).await.unwrap();
+            write.flush().await.unwrap();
+            holder
+        });
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            1,
+        )
+        .unwrap();
+        let report = run_account_sync(
+            Arc::new(client),
+            JobCache::new(Arc::clone(&store)),
+            crate::account_jobs::AccountJobs::new().start("edge"),
+            "9".into(),
+            AccountSyncOptions {
+                refresh_inventory: false,
+                execution_timeout: Some(budget),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let holder = server.await.unwrap();
+        tokio::task::spawn_blocking(move || holder.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() > budget,
+            "the commit outlived the deadline"
+        );
+        assert_eq!(report["status"], "paused", "{report}");
+        assert_eq!(report["synced"], 1, "{report}");
+        let target = &store.account_targets("9").unwrap()[0];
+        assert_eq!(target.increment_after.as_deref(), Some("500"));
+        assert!(target.last_error.is_none(), "{:?}", target.last_error);
+        assert_eq!(
+            store.channel_messages("1", 10, None, None).unwrap().len(),
+            1
+        );
+        assert_eq!(store.account_job("edge").unwrap().unwrap().status, "paused");
+    }
+
+    #[tokio::test]
+    async fn settled_outcome_is_visible_while_the_terminal_record_waits_for_the_writer() {
+        use crate::account_jobs::{AccountJobs, LocalAccountJob};
+        for (hold_ms, settle_ms, durable) in [(1200, 5000, "paused"), (1200, 300, "pending")] {
+            let store = seeded_store();
+            create_account_job(&store, "held", "9").unwrap();
+            let (leased_tx, leased) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let holder = {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    let lease = store.lease_reader_for_test().unwrap();
+                    leased_tx.send(()).unwrap();
+                    let _ = released.recv_timeout(std::time::Duration::from_millis(hold_ms));
+                    drop(lease);
+                })
+            };
+            leased.recv().unwrap();
+            let jobs = AccountJobs::new();
+            let cache = JobCache::with_budgets(
+                Arc::clone(&store),
+                crate::job_cache::JobCacheBudgets {
+                    read: std::time::Duration::from_millis(100),
+                    write: std::time::Duration::from_millis(100),
+                    settle: std::time::Duration::from_millis(settle_ms),
+                },
+            );
+            let client = discord_api::DiscordClient::with_options(
+                discord_api::Token::new("SECRET-TOKEN").unwrap(),
+                discord_api::TokenKind::User,
+                "http://127.0.0.1:9".into(),
+                1,
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let worker = tokio::spawn(run_account_sync(
+                Arc::new(client),
+                cache,
+                jobs.start("held"),
+                "9".into(),
+                AccountSyncOptions {
+                    refresh_inventory: false,
+                    ..Default::default()
+                },
+            ));
+            let settled = loop {
+                if let Some(LocalAccountJob::Settled(progress)) = jobs.get("held") {
+                    break progress;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(1));
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            assert_eq!(settled["status"], "paused", "{settled}");
+            assert_eq!(settled["error"]["code"], "CACHE_BUSY", "{settled}");
+            assert!(
+                !holder.is_finished(),
+                "settled only after the writer was released"
+            );
+            let error = worker.await.unwrap().unwrap_err().payload();
+            assert_eq!(error["retryable"], true, "{error}");
+            let _ = release.send(());
+            holder.join().unwrap();
+            assert!(started.elapsed() < std::time::Duration::from_secs(4));
+            let job = store.account_job("held").unwrap().unwrap();
+            assert_eq!(job.status, durable);
+        }
     }
 }

@@ -3,20 +3,31 @@
 //! The cache is written lazily: only data that a client already asked for is
 //! stored. Nothing is crawled in the background.
 
+#[path = "access.rs"]
+mod access;
 #[path = "account.rs"]
 pub mod account;
+#[path = "cached_reads.rs"]
+pub mod cached_reads;
+#[path = "inbox_candidates.rs"]
+pub mod inbox_candidates;
 #[path = "member.rs"]
 pub mod member;
 #[path = "observations.rs"]
 pub mod observations;
 #[path = "outbox.rs"]
 pub mod outbox;
+#[path = "recent.rs"]
+pub mod recent;
 #[path = "snapshots.rs"]
 pub mod snapshots;
 #[path = "workflow.rs"]
 pub mod workflow;
 
-use std::{path::Path, sync::Mutex};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -27,10 +38,17 @@ use discord_api::types::{
 
 use crate::search::{self, SearchQuery};
 
+pub use access::AccessLimit;
+use access::{ReadGuard, Readers, Wait, WriteGuard};
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("cache is busy; retry the bounded read later")]
+    Busy,
+    #[error("cache query stopped at its deadline; retry with a narrower scope")]
+    DeadlineExceeded,
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
     #[error("search query error: {0}")]
     Search(String),
     #[error("cache data error: {0}")]
@@ -47,10 +65,30 @@ pub enum StoreError {
     },
 }
 
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        // A bounded writer's commit hook refuses commits once its limit is exceeded.
+        let refused_commit = matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
+        );
+        if refused_commit
+            || error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+        {
+            Self::DeadlineExceeded
+        } else {
+            Self::Sqlite(error)
+        }
+    }
+}
+
 impl StoreError {
     /// Stable cache error classification for callers deciding whether to retry.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Busy => "CACHE_BUSY",
+            Self::DeadlineExceeded => "CACHE_DEADLINE_EXCEEDED",
             Self::Schema(_) => "CACHE_SCHEMA_MISMATCH",
             Self::Migration { .. } => "CACHE_MIGRATION_FAILED",
             Self::Sqlite(error) => {
@@ -79,7 +117,10 @@ impl StoreError {
 
     /// Only transient lock contention is safe to retry automatically.
     pub fn retryable(&self) -> bool {
-        matches!(self.code(), "CACHE_BUSY" | "CACHE_SCHEMA_CHANGED")
+        matches!(
+            self.code(),
+            "CACHE_BUSY" | "CACHE_DEADLINE_EXCEEDED" | "CACHE_SCHEMA_CHANGED"
+        )
     }
 }
 
@@ -236,12 +277,26 @@ pub struct ChannelSyncRow {
 pub struct SyncStatusSummary {
     pub known_channels: u64,
     pub message_count: u64,
-    pub metadata_pending: u64,
     pub deletion_count: u64,
     pub synced: u64,
     pub unfetched: u64,
     pub metadata_fetched: u64,
     pub history_complete: u64,
+}
+
+/// Retained messages of a scope whose metadata still needs retrieval.
+///
+/// The check scans message JSON in bounded chunks under a time budget. When the
+/// budget runs out `truncated` is set and `pending` is a lower bound over the
+/// `messages_checked` messages scanned so far. Exhausting the handle's own
+/// limit is an error, not a truncated result.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PendingMetadataCheck {
+    pub pending: u64,
+    pub messages_checked: u64,
+    pub channels_checked: u64,
+    pub channels_total: u64,
+    pub truncated: bool,
 }
 
 /// Bounded retained read-state target IDs and the source membership used to select them.
@@ -278,9 +333,18 @@ pub struct SearchHit {
 }
 
 /// SQLite-backed cache.
+///
+/// File databases run in WAL mode with one writer connection and a small pool
+/// of read-only connections, so long reads and writes do not serialize behind
+/// each other. In-memory databases share their single connection.
 pub struct Store {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    readers: Arc<Readers>,
+    limit: AccessLimit,
 }
+
+/// Read-only connections opened beside the writer of a file database.
+const READERS: usize = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS guilds (
@@ -328,6 +392,12 @@ CREATE INDEX IF NOT EXISTS messages_author_idx
     ON messages (author_id);
 CREATE INDEX IF NOT EXISTS messages_timestamp_idx
     ON messages (timestamp);
+CREATE INDEX IF NOT EXISTS messages_recent_idx
+    ON messages (substr('00000000000000000000'||id,-20));
+CREATE INDEX IF NOT EXISTS messages_guild_recent_idx
+    ON messages (guild_id,substr('00000000000000000000'||id,-20));
+CREATE INDEX IF NOT EXISTS messages_channel_recent_idx
+    ON messages (channel_id,substr('00000000000000000000'||id,-20));
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
@@ -482,38 +552,125 @@ impl Store {
     /// Open (creating if needed) the cache database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        let conn = Connection::open(path)?;
-        Self::init(conn).map_err(|source| StoreError::Migration {
+        let migration_failed = |source| StoreError::Migration {
             database: path.display().to_string(),
             source: Box::new(source),
-        })
+        };
+        let mut conn = Connection::open(path)?;
+        crate::migration::migrate(&mut conn, SCHEMA).map_err(migration_failed)?;
+        let mode: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(StoreError::Schema(format!(
+                "cache database refused WAL journal mode (got {mode})"
+            )));
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Ok(Self::with_connections(conn, Readers::open(path, READERS)?))
     }
 
     /// In-memory database, used by tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory()?)
+        let mut conn = Connection::open_in_memory()?;
+        crate::migration::migrate(&mut conn, SCHEMA)?;
+        Ok(Self::with_connections(conn, Readers::none()))
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StoreError> {
-        crate::migration::migrate(&mut conn, SCHEMA)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+    fn with_connections(writer: Connection, readers: Readers) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(writer)),
+            readers: Arc::new(readers),
+            limit: AccessLimit::default(),
+        }
+    }
+
+    /// A handle to the same database whose cache work stops at `limit`.
+    ///
+    /// Reads through the handle are interrupted once the limit is exceeded and
+    /// waits for a busy connection give up with `CACHE_BUSY`; a write that has
+    /// started always completes. The handle owns no borrow of `self`, so it can
+    /// be moved onto a blocking thread.
+    pub fn bounded(&self, limit: AccessLimit) -> Store {
+        Self {
+            conn: Arc::clone(&self.conn),
+            readers: Arc::clone(&self.readers),
+            limit,
+        }
+    }
+
+    /// The limit applied to this handle's cache work.
+    pub fn limit(&self) -> &AccessLimit {
+        &self.limit
+    }
+
+    /// A connection for read-only queries, waiting up to this handle's limit.
+    pub(crate) fn reader(&self) -> Result<ReadGuard<'_>, StoreError> {
+        self.reader_within(&self.limit)
+    }
+
+    /// A read connection bounded by `limit` instead of this handle's limit.
+    pub(crate) fn reader_within(&self, limit: &AccessLimit) -> Result<ReadGuard<'_>, StoreError> {
+        ReadGuard::acquire(&self.readers, &self.conn, limit, Wait::UpToLimit)
+    }
+
+    /// Test support: lease one read connection until the returned guard drops.
+    #[cfg(feature = "test-support")]
+    pub fn lease_reader_for_test(&self) -> Result<impl Sized + '_, StoreError> {
+        self.reader()
+    }
+
+    /// A read connection only if one is idle right now, else `CACHE_BUSY`.
+    pub(crate) fn try_reader(&self) -> Result<ReadGuard<'_>, StoreError> {
+        ReadGuard::acquire(&self.readers, &self.conn, &self.limit, Wait::Never)
+    }
+
+    /// The writer connection, waiting up to this handle's limit.
+    pub(crate) fn writer(&self) -> Result<WriteGuard<'_>, StoreError> {
+        WriteGuard::acquire(&self.conn, &self.limit)
     }
 
     pub fn upsert_guild(&self, guild: &Guild) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        conn.execute(
-            "INSERT INTO guilds (id, name) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            params![guild.id, guild.name.clone().unwrap_or_default()],
-        )?;
-        Ok(())
+        upsert_guild_row(&*self.writer()?, guild)
+    }
+
+    /// Upsert `guilds` in one transaction, returning each guild's outcome.
+    ///
+    /// A guild rejected by a constraint is skipped and reported in its slot;
+    /// the others still commit. Any other failure, including a refused commit,
+    /// is returned as the outer error and nothing is saved.
+    pub fn upsert_guilds(
+        &self,
+        guilds: &[Guild],
+    ) -> Result<Vec<Result<(), StoreError>>, StoreError> {
+        let mut conn = self.writer()?;
+        let mut tx = conn.transaction()?;
+        let mut outcomes = Vec::with_capacity(guilds.len());
+        for guild in guilds {
+            let item = tx.savepoint()?;
+            match upsert_guild_row(&item, guild) {
+                Ok(()) => {
+                    item.commit()?;
+                    outcomes.push(Ok(()));
+                }
+                Err(StoreError::Sqlite(error))
+                    if error.sqlite_error_code()
+                        == Some(rusqlite::ErrorCode::ConstraintViolation)
+                        && !item.is_autocommit() =>
+                {
+                    item.finish()?;
+                    outcomes.push(Err(StoreError::Sqlite(error)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        tx.commit()?;
+        Ok(outcomes)
     }
 
     pub fn upsert_channel(&self, channel: &Channel) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        conn.execute(
+        let mut conn = self.writer()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO channels (id, guild_id, name, kind, parent_id, topic, last_message_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
@@ -533,12 +690,19 @@ impl Store {
                 channel.last_message_id,
             ],
         )?;
+        tx.execute(
+            "UPDATE messages SET guild_id=(SELECT guild_id FROM channels WHERE id=?1)
+             WHERE channel_id=?1 AND guild_id IS NULL
+               AND EXISTS(SELECT 1 FROM channels WHERE id=?1 AND guild_id IS NOT NULL)",
+            [&channel.id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Cache one role (id -> name) so role mentions can be resolved by name.
     pub fn upsert_role(&self, guild_id: Option<&str>, role: &Role) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         conn.execute(
             "INSERT INTO roles (id, guild_id, name) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET
@@ -551,7 +715,7 @@ impl Store {
 
     /// Resolve a role id to its cached name, if known.
     pub fn role_name(&self, role_id: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let name: Option<Option<String>> = conn
             .query_row(
                 "SELECT name FROM roles WHERE id = ?1",
@@ -563,7 +727,7 @@ impl Store {
     }
 
     pub fn upsert_user(&self, user: &User) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         conn.execute(
             "INSERT INTO users (id, username, global_name) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET
@@ -586,7 +750,7 @@ impl Store {
     /// Insert with an explicit fetch timestamp (used by tests and by the
     /// daemon's observed-at bookkeeping).
     pub fn insert_message_at(&self, message: &Message, fetched_at: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         persist_message(&tx, message, fetched_at)?;
         tx.commit()?;
@@ -601,7 +765,7 @@ impl Store {
     }
 
     pub fn guilds(&self) -> Result<Vec<GuildView>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare("SELECT id, name FROM guilds ORDER BY CAST(id AS INTEGER)")?;
         let rows = stmt
             .query_map([], |row| {
@@ -615,7 +779,7 @@ impl Store {
     }
 
     pub fn channels(&self, guild_id: &str) -> Result<Vec<ChannelView>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT id, guild_id, name, kind, parent_id, topic, last_message_id
              FROM channels WHERE guild_id = ?1
@@ -642,7 +806,7 @@ impl Store {
     }
 
     pub fn get_message(&self, message_id: &str) -> Result<Option<MessageRow>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let row = conn
             .query_row(
                 "SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.timestamp,
@@ -668,19 +832,8 @@ impl Store {
         before: Option<&str>,
         after: Option<&str>,
     ) -> Result<Vec<MessageRow>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.timestamp,
-                    m.edited_timestamp, m.content, u.username, u.global_name,
-                    m.message_json, m.fetched_at
-             FROM messages m
-             LEFT JOIN users u ON u.id = m.author_id
-             WHERE m.channel_id = ?1
-               AND (?2 IS NULL OR CAST(m.id AS INTEGER) < CAST(?2 AS INTEGER))
-               AND (?3 IS NULL OR CAST(m.id AS INTEGER) > CAST(?3 AS INTEGER))
-             ORDER BY CAST(m.id AS INTEGER) DESC
-             LIMIT ?4",
-        )?;
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare(&channel_page_sql(before.is_some(), after.is_some()))?;
         let rows = stmt
             .query_map(params![channel_id, before, after, limit], row_to_message)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -689,8 +842,8 @@ impl Store {
 
     /// Observe retained messages, guild association and coverage in one read transaction.
     pub fn channel_snapshot(&self, channel_id: &str) -> Result<ChannelSnapshot, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        let tx = conn.unchecked_transaction()?;
+        let conn = self.reader()?;
+        let tx: &Connection = &conn;
         let association = tx
             .query_row(
                 "SELECT guild_id,kind FROM channels WHERE id=?1",
@@ -729,7 +882,6 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        tx.commit()?;
         Ok(ChannelSnapshot {
             kind,
             guild,
@@ -740,25 +892,25 @@ impl Store {
 
     /// Full-text search over cached messages.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         search::search(&conn, query)
     }
 
     pub fn message_count(&self) -> Result<u64, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
         Ok(count.max(0) as u64)
     }
 
     /// Schema version of this verified cache database.
     pub fn schema_version(&self) -> Result<u32, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
 
     /// Number of retained messages whose metadata still needs retrieval.
     pub fn messages_requiring_refetch(&self) -> Result<u64, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare("SELECT message_json FROM messages")?;
         let mut rows = stmt.query([])?;
         let mut count = 0;
@@ -777,7 +929,7 @@ impl Store {
 
     /// Channel IDs known from retained messages, listings, or sync state.
     pub fn cached_channel_ids(&self, guild_id: Option<&str>) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT channel_id FROM (
                 SELECT id AS channel_id, guild_id FROM channels
@@ -820,7 +972,7 @@ impl Store {
 
     /// Resolve a cached channel's guild without implying current membership.
     pub fn channel_guild_id(&self, channel_id: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         Ok(conn
             .query_row(
                 "SELECT guild_id FROM channels WHERE id = ?1",
@@ -833,7 +985,7 @@ impl Store {
 
     /// Distinguish server membership evidence from known DMs and unknown channels.
     pub fn channel_guild(&self, channel_id: &str) -> Result<ChannelGuild, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let row = conn
             .query_row(
                 "SELECT guild_id, kind FROM channels WHERE id = ?1",
@@ -859,7 +1011,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let (from_id, to_id) = interval;
         let (observed_from, observed_to) = observed;
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         persist_page_coverage(
             &tx,
@@ -882,7 +1034,7 @@ impl Store {
         fetched_at: &str,
         backfill_complete: bool,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         for message in messages {
             if message.channel_id != channel {
@@ -928,7 +1080,7 @@ impl Store {
 
     /// Coverage ranges for a channel, ascending.
     pub fn coverage(&self, channel_id: &str) -> Result<Vec<CoverageRange>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT channel_id, from_id, to_id FROM coverage
              WHERE channel_id = ?1 ORDER BY CAST(from_id AS INTEGER)",
@@ -970,7 +1122,7 @@ impl Store {
         last_activity_at: Option<&str>,
         last_fetched_at: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         conn.execute(
             "INSERT INTO channel_sync
                 (channel_id, last_message_id, last_activity_at, last_fetched_at, metadata_fetched_at, backfill)
@@ -987,13 +1139,13 @@ impl Store {
 
     /// Record a history request attempt without modifying its successful checkpoint.
     pub fn record_body_fetch_attempt(&self, channel: &str, at: &str) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("INSERT INTO channel_sync(channel_id,body_fetch_attempted_at) VALUES(?1,?2) ON CONFLICT(channel_id) DO UPDATE SET body_fetch_attempted_at=excluded.body_fetch_attempted_at", params![channel, at])?;
+        self.writer()?.execute("INSERT INTO channel_sync(channel_id,body_fetch_attempted_at) VALUES(?1,?2) ON CONFLICT(channel_id) DO UPDATE SET body_fetch_attempted_at=excluded.body_fetch_attempted_at", params![channel, at])?;
         Ok(())
     }
 
     /// Record a successful history page without inventing a message cursor for an empty page.
     pub fn record_body_fetch_success(&self, channel: &str, at: &str) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("INSERT INTO channel_sync(channel_id,body_last_success_at,last_fetched_at) VALUES(?1,?2,?2) ON CONFLICT(channel_id) DO UPDATE SET body_last_success_at=excluded.body_last_success_at,last_fetched_at=excluded.last_fetched_at", params![channel, at])?;
+        self.writer()?.execute("INSERT INTO channel_sync(channel_id,body_last_success_at,last_fetched_at) VALUES(?1,?2,?2) ON CONFLICT(channel_id) DO UPDATE SET body_last_success_at=excluded.body_last_success_at,last_fetched_at=excluded.last_fetched_at", params![channel, at])?;
         Ok(())
     }
 
@@ -1004,7 +1156,7 @@ impl Store {
         channel_id: &str,
         fetched_at: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         conn.execute(
             "INSERT INTO channel_sync (channel_id, backfill, last_fetched_at)
              VALUES (?1, 'complete', ?2)
@@ -1018,7 +1170,7 @@ impl Store {
 
     /// The per-channel sync cursor row, if any.
     pub fn channel_sync(&self, channel_id: &str) -> Result<Option<ChannelSyncRow>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let row = conn
             .query_row(
                 "SELECT channel_id, last_synced_message_id, oldest_synced_message_id,
@@ -1062,8 +1214,8 @@ impl Store {
         after: Option<&str>,
         limit: i64,
     ) -> Result<ReadStateTargetPage, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        let tx = conn.unchecked_transaction()?;
+        let conn = self.reader()?;
+        let tx: &Connection = &conn;
         let membership = format!("{SYNC_STATUS_TARGETS}, ledger AS (
             SELECT channel_id FROM account_targets
             WHERE account_user_id=?3 AND (?1 IS NULL OR guild_id=?1) AND (?2 IS NULL OR channel_id=?2)
@@ -1096,7 +1248,6 @@ impl Store {
                 .collect::<Result<Vec<String>, _>>()?;
             ids
         };
-        tx.commit()?;
         let target_basis = match (guild.is_some() || channel.is_some(), ledger_count > 0) {
             (true, true) => "account_ledger",
             (true, false) => "cached_channels",
@@ -1117,48 +1268,33 @@ impl Store {
         guild: Option<&str>,
         channel: Option<&str>,
     ) -> Result<SyncStatusSummary, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        let sql = format!("{SYNC_STATUS_TARGETS}
-            SELECT
-                (SELECT COUNT(*) FROM scoped),
-                (SELECT COUNT(*) FROM messages m JOIN scoped t ON t.channel_id=m.channel_id),
-                (SELECT COUNT(*) FROM messages m JOIN scoped t ON t.channel_id=m.channel_id
-                    WHERE CASE WHEN json_valid(m.message_json) THEN
-                        COALESCE(json_extract(m.message_json,'$.metadata_state'),'requires_refetch')!='available'
-                    ELSE 1 END),
-                (SELECT COUNT(*) FROM deleted_messages d JOIN scoped t ON t.channel_id=d.channel_id),
-                (SELECT COUNT(*) FROM scoped t JOIN channel_sync s ON s.channel_id=t.channel_id WHERE s.body_last_success_at IS NOT NULL),
-                (SELECT COUNT(*) FROM scoped t JOIN channel_sync s ON s.channel_id=t.channel_id WHERE s.metadata_fetched_at IS NOT NULL),
-                (SELECT COUNT(*) FROM scoped t JOIN channel_sync s ON s.channel_id=t.channel_id WHERE s.body_last_success_at IS NOT NULL AND s.backfill='complete')");
-        let (
-            known_channels,
-            message_count,
-            metadata_pending,
-            deletion_count,
-            synced,
-            metadata_fetched,
-            history_complete,
-        ) = conn.query_row(&sql, params![guild, channel], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })?;
-        Ok(SyncStatusSummary {
-            known_channels: known_channels as u64,
-            message_count: message_count as u64,
-            metadata_pending: metadata_pending as u64,
-            deletion_count: deletion_count as u64,
-            synced: synced as u64,
-            unfetched: (known_channels - synced) as u64,
-            metadata_fetched: metadata_fetched as u64,
-            history_complete: history_complete as u64,
-        })
+        sync_status_counts(&*self.reader()?, guild, channel)
+    }
+
+    /// Scoped totals and the bounded pending-metadata check, read from one snapshot.
+    pub fn sync_status_snapshot(
+        &self,
+        guild: Option<&str>,
+        channel: Option<&str>,
+        metadata_budget: std::time::Duration,
+    ) -> Result<(SyncStatusSummary, PendingMetadataCheck), StoreError> {
+        let deadline = std::time::Instant::now() + metadata_budget;
+        let conn = self.reader()?;
+        Ok((
+            sync_status_counts(&conn, guild, channel)?,
+            pending_metadata(&conn, guild, channel, deadline)?,
+        ))
+    }
+
+    /// Count scoped messages requiring metadata refetch, stopping after `budget`.
+    pub fn pending_metadata_check(
+        &self,
+        guild: Option<&str>,
+        channel: Option<&str>,
+        budget: std::time::Duration,
+    ) -> Result<PendingMetadataCheck, StoreError> {
+        let deadline = std::time::Instant::now() + budget;
+        pending_metadata(&*self.reader()?, guild, channel, deadline)
     }
 
     /// Return at most one lookahead row beyond a bounded page in ascending channel-ID order.
@@ -1169,7 +1305,7 @@ impl Store {
         after_channel_id: Option<&str>,
         limit: u32,
     ) -> Result<Vec<ChannelSyncRow>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let sql = format!("{SYNC_STATUS_TARGETS}, page AS (
                 SELECT channel_id FROM scoped WHERE (?3 IS NULL OR channel_id>?3)
                 ORDER BY channel_id LIMIT ?4
@@ -1192,7 +1328,7 @@ impl Store {
 
     /// All per-channel sync rows (for `get_sync_status`).
     pub fn channel_sync_all(&self, limit: u32) -> Result<Vec<ChannelSyncRow>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT channel_id, last_synced_message_id, oldest_synced_message_id,
                     last_message_id, last_activity_at, last_fetched_at, backfill,
@@ -1224,7 +1360,7 @@ impl Store {
         cursor: Option<(&str, &str)>,
         limit: u32,
     ) -> Result<Vec<(String, Option<String>)>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT c.id, c.last_message_id
              FROM channels c
@@ -1254,7 +1390,7 @@ impl Store {
         channel_id: &str,
         observed_at: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO deleted_messages (id, channel_id, observed_at) VALUES (?1, ?2, ?3)
@@ -1277,7 +1413,7 @@ impl Store {
         after_id: Option<&str>,
         limit: u32,
     ) -> Result<Vec<(String, String)>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT id, observed_at FROM deleted_messages
              WHERE channel_id = ?1
@@ -1301,7 +1437,7 @@ impl Store {
         from_id: &str,
         to_id: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "DELETE FROM messages_fts WHERE message_id IN (
@@ -1326,7 +1462,7 @@ impl Store {
 
     /// Persist a named search cursor and return its handle.
     pub fn create_search_cursor(&self, query: &str, offset: u32) -> Result<i64, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.writer()?;
         conn.execute(
             "INSERT INTO search_cursors (query, offset_value, created_at) VALUES (?1, ?2, ?3)",
             params![query, offset, now_iso()],
@@ -1336,7 +1472,7 @@ impl Store {
 
     /// Look up a search cursor's offset, if it exists.
     pub fn search_cursor(&self, id: i64) -> Result<Option<u32>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let offset: Option<i64> = conn
             .query_row(
                 "SELECT offset_value FROM search_cursors WHERE id = ?1",
@@ -1346,6 +1482,101 @@ impl Store {
             .optional()?;
         Ok(offset.map(|v| v.max(0) as u32))
     }
+}
+
+fn sync_status_counts(
+    conn: &Connection,
+    guild: Option<&str>,
+    channel: Option<&str>,
+) -> Result<SyncStatusSummary, StoreError> {
+    let sql = format!("{SYNC_STATUS_TARGETS}
+        SELECT
+            (SELECT COUNT(*) FROM scoped),
+            (SELECT COUNT(*) FROM messages m JOIN scoped t ON t.channel_id=m.channel_id),
+            (SELECT COUNT(*) FROM deleted_messages d JOIN scoped t ON t.channel_id=d.channel_id),
+            (SELECT COUNT(*) FROM scoped t JOIN channel_sync s ON s.channel_id=t.channel_id WHERE s.body_last_success_at IS NOT NULL),
+            (SELECT COUNT(*) FROM scoped t JOIN channel_sync s ON s.channel_id=t.channel_id WHERE s.metadata_fetched_at IS NOT NULL),
+            (SELECT COUNT(*) FROM scoped t JOIN channel_sync s ON s.channel_id=t.channel_id WHERE s.body_last_success_at IS NOT NULL AND s.backfill='complete')");
+    let (known_channels, message_count, deletion_count, synced, metadata_fetched, history_complete) =
+        conn.query_row(&sql, params![guild, channel], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+    Ok(SyncStatusSummary {
+        known_channels: known_channels as u64,
+        message_count: message_count as u64,
+        deletion_count: deletion_count as u64,
+        synced: synced as u64,
+        unfetched: (known_channels - synced) as u64,
+        metadata_fetched: metadata_fetched as u64,
+        history_complete: history_complete as u64,
+    })
+}
+
+/// Pending-metadata count over 5,000-message keyset chunks; once `deadline`
+/// passes between chunks the result is a truncated lower bound.
+fn pending_metadata(
+    conn: &Connection,
+    guild: Option<&str>,
+    channel: Option<&str>,
+    deadline: std::time::Instant,
+) -> Result<PendingMetadataCheck, StoreError> {
+    const CHUNK: i64 = 5_000;
+    let mut result = PendingMetadataCheck {
+        pending: 0,
+        messages_checked: 0,
+        channels_checked: 0,
+        channels_total: 0,
+        truncated: true,
+    };
+    let channels = conn
+        .prepare(&format!(
+            "{SYNC_STATUS_TARGETS} SELECT channel_id FROM scoped ORDER BY channel_id"
+        ))?
+        .query_map(params![guild, channel], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    result.channels_total = channels.len() as u64;
+    let mut chunk = conn.prepare(
+        "WITH chunk AS (
+            SELECT CAST(m.id AS INTEGER) AS k, m.rowid AS r,
+                CASE WHEN json_valid(m.message_json) THEN
+                    COALESCE(json_extract(m.message_json,'$.metadata_state'),'requires_refetch')!='available'
+                ELSE 1 END AS pending
+            FROM messages m INDEXED BY messages_channel_idx
+            WHERE m.channel_id=?1 AND CAST(m.id AS INTEGER)>=?2
+              AND (CAST(m.id AS INTEGER), m.rowid) > (?2, ?3)
+            ORDER BY CAST(m.id AS INTEGER), m.rowid LIMIT ?4
+        ), last AS (SELECT k, r FROM chunk ORDER BY k DESC, r DESC LIMIT 1)
+        SELECT (SELECT COUNT(*) FROM chunk), (SELECT COALESCE(SUM(pending),0) FROM chunk),
+            (SELECT k FROM last), (SELECT r FROM last)",
+    )?;
+    for channel_id in &channels {
+        let mut after = (i64::MIN, i64::MIN);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Ok(result);
+            }
+            let (rows, pending, key, rowid): (i64, i64, Option<i64>, Option<i64>) = chunk
+                .query_row(params![channel_id, after.0, after.1, CHUNK], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+            result.messages_checked += rows as u64;
+            result.pending += pending as u64;
+            match (key, rowid) {
+                (Some(key), Some(rowid)) if rows == CHUNK => after = (key, rowid),
+                _ => break,
+            }
+        }
+        result.channels_checked += 1;
+    }
+    result.truncated = false;
+    Ok(result)
 }
 
 pub(crate) fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
@@ -1365,6 +1596,15 @@ pub(crate) fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messag
         message_json: row.get(9)?,
         fetched_at: row.get(10)?,
     })
+}
+
+fn upsert_guild_row(conn: &Connection, guild: &Guild) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO guilds (id, name) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        params![guild.id, guild.name.clone().unwrap_or_default()],
+    )?;
+    Ok(())
 }
 
 fn persist_message(
@@ -1441,6 +1681,28 @@ fn persist_message(
     Ok(())
 }
 /// Merge overlapping or adjacent coverage ranges for one channel.
+/// One channel page newest first; each present bound is a direct range condition
+/// on `messages_channel_idx`, so deep pages seek instead of scanning the channel.
+/// Absent bounds leave `?2`/`?3` unreferenced, which SQLite still accepts as bindings.
+fn channel_page_sql(before: bool, after: bool) -> String {
+    let mut sql = String::from(
+        "SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.timestamp,
+                m.edited_timestamp, m.content, u.username, u.global_name,
+                m.message_json, m.fetched_at
+         FROM messages m
+         LEFT JOIN users u ON u.id = m.author_id
+         WHERE m.channel_id = ?1",
+    );
+    if before {
+        sql.push_str(" AND CAST(m.id AS INTEGER) < CAST(?2 AS INTEGER)");
+    }
+    if after {
+        sql.push_str(" AND CAST(m.id AS INTEGER) > CAST(?3 AS INTEGER)");
+    }
+    sql.push_str(" ORDER BY CAST(m.id AS INTEGER) DESC LIMIT ?4");
+    sql
+}
+
 fn merge_coverage(conn: &rusqlite::Connection, channel_id: &str) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
         "SELECT from_id, to_id FROM coverage
@@ -1617,6 +1879,79 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use discord_api::types::MessageReference;
+
+    fn named_guild(id: &str, name: &str) -> Guild {
+        serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap()
+    }
+
+    fn guild_names(store: &Store) -> Vec<(String, String)> {
+        store
+            .guilds()
+            .unwrap()
+            .into_iter()
+            .map(|guild| (guild.id, guild.name))
+            .collect()
+    }
+
+    #[test]
+    fn guild_batch_skips_rows_rejected_by_constraints_and_commits_the_rest() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_guild BEFORE INSERT ON guilds WHEN NEW.id = '2' \
+                 BEGIN SELECT RAISE(ABORT, 'rejected'); END;
+                 CREATE TRIGGER fail_guild AFTER INSERT ON guilds WHEN NEW.id = '3' \
+                 BEGIN SELECT RAISE(FAIL, 'rejected'); END;",
+            )
+            .unwrap();
+        let guilds = ["1", "2", "3", "4"].map(|id| named_guild(id, "g"));
+        let outcomes = store.upsert_guilds(&guilds).unwrap();
+        let saved: Vec<bool> = outcomes.iter().map(Result::is_ok).collect();
+        assert_eq!(saved, [true, false, false, true]);
+        assert_eq!(
+            guild_names(&store),
+            [("1".into(), "g".into()), ("4".into(), "g".into())]
+        );
+    }
+
+    #[test]
+    fn guild_batch_saves_nothing_when_a_row_fails_for_another_reason() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_guild(&named_guild("1", "old")).unwrap();
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER overflow_guild BEFORE INSERT ON guilds WHEN NEW.id = '3' \
+                 BEGIN SELECT abs(-9223372036854775808); END;",
+            )
+            .unwrap();
+        let guilds = [
+            named_guild("1", "new"),
+            named_guild("2", "g"),
+            named_guild("3", "g"),
+        ];
+        assert!(store.upsert_guilds(&guilds).is_err());
+        assert_eq!(guild_names(&store), [("1".into(), "old".into())]);
+    }
+
+    #[test]
+    fn guild_batch_saves_nothing_when_a_row_rolls_back_the_transaction() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER rollback_guild BEFORE INSERT ON guilds WHEN NEW.id = '2' \
+                 BEGIN SELECT RAISE(ROLLBACK, 'rejected'); END;",
+            )
+            .unwrap();
+        let guilds = ["1", "2", "3"].map(|id| named_guild(id, "g"));
+        assert!(store.upsert_guilds(&guilds).is_err());
+        assert!(guild_names(&store).is_empty());
+    }
 
     #[test]
     fn role_name_accepts_existing_null_name_without_hiding_invalid_types() {
@@ -1812,6 +2147,72 @@ mod tests {
     }
 
     #[test]
+    fn metadata_check_counts_large_channels_across_chunks() {
+        let store = Store::open_in_memory().unwrap();
+        store.conn.lock().unwrap().execute_batch(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<12000)
+             INSERT INTO messages(id,channel_id,timestamp,content,message_json)
+                 SELECT CASE WHEN n%1000=0 THEN 'x'||n ELSE n END,'10','2026-01-01','a',
+                     CASE WHEN n%3=0 THEN NULL ELSE '{\"metadata_state\":\"available\"}' END FROM ids;"
+        ).unwrap();
+        let check = store
+            .pending_metadata_check(None, None, std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(check.messages_checked, 12000);
+        assert_eq!(check.pending, 4000);
+        assert!(!check.truncated);
+    }
+
+    #[test]
+    fn metadata_check_pages_through_ids_sharing_one_integer_key() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(id,channel_id,timestamp,content,message_json)
+                 VALUES('5','10','2026-01-01','a',NULL);
+             WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<6000)
+             INSERT INTO messages(id,channel_id,timestamp,content,message_json)
+                 SELECT '9999999999999999999'||n,'10','2026-01-01','a',NULL FROM ids;",
+            )
+            .unwrap();
+        let check = store
+            .pending_metadata_check(None, None, std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!((check.messages_checked, check.pending), (6001, 6001));
+        assert!(!check.truncated);
+    }
+
+    #[test]
+    fn an_exhausted_metadata_budget_reports_a_truncated_lower_bound() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(id,channel_id,timestamp,content,message_json)
+                 VALUES('1','10','2026-01-01','a',NULL),('2','20','2026-01-01','b',NULL);",
+            )
+            .unwrap();
+        let check = store
+            .pending_metadata_check(None, None, std::time::Duration::ZERO)
+            .unwrap();
+        assert!(check.truncated);
+        assert_eq!((check.pending, check.channels_checked), (0, 0));
+        let expired = store.bounded(AccessLimit::until(std::time::Instant::now()));
+        assert_eq!(
+            expired
+                .pending_metadata_check(None, None, std::time::Duration::from_secs(30))
+                .unwrap_err()
+                .code(),
+            "CACHE_DEADLINE_EXCEEDED"
+        );
+    }
+
+    #[test]
     fn sync_status_scopes_and_pages_include_message_only_and_sync_only_targets() {
         let store = Store::open_in_memory().unwrap();
         store.conn.lock().unwrap().execute_batch(
@@ -1824,8 +2225,20 @@ mod tests {
         let summary = store.sync_status_summary(Some("g"), None).unwrap();
         assert_eq!(summary.known_channels, 2);
         assert_eq!(summary.message_count, 2);
-        assert_eq!(summary.metadata_pending, 2);
         assert_eq!(summary.deletion_count, 1);
+        let check = store
+            .pending_metadata_check(Some("g"), None, std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(
+            check,
+            PendingMetadataCheck {
+                pending: 2,
+                messages_checked: 2,
+                channels_checked: 2,
+                channels_total: 2,
+                truncated: false
+            }
+        );
         assert_eq!((summary.synced, summary.unfetched), (1, 1));
         assert_eq!(
             store
@@ -1940,7 +2353,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
@@ -1972,7 +2385,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, backup_path TEXT); INSERT INTO schema_migrations VALUES(2,'2026-01-01',NULL); PRAGMA user_version=2; INSERT INTO coverage VALUES('200','1','9');").unwrap();
         drop(conn);
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         assert_eq!(store.coverage("200").unwrap()[0].to_id, "9");
         let conn = store.conn.lock().unwrap();
         for table in [
@@ -2276,6 +2689,59 @@ mod tests {
             .unwrap();
         let ids2: Vec<_> = page2.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids2, ["5", "4", "3", "2"]);
+    }
+
+    #[test]
+    fn channel_page_bounds_range_seek_the_snowflake_index() {
+        let store = Store::open_in_memory().unwrap();
+        for id in 1..=500 {
+            let id = id.to_string();
+            store
+                .insert_message(&message(&id, "200", "1", "deep page"))
+                .unwrap();
+            store
+                .insert_message(&message(&format!("9{id}"), "300", "1", "other"))
+                .unwrap();
+        }
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("ANALYZE").unwrap();
+        for (before, after, range) in [
+            (true, false, "<?"),
+            (false, true, ">?"),
+            (true, true, ">? AND"),
+        ] {
+            let sql = channel_page_sql(before, after);
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = statement.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                plan.iter().any(|row| row.starts_with("SEARCH m")
+                    && row.contains("messages_channel_idx")
+                    && row.contains(range)),
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|row| row.starts_with("SCAN m") || row.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+        drop(conn);
+        let deep = store.channel_messages("200", 3, Some("20"), None).unwrap();
+        let ids: Vec<_> = deep.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["19", "18", "17"]);
+        let window = store
+            .channel_messages("200", 10, Some("20"), Some("17"))
+            .unwrap();
+        let ids: Vec<_> = window.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["19", "18"]);
+        let newer = store.channel_messages("200", 2, None, Some("400")).unwrap();
+        let ids: Vec<_> = newer.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["500", "499"]);
     }
 
     #[test]

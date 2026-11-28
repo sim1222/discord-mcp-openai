@@ -37,10 +37,10 @@ Secure MCP Tunnel → ChatGPT
 | 任意 URL なし | URL は `API_BASE + DiscordRequest::path()` からのみ生成。識別子は snowflake (数字) 検証でパストラバーソルを遮断 |
 | credential 分離 | Discord token は `discord-reader-daemon` のみが読む。`discord-mcp` / `tunnel-client` には mount しない |
 | credential 漏洩防止 | `Token` 型は `Debug`/`Display`/`Serialize` を `[REDACTED]` に。ログ・RPC・エラー文言に credential を一切出さない (テストで担保) |
-| 書き込み tool なし | MCP tool は Discord read-only 29 個 (ローカル状態記録を含む)。tool 名に write 動詞が含まれないことをテストで検証 |
+| 書き込み tool なし | MCP tool は Discord read-only 35 個 (ローカル状態記録を含む)。tool 名に write 動詞が含まれないことをテストで検証 |
 | 任意 SQL / 任意 FS なし | MCP tool は RPC メソッドのみ経由。SQL も固定ステートメント |
 | ネットワーク分離 | `discord-mcp` は internal network のみ → Internet / Discord / OpenAI に到達不能。`discord-reader` は Discord API、`tunnel-client` は api.openai.com への outbound のみ |
-| rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)、`X-RateLimit-*` と `Retry-After` を尊重。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
+| rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)。bucket は route template + major parameter (channel / guild ID) 単位で、`X-RateLimit-*`・`Retry-After`・429 本文の `retry_after` / `global` を尊重し、global 429 は全リクエストを止める。待機中は permit を保持しない。background 要求は最後の 1 permit を使えず、interactive 要求は 10 秒超の待機を即座に `rate_limited` (`retry_after_ms` 付き) で返す。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
 
 ### リスクについて (重要)
 
@@ -239,7 +239,8 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 `patch_inbox_state` はrevision付き部分更新、`notification_outbox` は永続dedup・claim・配送結果の記録を提供します。
 どちらもDiscordへの送信を行いません。
 取得対象を証明できない間はアカウント全体の complete は false です。
-`list_mentions` のページは永続スナップショットで固定されます。
+`list_mentions` のページは永続スナップショットで固定されます。スナップショットは走査開始時の除外設定の件数を記録し、
+その後に除外が追加されると古い `next_cursor` は `invalid_params` になります。
 `record_inbox_state` は通知・保留・対応・完了の明示的なローカル確認を、Discord既読と
 独立して記録します。Discordへの通知送信やACKは行いません。
 
@@ -259,23 +260,24 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 | `start_account_sync` | `max_targets=50`, `page_size=100`, `refresh_inventory=true` | 未確認優先の公平な永続同期ラウンド |
 | `cancel_sync` | `job_id` | ローカル同期取消 |
 | `record_inbox_state` | `channel_id`, `message_id`, 通知・対応・完了の確認情報 | 既読と独立したローカル記録 |
-| `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}]}` |
+| `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}],"cache_write":{...}}`。保存は1トランザクションで、`cache_write` は `ok` / `partial` (`saved`・`failed` 件数付き) / `failed` (保存を確認できない。commit 済みの場合もあり再実行は安全) |
 | `list_channels` | `guild_id` | チャンネル列挙 (活動ID・ID由来の時刻・取得時刻・情報源を含む) |
-| `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id) |
+| `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id)。一時障害時は最後に観測した一覧を `source:"cache"` で返す |
 | `list_changed_channels` | `guild_id?`, `limit=50`, `cursor?` | 保存済み活動IDと同期カーソルの比較 (未同期・活動更新、HTTPなし) |
-| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得 |
-| `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング |
-| `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着) |
-| `get_message` | `channel_id`, `message_id` | メッセージ 1 件 (返信先を可能な限り解決して内包) |
-| `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話 |
+| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。保存に失敗しても live のページを返し `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
+| `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング。保存失敗は `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
+| `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着)。保存失敗は `cache_write`、保存済み範囲を読めない場合は `coverage.error` で報告し live のページは返す。一時障害時はキャッシュ (`stale:true`、`next_after_message_id` は入力IDのまま、キャッシュ閲覧は `cache_next_after_message_id`) |
+| `get_message` | `channel_id`, `message_id` | メッセージ 1 件 (返信先をキャッシュ優先で解決して内包)。一時障害時は同一チャンネルのキャッシュ |
+| `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話。中心と前後ページの保存結果を `cache_write` で集計。一時障害時はキャッシュ |
 | `get_message_raw` | `channel_id`, `message_id` | 元 API レスポンスの原文 + 正規化結果 (空本文調査用) |
 | `get_attachment` | `channel_id`, `message_id` | 添付ファイルのメタデータと取得 URL |
 | `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント |
-| `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別) |
-| `list_replies` | 同上 | 自分への返信の一覧 |
-| `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象) |
-| `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定) |
-| `read_thread` | `thread_id`, `limit=100` | スレッド読み取り |
+| `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別)。除外対象はSQLで走査前 (LIMIT前) に除かれる。1リクエスト全体に60秒の絶対期限 (RPC期限80秒より手前) があり、ID解決・`refresh`・走査・カバレッジ・エンリッチ・スナップショット保存が共有する。`refresh=true` は合計20秒まで (期限が近ければ短縮)、未試行チャンネルは `refresh_budget_exhausted` として記録。走査15秒・エンリッチは走査開始から20秒まで、キャッシュが混雑していても期限前に部分結果を返す (`time_budget` / `coverage_time_budget` / `enriched=false`)。スナップショットを期限内に保存できない場合は1ページ目のみ `snapshot_unavailable:true`、`has_more:false`、`next_cursor:null` で返す。切断されたリクエストはスナップショットを書かない。スナップショット最大2 MiB (超過分は古いヒットから落とし `response_truncated` で報告) |
+| `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、除外対象を除いた最大200候補走査 (除外行込みで1ページ最大250,000索引エントリ)、本文プレビュー、JSON最大12 KiB。2秒で SQL を中断して読み取り接続を返し `RECENT_MENTIONS_TIMEOUT`、空き接続がなければ即 `CACHE_BUSY`。MCP待機最大3秒 |
+| `list_replies` | 同上 | 自分への返信の一覧。キャッシュ済み返信先の作者で証明した場合は `classification_evidence.reply_target_author_source="cached_target_row"` (`reply_to.referenced` は観測どおり null のまま) |
+| `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象)。`coverage` を読めない場合は `coverage.error`。`refresh` で取得したページの保存結果は `cache_write` (refresh なしは `null`)、保存失敗でも既存キャッシュを検索 |
+| `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定)。ヒットの保存結果は `cache_write` |
+| `read_thread` | `thread_id`, `limit=100` | スレッド読み取り。スレッド情報とメッセージページの保存結果を `cache_write` で集計 (`partial` は `saved`/`failed` 件数付き)。保存に失敗しても live の結果を返す |
 | `list_threads` | `channel_id`, `guild_id?`, `filter?` (active/archived/all), `limit=50`, `cursor?` | 親チャンネルのスレッド検索 (実効上限25件、joined・guild単独は未対応) |
 | `get_member` | `guild_id`, `user_id?` | サーバー内の自分の member / roles |
 | `get_sync_status` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | キャッシュの集計。詳細は対象指定・ページング |
@@ -320,7 +322,12 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 - `reply_to` は非返信なら `null`。返信なら `status` で参照先の状態を返す:
   `resolved` (本文を内包) / `deleted` (削除の明示的な観測) /
   `forbidden` / `bot_only` / `not_observed` (取得ページに対象なし) /
-  `unavailable` (その他の取得失敗) / `unknown` (未取得)。
+  `unavailable` (その他の取得失敗) / `resolution_budget_exhausted` (呼び出し単位の
+  返信先解決予算 (ポリシー確認・キャッシュ参照・Discord 取得を合わせて合計5秒、
+  取得は最大5件) を超えたため未取得) / `unknown` (未取得)。
+  返信先はまずローカルキャッシュ (同一チャンネルの完全な行) から解決し、無い場合だけ
+  Discord に問い合わせます。キャッシュ fallback の応答ではキャッシュのみで解決します。
+  返信先の解決が予算切れでもメッセージ本体は常に返ります。
 - `mentions` / `mention_roles` / `mention_everyone` は API のまま。ロール名の
   解決は `get_member` や `list_mentions` の `matched_role_ids` を使う。
 - `metadata_state="requires_refetch"` は旧行等の情報不足です。空のmentionsや
@@ -421,8 +428,12 @@ SQLiteスキーマ不整合は `CACHE_SCHEMA_MISMATCH` / RPC `-32004` /
 `start_sync` の `job_id` を `get_sync_progress` に渡し、`attempted` /
 `refetched` / `remaining` / `remaining_channels` / `failures` /
 `next_refetch_before` を確認します。
-`paused` は上限に達して未処理が残る状態、`done_with_gaps` は取得不能等が
-残る状態です。`failed` のキャッシュエラーは先に原因を解消してください。
+`paused` は上限に達して未処理が残る状態、またはキャッシュの一時的な失敗
+（`CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`、`retryable: true`）で中断した状態、
+`done_with_gaps` は取得不能等が残る状態です。一時的な失敗で中断した場合、
+保存に失敗した行のカーソルは進まないため、返された `next_refetch_before` で
+続行するとその行から再試行します。`failed`（再試行不可のキャッシュエラー）は
+先に原因を解消してください。
 続きを取得する際は、同じ対象で `next_refetch_before` のマップを
 `start_sync.refetch_before` にそのまま渡します。各チャンネルの値は最後に
 試行したメッセージIDで、それより古い未取得行を取得します。失敗した新しい
@@ -630,7 +641,102 @@ MCPでは `isError=true` の結果内に、`error_source` / `code` / `operation`
 - HTTP リクエストヘッダ一式
 - DM 本文の不必要に多いダンプ (取得したメッセージをログに流さない)
 
-`RUST_LOG` でレベル調整できます (例: `RUST_LOG=debug`)。
+`RUST_LOG` でレベル調整できます (例: `RUST_LOG=debug`)。既定は `info` です。
+ただし次のクレートは `RUST_LOG` に関係なく `warn` 以上に固定します。
+`RUST_LOG` とは別のフィルタで上限をかけているため、`RUST_LOG=trace` や
+`tungstenite::protocol=trace` のようなモジュール単位の指定、span フィルタでも
+解除できません。
+
+| プロセス | 固定するクレート | 理由 |
+|---|---|---|
+| daemon | `tungstenite` / `tokio_tungstenite` | trace で Gateway フレームを出力し、Identify には token が含まれる |
+| daemon | `hyper` / `hyper_util` / `h2` / `reqwest` | debug/trace でヘッダや本文を出しうる |
+| MCP | `rmcp` | debug/info イベントにツール引数・結果が含まれる |
+| MCP | `hyper` / `hyper_util` / `h2` | debug/trace で受信ヘッダを出しうる |
+
+加えて、Discord への `Authorization` ヘッダ値は sensitive 指定にしてあり、HTTP 層の
+Debug 出力でも伏せられます。
+ANSI カラーは標準出力が端末のときだけ有効になり、`docker compose logs` や
+journald には制御文字が混ざりません。
+
+### 起動・停止
+
+- 起動時に設定の要約を 1 行出します。daemon は version / token 種別 (`User`/`Bot`) /
+  credential の取得元 (`token-file` / `systemd-credential` / `environment`) /
+  Discord 同時リクエスト数 / DB パス / socket パス / RPC deadline、
+  MCP は version / listen / socket / allowed hosts 数 / daemon 呼び出しタイムアウトです。
+  token の値は出しません (テストで担保)。
+- 停止時は理由 (`SIGTERM` / `SIGINT` / `rpc server stopped`) を出します。MCP は
+  シグナル受信後 5 秒の猶予を置いてから残りの MCP セッションを閉じます。
+
+### RPC ごとのログ
+
+daemon は RPC が終わるたびに 1 行 (`rpc completed`) を出します。
+
+| フィールド | 内容 |
+|---|---|
+| `method` | 既知のメソッド名。未知のメソッドは `unknown`、`id` なし通知は `notification`、解釈できない行は `invalid_request` |
+| `elapsed_ms` | dispatch にかかった時間 |
+| `outcome` | `ok` / `error` (通知は `completed`) |
+| `rpc_code` / `error_code` | JSON-RPC の `error.code` と `error.data.error.code` |
+
+レベルは通常 `INFO`、10 秒超またはタイムアウト系エラー (`DAEMON_DEADLINE_EXCEEDED`、
+`*TIMEOUT*`) は `WARN`、`ping` (healthcheck) は `DEBUG` です。
+パラメータ・エラーメッセージ・応答本文は出しません。
+
+MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出します。`outcome` は
+`ok` / `remote_error` / `timeout` / `unavailable` / `protocol_error` で、呼び出し側が
+待つのをやめた場合 (例: `list_recent_mentions` の 3 秒上限) は `abandoned` (`WARN`) です。
+
+### account sync のログ
+
+`start_account_sync` のジョブは scoped sync と同様に経過をログに出します。
+出すのは job ID・件数・状態・経過時間だけで、channel / guild / user ID や名前、
+本文は出しません。
+
+| メッセージ | レベル | 主なフィールド |
+|---|---|---|
+| `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` |
+| `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` / `cycle_complete` |
+| `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
+| `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
+| `account sync finished` / `paused` / `cancelled` | `INFO` | `status` / `elapsed_ms` / `attempted` / `synced` / `failed`。時間予算切れ (`code=budget_timeout`) は `paused` |
+| `account sync failed` | `WARN` | `status=failed` / `elapsed_ms` / `code` |
+
+### タイムアウトとキャンセル
+
+時間上限は内側ほど短くしてあり、上流が諦める前に構造化エラーが返ります。
+
+| 層 | 上限 |
+|---|---|
+| daemon の RPC deadline | 80 秒 (`DISCORD_READER_RPC_DEADLINE_SECS` で変更可) |
+| MCP → daemon 呼び出し (接続リトライ込み) | 85 秒 (`list_recent_mentions` は 3 秒) |
+| 上流 MCP コネクタ | 90 秒 |
+
+- deadline を超えた RPC は打ち切られ、`error.code = -32008`、
+  `error.data.error.code = "DAEMON_DEADLINE_EXCEEDED"`、`stage: "rpc"`、
+  `elapsed_ms` / `deadline_ms` を返します。`retryable` は副作用のない
+  メソッドで `true`、`start_sync` などジョブ起動・ローカル状態更新では `false` です。
+  起動済みのバックグラウンドジョブは別タスクなので打ち切られません。
+- deadline を 85 秒以上にすると MCP 側が先に `DAEMON_TIMEOUT` を返します。
+- 各 RPC のキャッシュ (SQLite) 処理は blocking スレッドで予算付きに実行します
+  (参照 5 秒、書き込み 10 秒、`search_messages` などの大きな照会 20 秒)。
+  他のジョブが書き込みロックや読み取り接続を占有していても RPC deadline と切断検知は
+  止まらず、予算切れは retryable な `CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`
+  (`error.code = -32004`) で返ります。打ち切られた RPC のキャッシュ処理も中断されます。
+- Discord から取得したデータの保存は best-effort です。`list_guilds` / `read_thread` /
+  `search_server_side` / `recent_messages` / `messages_before` / `messages_after` /
+  `message_context` (および `refresh` 付き `search_messages`) は保存に失敗しても live の結果を返し、
+  `cache_write: {status: "ok"|"partial"|"failed", code, retryable}` で保存結果を示します
+  (`partial` には `saved` / `failed` の件数が付きます)。
+  返信プレビューは live 取得した時点で添付し、保存は残り予算内で行います
+  (保存失敗は `cache_writes_failed` としてログに数えるだけで、プレビューは失われません)。
+  ログの `live_lookups_attempted` は試行数、`live_lookups_resolved` は成功数です。
+- クライアントが接続を閉じた RPC は、結果を待たずにその場で打ち切ります
+  (`client disconnected; rpc cancelled` を `WARN`)。書き込み側だけを閉じた
+  (`shutdown(SHUT_WR)`) クライアントには、送信済みの全リクエストへの応答を返します。
+- 1 接続上のリクエストは順に処理します。処理中に届いた次の行は失われず、
+  現在の応答の後に処理されます。
 
 ---
 
@@ -686,7 +792,24 @@ MCPでは `isError=true` の結果内に、`error_source` / `code` / `operation`
 - `GET /users/@me/guilds` は 1 リクエスト最大 200 件。全件取得はページングが必要。
 - `GET /channels/{id}/messages` は 1 リクエスト最大 100 件。
 - user account の rate limit は bot より厳しく、違反するとロックアウトされやすい。
-  本実装は `Retry-After` を尊重し、同時リクエストを 4 に制限している。
+  本実装 (`discord-api::rate_limit`) の挙動:
+  - 同時リクエストは 4 (設定可)。cooldown 待ちや 429 後の待機中は permit を保持しない。
+  - bucket key は route template + major parameter (`/channels/{id}/…` は channel ID、
+    `/guilds/{id}/…` は guild ID)。`/users/@me/guilds/{guild.id}/member` は全 guild で共有扱い。
+    ログ・エラーの `operation` は従来どおり ID を含まない route template。
+    `X-RateLimit-Bucket` の hash 学習は行っていない。
+  - 429 は `Retry-After` ヘッダーと本文 `retry_after` の長い方を採用し (上限 1 時間)、
+    `X-RateLimit-Global: true` / `X-RateLimit-Scope: global` / 本文 `"global": true`
+    なら全リクエストを止める。最終試行 (3 回目) の 429 は待たずに返す。
+  - 優先度: `execute` / `execute_for` は interactive (待機予算 10 秒、全体期限 25 秒)、
+    `execute_background` / `execute_for_background` は background (待機予算 60 秒、全体期限 90 秒)。
+    background は `max(1, n-1)` 個までしか permit を使えず、interactive が permit 待ちの間は
+    短く譲る。同時数 1 の場合は予約なし。
+  - 予算を超える待機は即座に `rate_limited` (`retry_after_ms` 付き、retryable) で失敗し、
+    全体期限超過は `deadline_exceeded` (retryable)。
+  - metrics: `rate_limit_hits` (429 回数)、`rate_limit_waits` / `rate_limit_wait_ms` (429 後の待機)、
+    `rate_limit_pre_waits` / `rate_limit_pre_wait_ms` (送信前の既知 cooldown 待ち)、
+    `rate_limit_fast_fails` (予算超過で即失敗)。
 - `search_messages` はローカルキャッシュ検索であり、Discord のサーバーサイド検索
   (`GET /guilds/{id}/messages/search` は user account で利用不可) は使っていない。
 - メッセージ ID (snowflake) は時系列順と一致するが、桁数が異なる ID の辞書順比較は

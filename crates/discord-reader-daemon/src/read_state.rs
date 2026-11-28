@@ -1,7 +1,7 @@
 //! Render source-backed read states without turning missing or stale data into zero.
 
 use chrono::{DateTime, Utc};
-use discord_api::account_observation::AccountObservation;
+use discord_api::account_observation::{AccountObservation, ReadStateObservation};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -96,6 +96,7 @@ fn render_read_states_at(
 }
 
 /// Compare a cached message to a fresh observed read position independently of notification or task state.
+#[cfg(test)]
 pub(crate) fn classify_message_read(
     snapshot: &AccountObservation,
     channel_id: &str,
@@ -106,9 +107,19 @@ pub(crate) fn classify_message_read(
         .read_states
         .iter()
         .find(|state| state.channel_id == channel_id);
+    classify_observed_read(&snapshot.observed_at, state, message_id, as_of)
+}
+
+/// Compare a cached message to an observed channel read position the caller already looked up.
+pub(crate) fn classify_observed_read(
+    snapshot_observed_at: &str,
+    state: Option<&ReadStateObservation>,
+    message_id: &str,
+    as_of: DateTime<Utc>,
+) -> Value {
     let evidence = state.filter(|state| {
         matches!(state.availability.as_str(), "available" | "partial")
-            && fresh(&snapshot.observed_at, as_of)
+            && fresh(snapshot_observed_at, as_of)
             && fresh(&state.observed_at, as_of)
     });
     let comparison = evidence.and_then(|state| {

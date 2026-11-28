@@ -57,11 +57,23 @@ pub(crate) trait MessageLookup: Send + Sync {
 
 pub(crate) struct DiscordMessageLookup {
     client: SharedDiscordClient,
+    priority: discord_api::RequestPriority,
 }
 
 impl DiscordMessageLookup {
     pub(crate) fn new(client: SharedDiscordClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            priority: discord_api::RequestPriority::Interactive,
+        }
+    }
+
+    /// A lookup for background jobs, which yields the reserved interactive capacity.
+    pub(crate) fn background(client: SharedDiscordClient) -> Self {
+        Self {
+            client,
+            priority: discord_api::RequestPriority::Background,
+        }
     }
 }
 
@@ -108,7 +120,13 @@ impl MessageLookup for DiscordMessageLookup {
         } else {
             format!("GET {path}")
         };
-        let payload = self.client.execute_for(&req).await.map_err(|mut api| {
+        let response = match self.priority {
+            discord_api::RequestPriority::Interactive => self.client.execute_for(&req).await,
+            discord_api::RequestPriority::Background => {
+                self.client.execute_for_background(&req).await
+            }
+        };
+        let payload = response.map_err(|mut api| {
             api.operation = Some(operation.clone());
             LookupError::Api(Box::new(api))
         })?;

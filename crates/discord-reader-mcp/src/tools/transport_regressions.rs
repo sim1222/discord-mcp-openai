@@ -62,6 +62,10 @@ async fn account_tools_handle_large_inventory_optional_arguments_and_errors_in_o
                         json!({"id":request["id"],"error":{"code":-32004,"message":"cache operation failed; inspect daemon database diagnostics","data":{"error":{"code":"CACHE_SQLITE_ERROR","error_source":"cache","operation":"get_member","retryable":false,"message":"cache operation failed; inspect daemon database diagnostics"}}}})
                     }
                     "get_me" => json!({"id":request["id"],"result":{"me":{"id":"7"}}}),
+                    "list_recent_mentions" => json!({"id":request["id"],"result":{
+                        "mentions":[{"preview":"\"\\\n\u{0000}界".repeat(600)}],
+                        "has_more":false,"complete":false
+                    }}),
                     _ => panic!("unexpected synthetic RPC method"),
                 };
                 let mut payload = response.to_string();
@@ -116,6 +120,11 @@ async fn account_tools_handle_large_inventory_optional_arguments_and_errors_in_o
         ("start_account_sync", Some(json!({"exclude":["200"]})), true),
         ("start_sync", Some(json!({"safety":{"dry_run":true}})), true),
         ("start_sync", Some(json!({"scpoe":"all"})), true),
+        (
+            "list_recent_mentions",
+            Some(json!({"since_message_id":"1"})),
+            false,
+        ),
     ];
     for (index, (name, arguments, expected_error)) in calls.into_iter().enumerate() {
         let id = index + 2;
@@ -173,10 +182,15 @@ async fn account_tools_handle_large_inventory_optional_arguments_and_errors_in_o
             assert_eq!(result["coverage"]["targets_total"], 13_000);
         } else if name == "get_me" {
             assert_eq!(result["me"]["id"], "7");
+        } else if name == "list_recent_mentions" {
+            assert!(text.len() <= 12 * 1024);
+            assert!(serde_json::to_vec(&response).unwrap().len() < 32 * 1024);
+            assert_eq!(result["mentions"].as_array().unwrap().len(), 1);
         }
     }
     let requests = observed.lock().unwrap();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 10);
+    assert_eq!(requests[9]["params"]["limit"], 20);
     assert!(requests
         .iter()
         .all(|request| !request["method"].as_str().unwrap().starts_with("start_")));

@@ -8,6 +8,7 @@ pub mod inbox;
 pub mod local_state;
 pub mod messages;
 pub mod meta;
+pub mod recent_inbox;
 pub mod search;
 pub mod sync;
 pub mod threads;
@@ -48,6 +49,7 @@ impl DiscordReaderTools {
         router.merge(Self::messages_router());
         router.merge(Self::search_router());
         router.merge(Self::inbox_router());
+        router.merge(Self::recent_inbox_router());
         router.merge(Self::threads_router());
         router.merge(Self::sync_router());
         router.merge(Self::account_router());
@@ -118,7 +120,10 @@ impl ServerHandler for DiscordReaderTools {
         info.instructions = Some(
             "Read-only view of Discord servers, channels, messages, threads and DMs. \
              Data is fetched on demand and cached locally; full-text search covers \
-             messages already fetched. Cross-server inbox tools (list_mentions, \
+             messages already fetched. For quick cache-only polling prefer \
+             list_recent_mentions with a retained since_message_id; refresh selected \
+             channels separately. Empty bounded pages may still have more candidates. \
+             Cross-server inbox tools (list_mentions, \
              list_replies) report metadata and coverage limits; an incomplete empty \
              result cannot prove there are no messages. Consult each tool's paging \
              contract. list_changed_channels compares cached activity with local \
@@ -421,6 +426,34 @@ mod tests {
     }
 
     #[test]
+    fn live_read_descriptions_advertise_cache_write_and_coverage_errors() {
+        let tools = DiscordReaderTools::tool_router().list_all();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for name in [
+            "list_guilds",
+            "read_thread",
+            "search_messages",
+            "search_server_side",
+            "recent_messages",
+            "messages_before",
+            "messages_after",
+            "message_context",
+        ] {
+            assert!(description(name).contains("cache_write"), "{name}");
+        }
+        for name in ["search_messages", "messages_after"] {
+            assert!(description(name).contains("coverage.error"), "{name}");
+        }
+    }
+
+    #[test]
     fn current_start_sync_discovery_advertises_refetch_arguments() {
         let tool = DiscordReaderTools::tool_router()
             .list_all()
@@ -524,6 +557,7 @@ mod tests {
             "get_attachment",
             "get_message_events",
             "list_mentions",
+            "list_recent_mentions",
             "list_replies",
             "search_messages",
             "search_server_side",

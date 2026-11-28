@@ -62,7 +62,8 @@ MCP publishes machine-readable input schemas for these tools.
 | `get_account_coverage`, `get_sync_status` | `guild_id?: string`, `channel_id?: string`, `include_details?: boolean = false`, `limit?: integer (1..100) = 50`, `cursor?: string` |
 | `start_account_sync` | Strict allowlists/exclusions, independent discovery/body/message/time budgets, cached `dry_run`, and fair-round limits; see integrated safety contract below |
 | `get_sync_progress` | `job_id: string` |
-| `cancel_sync` | `job_id: string` (local account jobs only) |
+| `start_sync` | `scope?: "changed_channels" | "all" | "mentions" | "replies" | "refetch" = "changed_channels"`, `guild_id?: string`, `channel_ids?: string[] (1..2000)`, `max_channels?: integer (1..2000) = 200`, `max_messages?: integer (1..1000) = 100`, `refetch_before?: object` (refetch only); see scoped sync jobs below |
+| `cancel_sync` | `job_id: string` (durable local account jobs and in-memory scoped `sync-*` jobs) |
 | `record_inbox_state` | `channel_id: string`, `message_id: string`, `notified_at?: timestamp`, `snoozed_until?: timestamp`, `action_required?: boolean`, `action_evidence?: string`, `completed_at?: timestamp`, `completion_evidence?: string` |
 | `list_mentions`, `list_replies` | Existing scope/window/limit/refresh fields; `next_cursor` is now an opaque snapshot cursor |
 
@@ -441,21 +442,149 @@ thread or that whole-account body backfill has completed.
 
 ### Scoped-round candidate selection and time budget
 
-Account rounds list fair candidates with the store's inherited withholding filter,
-then apply the requested scope before individual execution checks. Unknown-scope
+Account rounds list due candidates with the store's inherited withholding filter
+and the requested scope (see round ordering below), then run individual execution
+checks. Unknown-scope
 candidates remain visible but are checked before any attempt or HTTP request.
 They do not consume `max_targets`, so they cannot starve a later allowed target.
 `candidate_targets` counts retained candidates in scope; `selected_targets` counts
 eligible targets considered for this bounded round, including one stopped by a
 budget before fetching. Withheld candidates are reported separately.
 
-One absolute execution deadline covers discovery and body retrieval. An expired
-budget produces `paused`, with no further HTTP reservation or cursor advancement.
-Synchronous SQLite work cannot be preempted by Tokio's timeout and may finish
-beyond the deadline; the next check stops retrieval and preserves incomplete
-coverage. Candidate listing still loads the retained fair queue, rather than
-claiming that all account-wide preprocessing has constant cost.
+One absolute execution deadline covers discovery and body retrieval. It bounds
+Discord requests only: no request (and no HTTP reservation) starts after it, and a
+request still unanswered at the deadline is abandoned. An abandoned message-page
+request records no target failure, so the target stays due for the next round; an
+abandoned discovery request stops the job with `budget_timeout`. A response that
+arrived before the deadline is validated and committed (messages, coverage and
+target cursor in one transaction) under the 10-second write budget even when the
+deadline passes during the commit; the job then stops with `paused`. The deadline
+therefore never rolls back a page that was fetched in time, which would make the
+next round refetch it.
+Candidate listing still loads the retained fair queue, rather than claiming that
+all account-wide preprocessing has constant cost.
 
+Background jobs (account sync, scoped `start_sync` crawls and refetches) never run
+SQLite work on async worker threads. Every cache call runs on the blocking pool
+under its own budget: 5 seconds for reads (policy checks, cursors, job state, one
+bounded chunk of retained rows) and 10 seconds for persisting one page, discovery
+checkpoint or job record; ranking uses the round's remaining time. A contended
+cache therefore delays only the job, never pings or other requests' deadline
+timers. When a budget expires (`CACHE_BUSY` / `CACHE_DEADLINE_EXCEEDED`, both
+`retryable: true`), the work is cancelled and nothing past it commits:
+
+- An account job stops with `paused` and the retryable cache error in
+  `progress.error`; the active target records the same retryable failure. A page
+  whose persistence failed leaves its target checkpoint, cursors and messages
+  unchanged, and a discovery checkpoint is only advanced by a successful save.
+  Non-retryable cache errors still produce `failed`.
+- A scoped crawl records the retryable failure for the current channel, stops,
+  and settles `paused` with the remaining channels in `channels_remaining`.
+- A refetch settles `paused`; a row whose save failed keeps its
+  `next_refetch_before` cursor, so resuming retries it.
+
+An account job's worker settles its terminal outcome (`finished`, `partial`,
+`paused`, `failed` or `cancelled`, with the report or error) in the daemon's
+in-memory job registry before it persists the terminal record. If the cache writer
+is held past the write budget, the worker retries the durable record with backoff
+(100 ms doubling to 5 s) while a 60-second window lasts, then gives up with a `warn` log;
+daemon startup still marks a leftover `pending`/`running` row `interrupted`. Until
+the durable row is terminal, `get_sync_progress` returns the in-memory outcome with
+`durable_record: "pending"` (also when the cache read itself fails), and
+`cancel_sync` answers `cancel_requested: false`, the terminal `status` and
+`reason: "job_already_finished"` without touching the durable row. The registry
+keeps the newest 32 settled account jobs; the single-job lock is held until the
+durable retry ends.
+
+
+### Scoped sync jobs (`start_sync`)
+
+Target selection runs before the job is admitted and is bounded in SQL: at most
+`max_channels` (default 200, maximum 2000) channels are selected, and the account's
+persisted channel/guild exclusions are filtered out before the limit so excluded
+channels never consume it. Selected channels then pass the individual withholding
+and scope checks; failures are counted in `channels_withheld`. The response and the
+progress report `channels_total` (channels the job will read), `channels_withheld`,
+`channels_truncated` (more channels matched than the cap) and `max_channels`.
+
+| Scope | Candidate channels (newest activity first) |
+|---|---|
+| `changed_channels` | Listed channels whose `last_message_id` exceeds the local sync cursor |
+| `mentions` | Channels with retained messages from the last 7 days (snowflake window over the recent-message index) that are DMs/group DMs, mention the account directly, mention any role or @everyone/@here, or reply (not forward) to an account message; malformed retained metadata is skipped |
+| `replies` | As `mentions`, restricted to replies to account messages |
+| `all` | Every cached channel (listings, sync rows and retained messages) |
+| `refetch` | Channels holding retained messages whose metadata still requires refetch |
+| explicit `channel_ids` | Only the named IDs, deduplicated and checked individually; the cache is not enumerated |
+
+`mentions`/`replies` need the authenticated account ID and resolve it (one memoized
+`GET /users/@me`) when it is not cached. Candidate selection reads only the local
+cache; it is a refresh heuristic, not inbox completeness evidence. Exclusions
+inherited through a thread's parent are enforced by the individual check after the
+SQL limit, so such threads can still occupy part of `max_channels`.
+
+Only one scoped job runs at a time; the slot is reserved before identity lookup and
+target selection (a failed preparation releases it without leaving a job). A second
+`start_sync` while one is active fails with RPC `-32007`, `code: "SYNC_JOB_RUNNING"`,
+`retryable: true` and `running_job_id`. Scoped jobs are independent of
+`start_account_sync`, which keeps its own single-job lock.
+
+Scoped job states: `queued` → `running` → `done` | `done_with_gaps` | `paused`
+(refetch attempt budget reached, or a retryable cache failure) | `failed` | `cancelled`; `cancelling` is shown
+between a cancel request and the worker stopping. `cancel_sync` on a non-terminal
+scoped job returns `cancel_requested: true` and `status: "cancelling"`. Cancellation
+is checked before every channel (or refetch attempt, and between the bounded
+200-row cache chunks a refetch scans to find pending rows and count the remainder)
+and raced against the in-flight Discord GET, which is abandoned. A refetch also
+re-reads the channel's execution policy right before every GET, after the chunk scan
+that found the row, so an exclusion added meanwhile (or a failed policy read)
+prevents the GET and keeps that row's cursor; the abandoned channel is neither counted
+done nor failed and gets no checkpoint. The final status is `cancelled`, and the
+progress so far (`channels_done`, `channels_failed`, `channels_remaining`, refetch
+cursors) is retained. A refetch cancelled mid-run reports `remaining: null` instead
+of recounting pending rows, and its `next_refetch_before` cursor is not advanced past
+the abandoned lookup, so resuming retries that row. Cancelling a finished scoped job returns
+`cancel_requested: false` with its terminal `status`. Durable account jobs keep the
+page-boundary cancellation described above. Scoped job state is in memory only
+(the newest 32 finished jobs are retained) and is lost on daemon restart.
+
+The daemon logs scoped job start (job ID, scope, target count), progress every 25
+channels or 10 seconds (processed, failed, remaining), and finish/cancel (status,
+elapsed time, counts) at `info`, and failures at `warn`. Logs never contain
+channel names, message content, URLs with queries, or credentials.
+
+### Account inventory interruption and round ordering
+
+Each account discovery writes the inventory generation `inventory:<job_id>` with
+status `running`. If the job's time budget expires or the job fails before discovery
+finishes, that generation is marked `interrupted` (`discovery.interruption` holds
+the cause, e.g. `budget_timeout`, and `discovery.complete` is `false`); at daemon
+startup every still-`running` generation is marked `interrupted` with
+`daemon_restart`, next to interrupting account jobs. Observed targets of an
+interrupted generation are retained. Exclusions and retained discovery blocks are
+loaded once per discovery run; per-target withholding checks still run live.
+
+Due account targets are scheduled from two lanes that alternate slot by slot:
+
+- **Priority lane**: DMs and group DMs first, then most recent listed activity
+  (`last_message_id`, descending; unknown activity last), then the fair order as a
+  tie-break. Targets attempted within the last 15 minutes yield to every other due
+  target in this lane.
+- **Fair lane**: untouched targets first, then the oldest attempt sequence.
+
+A target taken by one lane is skipped by the other. The turn passes to the other lane
+only after a target is attempted: a candidate withheld at execution time (for example,
+unknown execution scope while exclusions exist) is replaced from the same lane, so a
+permanently withheld fair-lane head cannot hand its slots to the priority lane. The
+leading lane flips with the
+parity of the account's attempt counter (the highest `attempt_sequence`, which grows
+by one per recorded attempt): an even count leads with priority, an odd count with
+fair. A one-target round (`max_targets=1`) therefore alternates between a priority
+pick and a fair pick, even when rounds are more than 15 minutes apart and the same
+DM is due again every round. In larger rounds the priority lane takes at most every
+other slot. The requested account scope is applied before the lanes are
+interleaved, so a narrow scope cannot skew the alternation. Retry delays
+(`next_check_at`) still gate eligibility. Account coverage's inventory summary exposes
+`discovery.interruption` and `discovery.interrupted_at`.
 
 ### Nullable role labels and error aliases
 
@@ -475,3 +604,122 @@ never the argument classification. Validation retains `INVALID_PARAMS` with its
 explicit nested `argument_code=INVALID_ARGUMENT`. An outer client UI or orchestration
 wrapper remains outside this server's control; compare its label with the raw wire
 payload and runtime revision before assigning the cause.
+
+### Cached fallback for interactive reads
+
+`list_dms`, `recent_messages`, `messages_before`, `messages_after`, `get_message`
+and `message_context` answer within the connector's call deadline even while
+Discord rate limits or fails. The live part of each call (policy check, main
+request, and for `message_context` both context pages) runs under a 24 s local
+deadline. The read then saves what it fetched within one 10 s persistence
+budget (`messages_after` also reads its stored
+ranges within 5 s), outside that deadline, so a slow cache never turns a
+fetched page into a fallback. Reply previews then share one 5 s deadline that
+starts with the first reply needing resolution and covers its policy checks,
+cache reads and at most 5 live lookups (saving their results to the cache
+included), so a live answer finishes within about 45 s. A cached fallback
+adds its policy re-check (two cache reads of at most 5 s each), the cached read
+(at most 5 s) and cache-only reply resolution (one shared 5 s deadline): at most
+about 45 s, well inside the 80 s RPC deadline. Every bounded cache read gives up
+with a retryable `CACHE_BUSY` or `CACHE_DEADLINE_EXCEEDED` instead of waiting
+longer.
+
+A live failure falls back to the cache only when it is transient: the structured
+error has `retryable:true` and `error_source` `rate_limit`, `transport` or
+`discord` (HTTP 429/5xx), or the local deadline expired
+(`fallback_reason:"live_deadline_exceeded"`). Input errors, 403/404, bot-only,
+withheld or unknown acquisition scope, and cache errors are returned unchanged.
+Before cached rows are served, retained exclusions are re-evaluated from local
+state; when restrictions exist and the account identity has not been resolved in
+this process, the original error is returned instead of cached content.
+
+A fallback response keeps the live shape and adds `source:"cache"`,
+`stale:true`, `complete:false`, `fallback_reason` (the error `code`, e.g.
+`rate_limited`, `transport`, `discord_error`) and `retry_after_ms` when Discord
+reported one. Live responses carry `source:"discord"`.
+
+- Message pages return cached rows of the same window (newest first) with
+  `cached_at` (the oldest fetch time among returned rows) and `coverage`
+  (`ranges`, `gaps`, `has_gaps`, `complete:false`). Cached rows may be sparse, so
+  a stale `messages_after` page never advances the live cursor:
+  `next_after_message_id` stays the input id and `has_more` is `false`; retry the
+  same cursor later. Browsing further cached rows uses `cache_next_after_message_id`
+  and `cache_has_more`, which must not be persisted as the live cursor.
+  `covered_from`/`covered_to` remain the page's lowest/highest returned id. Do not
+  use the oldest id of a stale `messages_before` page as a confirmed history
+  boundary either. A channel with neither cached rows in the window nor coverage
+  returns the original error.
+- `get_message` / `message_context` return the cached message only when its row
+  belongs to the requested channel, with `cached_at`; otherwise the original error.
+- `list_dms` persists DM channels (`type` 1/3) and a per-account snapshot of the
+  returned list (participants included) after each successful call. The snapshot
+  lives in the existing account-scoped `account_discovery_checkpoints` table under
+  the key `interactive-dm-list-v1`; no schema change. A fallback reports
+  `cache_state`: `list_dms_snapshot` (`participants_known:true`; an empty list is an
+  observed zero), `gateway_observation` (private channels from the last Gateway
+  READY, `participants_known:false`), or `never_observed` (empty, nothing known).
+  It requires the account identity to be resolved in this process.
+
+Reply previews (`reply_to`) are resolved from the cache first (a fully described
+row of the referenced channel) without HTTP. Policy checks, cache reads, the
+remaining live lookups and saving their results share the reply deadline of one
+call. The policy is checked for every reference (a cheap cached verdict query,
+not memoized per channel) and again right before each live lookup, so an
+exclusion or approval gap recorded while an earlier lookup was in flight
+withholds every later reference of that channel (`status` stays `unknown`).
+References not reached before the deadline, or whose check or lookup it cut
+short, report `status:"resolution_budget_exhausted"`. A live-fetched target is
+attached (`status:"resolved"`) before it is saved; saving is best-effort with
+the remaining budget, so a busy cache (retryable `CACHE_BUSY` /
+`CACHE_DEADLINE_EXCEEDED`) or a failed save only costs the cache copy, never
+the preview. Cached fallbacks resolve replies from the cache only, under the
+same kind of shared deadline; references the cache cannot resolve stay
+`unknown`. The page body is always returned whatever happens to its reply
+previews. Each call that resolves reply previews logs one `info` event (`reply
+previews resolved`) with the route, `cache_hits`, `live_lookups_attempted`
+(lookups started, whatever their outcome), `live_lookups_resolved`,
+`cache_writes_failed` (resolved targets not saved), `budget_exhausted` and
+`elapsed_ms`. Each served fallback is logged at `info` with the method,
+`fallback_reason` and row count. Neither event carries identifiers or content.
+
+### Cache writes behind live answers
+
+`list_guilds`, `read_thread`, `search_server_side`, the live page reads
+(`recent_messages`, `messages_before`, `messages_after`, `message_context`) and
+`search_messages` with `refresh` persist what they fetched from Discord, but a
+cache that is busy or failing never costs the live answer. Fetching and saving
+are separate steps. Page cursors must be numeric message ids
+(`INVALID_PARAMS` before any request otherwise). A page is validated against
+its request (every message of the requested channel, a valid snowflake id, no
+duplicates, at most the requested count, strictly inside the `before`/`after`
+cursors; otherwise `invalid_response`), then saved with the coverage it proves
+in one transaction, outside the live-read deadline.
+Responses carry `cache_write: {status, code, retryable}`: `status` is `ok`
+(everything saved; `code:null`, `retryable:false`), `partial` (some units were
+not saved; adds `saved` and `failed` unit counts, `code` is the first failure)
+or `failed` (no save confirmed). Units are one guild of `list_guilds`; the thread
+metadata and the message page of `read_thread`; the target message and each
+fetched side page of `message_context`; a single page or hit set elsewhere.
+`list_guilds` saves all guilds in one transaction: a guild rejected by a
+constraint is skipped under its own savepoint, any other failure (including a
+commit refused at the deadline) saves nothing and reports `failed`. A
+`CACHE_DEADLINE_EXCEEDED` reported because the request stopped waiting can, in
+a narrow race, follow a commit that landed; repeating the call is safe.
+`retryable:true` (`CACHE_BUSY`, `CACHE_DEADLINE_EXCEEDED`) means repeating the
+call later will likely cache it; other codes point at database diagnostics.
+Each non-`ok` write is logged once at `warn` with the operation and code only.
+Cached fallbacks (`stale:true`) save nothing and carry no `cache_write`.
+`search_messages` without a performed refresh reports `cache_write:null`.
+`message_context` saves the parts it fetched under one budget even when a later
+part fails transiently, so its cached fallback can serve them. The inbox
+`refresh` still treats a failed page save as a failed channel refresh, since
+its scan reads the cache.
+
+`search_messages` scoped to one `channel_id` reads its `coverage` envelope from
+the cache. If that read fails, the search still answers and `coverage` carries
+`from:null`, `to:null` plus `error: {code, retryable}`; this is not evidence of
+missing coverage. Without `error`, null bounds mean no coverage is recorded.
+`messages_after` likewise returns its live page when the stored ranges cannot
+be read, with `coverage: {ranges:null, gaps:null, has_gaps:null,
+complete:false, error:{code, retryable}}`; its cursor fields come from the live
+page.

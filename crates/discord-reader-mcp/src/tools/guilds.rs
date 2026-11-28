@@ -24,8 +24,12 @@ pub struct GetMemberArgs {
 impl DiscordReaderTools {
     /// List the Discord servers (guilds) this account can see.
     ///
-    /// Returns JSON: `{"guilds": [{"id": "...", "name": "..."}]}`. Use the
-    /// returned IDs with `list_channels`.
+    /// Returns JSON: `{"guilds": [{"id": "...", "name": "..."}], "cache_write":
+    /// {...}}`. Use the returned IDs with `list_channels`. The live list is
+    /// returned even when caching it fails; `cache_write.status` is `ok`,
+    /// `partial` (with `saved`/`failed` guild counts; `code` is the first
+    /// failure) or `failed` (no save confirmed; repeating the call is safe),
+    /// and `retryable` tells whether a later call will likely cache it.
     #[tool(name = "list_guilds")]
     pub async fn list_guilds(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("list_guilds", json!({})).await

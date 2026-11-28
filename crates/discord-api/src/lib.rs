@@ -9,8 +9,9 @@
 //!   layer before anything is sent.
 //! * The credential ([`client::Token`]) redacts itself in `Debug`, `Display`
 //!   and `Serialize`, and is never written to logs or errors.
-//! * [`rate_limit::RateLimiter`] enforces a small concurrency cap and honours
-//!   Discord's `Retry-After` headers.
+//! * [`rate_limit::RateLimiter`] enforces a small concurrency cap, per-bucket
+//!   and global cooldowns from Discord's rate limit headers / `429` bodies,
+//!   and keeps a permit free for [`RequestPriority::Interactive`] calls.
 
 pub mod account_observation;
 pub mod client;
@@ -22,3 +23,4 @@ pub mod types;
 pub use client::{DiscordClient, DiscordError, SharedDiscordClient, Token, TokenKind};
 pub use endpoints::DiscordRequest;
 pub use error::{ApiError, BucketWait, ClientMetrics, ErrorSource, MetricsSnapshot};
+pub use rate_limit::RequestPriority;
