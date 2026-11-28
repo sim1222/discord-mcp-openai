@@ -262,9 +262,12 @@ fn wait_within_limit(_attempt: i32) -> bool {
 }
 
 /// The writer connection. Under a bounded limit, waits for another process's
-/// lock stop at the limit and a running statement is interrupted (and its
-/// transaction rolled back) once the limit is exceeded, so cancelled requests
-/// do not commit late writes.
+/// lock stop at the limit, a running statement is interrupted (and its
+/// transaction rolled back) once the limit is exceeded, and a commit — explicit
+/// or of a single autocommit statement — attempted after the limit was exceeded
+/// becomes a rollback that fails with `CACHE_DEADLINE_EXCEEDED`. A caller that
+/// already gave up therefore never leaves behind a state change whose result
+/// (a claim token, a new revision) it could not receive.
 pub(crate) struct WriteGuard<'a> {
     conn: MutexGuard<'a, Connection>,
     bounded: bool,
@@ -281,10 +284,14 @@ impl<'a> WriteGuard<'a> {
         if bounded {
             WRITE_LIMIT.with(|slot| *slot.borrow_mut() = Some(limit.clone()));
             guard.conn.busy_handler(Some(wait_within_limit))?;
-            let limit = limit.clone();
+            let interrupt = limit.clone();
             guard
                 .conn
-                .progress_handler(PROGRESS_STEPS, Some(move || limit.exceeded()))?;
+                .progress_handler(PROGRESS_STEPS, Some(move || interrupt.exceeded()))?;
+            let refuse_commit = limit.clone();
+            guard
+                .conn
+                .commit_hook(Some(move || refuse_commit.exceeded()))?;
         }
         Ok(guard)
     }
@@ -307,6 +314,7 @@ impl DerefMut for WriteGuard<'_> {
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         if self.bounded {
+            let _ = self.conn.commit_hook(None::<fn() -> bool>);
             let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
             let _ = self.conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
             WRITE_LIMIT.with(|slot| *slot.borrow_mut() = None);
@@ -339,6 +347,22 @@ fn lock_writer<'a>(
 
 fn poisoned() -> StoreError {
     StoreError::Data("cache lock poisoned".into())
+}
+
+/// Run `work` on another thread while this thread holds `store`'s writer for `hold`.
+#[cfg(test)]
+pub(crate) fn while_writer_held<T: Send>(
+    store: &crate::sqlite::Store,
+    hold: Duration,
+    work: impl FnOnce() -> T + Send,
+) -> T {
+    let writer = store.writer().expect("writer");
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(work);
+        std::thread::sleep(hold);
+        drop(writer);
+        worker.join().expect("work under a held writer")
+    })
 }
 
 #[cfg(test)]
@@ -563,5 +587,48 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         drop(leases);
         assert!(waiter.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_bounded_write_never_commits_after_its_limit_was_exceeded() {
+        let (_dir, store) = file_store();
+        let flag = Arc::new(AtomicBool::new(false));
+        let bounded = store.bounded(AccessLimit::default().cancelled_by(Arc::clone(&flag)));
+        let mut writer = bounded.writer().unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("INSERT INTO guilds(id,name) VALUES('1','late')", [])
+            .unwrap();
+        flag.store(true, Ordering::Relaxed);
+        let error = StoreError::from(tx.commit().unwrap_err());
+        assert_eq!(error.code(), "CACHE_DEADLINE_EXCEEDED");
+        assert!(writer.is_autocommit());
+        let error = writer
+            .execute("INSERT INTO guilds(id,name) VALUES('2','late')", [])
+            .map_err(StoreError::from)
+            .unwrap_err();
+        assert_eq!(error.code(), "CACHE_DEADLINE_EXCEEDED");
+        drop(writer);
+        assert!(store.guilds().unwrap().is_empty());
+        store
+            .writer()
+            .unwrap()
+            .execute("INSERT INTO guilds(id,name) VALUES('1','unbounded')", [])
+            .unwrap();
+        assert_eq!(store.guilds().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_bounded_write_waiting_for_another_lease_gives_up_as_busy() {
+        let store = Store::open_in_memory().unwrap();
+        let bounded = store.bounded(within(Duration::from_millis(50)));
+        let error = while_writer_held(&store, Duration::from_millis(200), || {
+            bounded
+                .writer()
+                .map(|conn| conn.execute("INSERT INTO guilds(id,name) VALUES('1','g')", []))
+                .map(|_| ())
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), "CACHE_BUSY");
+        assert!(store.guilds().unwrap().is_empty());
     }
 }

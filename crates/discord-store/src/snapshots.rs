@@ -90,18 +90,7 @@ impl Store {
                 response_json
             ],
         )?;
-        // A limit exceeded after the last statement turns the commit into a rollback.
-        let limit = self.limit().clone();
-        tx.commit_hook(Some(move || limit.exceeded()))?;
-        let committed = tx.commit();
-        conn.commit_hook(None::<fn() -> bool>)?;
-        committed.map_err(|error| {
-            if self.limit().exceeded() {
-                StoreError::DeadlineExceeded
-            } else {
-                error.into()
-            }
-        })?;
+        tx.commit()?;
         Ok(InboxSnapshotSave::Saved {
             snapshot_id,
             created_at,
