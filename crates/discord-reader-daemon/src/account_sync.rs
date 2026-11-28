@@ -429,6 +429,8 @@ pub(crate) async fn run_account_sync(
         }),
     };
     if let Err(error) = &result {
+        let reason = error.data["code"].as_str().unwrap_or("failed");
+        store.interrupt_account_inventory(&inventory_generation(&id), &now_iso(), reason)?;
         if let Some(mut job) = store.account_job(&id)? {
             if error.data["code"] == "budget_timeout" {
                 if let Some(channel) = job.progress["active_channel_id"].as_str() {
@@ -944,6 +946,11 @@ fn discovery_requires_explicit_resume(error: &Value) -> bool {
             && matches!(error["discord_code"].as_u64(), Some(50001 | 50013 | 20002)))
 }
 
+/// The inventory generation a job's discovery writes; unfinished rows are marked interrupted.
+fn inventory_generation(job: &str) -> String {
+    format!("inventory:{job}")
+}
+
 async fn discover_inventory(
     source: &dyn InventorySource,
     store: &Store,
@@ -977,24 +984,21 @@ async fn discover_inventory(
         checkpoint.failures = failures;
         checkpoint.blocked = blocked;
     }
-    let generation = format!("inventory:{job}");
+    let generation = inventory_generation(job);
     store.begin_account_inventory(user, &generation, &now_iso())?;
     let mut budget = HttpAttemptBudget::new(options.max_discovery_http_requests);
     budget.reserved = options.identity_http_reservation;
     let mut visited = std::collections::HashSet::new();
     let mut budget_blocked = Vec::new();
+    let retained_blocks = store.account_discovery_blocked_operations(user)?;
+    let (excluded_guilds, excluded_channels) = store.account_exclusions(user)?;
     while let Some(task) = checkpoint.pending.pop_front() {
         let task_key = serde_json::to_string(&task)
             .map_err(|_| StoreError::Data("invalid discovery task".into()))?;
         let resource_key = task.resource_key();
-        if store
-            .account_discovery_blocked_operations(user)?
-            .contains(&resource_key)
-            || checkpoint.blocked.contains(&resource_key)
-        {
+        if retained_blocks.contains(&resource_key) || checkpoint.blocked.contains(&resource_key) {
             continue;
         }
-        let (excluded_guilds, excluded_channels) = store.account_exclusions(user)?;
         let withheld = match &task {
             DiscoveryTask::GuildChannels { guild_id } => excluded_guilds.contains(guild_id),
             DiscoveryTask::Channel { channel_id } => {
@@ -1199,7 +1203,7 @@ fn inventory_summary(inventory: &AccountInventory) -> Value {
         .filter_map(Value::as_str)
         .map(|s| s.chars().take(256).collect::<String>())
         .collect();
-    json!({"generation":inventory.generation,"account_user_id":inventory.account_user_id,"started_at":inventory.started_at,"refreshed_at":inventory.refreshed_at,"status":inventory.status,"discovery":{"source":discovery["source"].as_str(),"partial":discovery["partial"].as_bool(),"inventory_errors":displayed_inventory_errors,"inventory_errors_total":inventory_errors.len(),"inventory_errors_omitted":inventory_errors.len().saturating_sub(20),"complete":false,"cancelled":discovery["cancelled"].as_bool(),"guilds_observed":discovery["guilds_observed"].as_u64(),"guild_inventory_exhausted":discovery["guild_inventory_exhausted"].as_bool(),"failures_total":failures.len(),"failures":displayed,"failures_omitted":failures.len().saturating_sub(20),"pending_discovery_operations":discovery["pending_discovery_operations"].as_u64(),"discovery_cycle_completed_at":discovery["discovery_cycle_completed_at"],"blocked_discovery_resource_count":discovery["blocked_discovery_resources"].as_array().map(Vec::len),"budget_blocked":discovery["budget_blocked"].as_array().map(|entries|entries.iter().take(20).cloned().collect::<Vec<_>>()),"thread_resume_cursor_count":discovery["thread_resume_cursors"].as_object().map(|map|map.len()),"reasons":reasons}})
+    json!({"generation":inventory.generation,"account_user_id":inventory.account_user_id,"started_at":inventory.started_at,"refreshed_at":inventory.refreshed_at,"status":inventory.status,"discovery":{"interruption":discovery["interruption"].as_str(),"interrupted_at":discovery["interrupted_at"].as_str(),"source":discovery["source"].as_str(),"partial":discovery["partial"].as_bool(),"inventory_errors":displayed_inventory_errors,"inventory_errors_total":inventory_errors.len(),"inventory_errors_omitted":inventory_errors.len().saturating_sub(20),"complete":false,"cancelled":discovery["cancelled"].as_bool(),"guilds_observed":discovery["guilds_observed"].as_u64(),"guild_inventory_exhausted":discovery["guild_inventory_exhausted"].as_bool(),"failures_total":failures.len(),"failures":displayed,"failures_omitted":failures.len().saturating_sub(20),"pending_discovery_operations":discovery["pending_discovery_operations"].as_u64(),"discovery_cycle_completed_at":discovery["discovery_cycle_completed_at"],"blocked_discovery_resource_count":discovery["blocked_discovery_resources"].as_array().map(Vec::len),"budget_blocked":discovery["budget_blocked"].as_array().map(|entries|entries.iter().take(20).cloned().collect::<Vec<_>>()),"thread_resume_cursor_count":discovery["thread_resume_cursors"].as_object().map(|map|map.len()),"reasons":reasons}})
 }
 
 fn coverage_summary(
@@ -1536,7 +1540,8 @@ mod tests {
             },
             Channel {
                 id: "2".into(),
-                kind: 1,
+                guild_id: Some("5".into()),
+                kind: 0,
                 ..Default::default()
             },
         ];
@@ -2647,5 +2652,45 @@ mod tests {
         assert_eq!(empty["scope"], "account");
         assert_eq!(empty["targets_total"], 0);
         assert_eq!(empty["complete"], false);
+    }
+
+    #[tokio::test]
+    async fn timed_out_discovery_does_not_leave_inventory_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            1,
+        )
+        .unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        create_account_job(&store, "slow", "9").unwrap();
+        let options = AccountSyncOptions {
+            execution_timeout: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let error = run_account_sync(
+            Arc::new(client),
+            Arc::clone(&store),
+            "slow".into(),
+            "9".into(),
+            options,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data["code"], "budget_timeout");
+        let inventory = store.account_inventory("9").unwrap().unwrap();
+        assert_eq!(inventory.generation, "inventory:slow");
+        assert_eq!(inventory.status, "interrupted");
+        assert_eq!(inventory.discovery["interruption"], "budget_timeout");
+        assert_eq!(store.account_job("slow").unwrap().unwrap().status, "paused");
     }
 }

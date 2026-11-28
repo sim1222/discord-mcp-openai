@@ -240,6 +240,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind {}", options.socket.display()))?;
     store.interrupt_account_jobs(&discord_store::sqlite::now_iso())?;
+    store.interrupt_account_inventories(&discord_store::sqlite::now_iso())?;
     let api = Arc::new(DaemonApi::new(client, Arc::new(store)));
     info!(socket = %options.socket.display(), "read-only rpc listening");
 

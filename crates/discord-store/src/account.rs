@@ -100,6 +100,145 @@ pub struct AccountTargetCounts {
     pub due: u64,
 }
 
+/// How a bounded scoped synchronization chooses cached channels.
+#[derive(Debug, Clone, Copy)]
+pub enum SyncTargetSelection<'a> {
+    /// Caller-named channels, checked individually without enumerating the cache.
+    Explicit(&'a [String]),
+    /// Listed channels whose activity is newer than the local sync cursor, most recent first.
+    Changed,
+    /// Every cached channel, most recently active first.
+    Cached,
+    /// Channels holding retained messages whose metadata still requires a refetch.
+    RefetchPending,
+    /// Channels whose retained messages newer than `since_message_id` may notify the account:
+    /// direct messages, mentions and replies to the account (only replies when `replies_only`).
+    InboxCandidates {
+        since_message_id: &'a str,
+        replies_only: bool,
+    },
+}
+
+/// A bounded target request; persisted exclusions of `account_user_id` are applied before `limit`.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncTargetQuery<'a> {
+    pub account_user_id: Option<&'a str>,
+    pub guild_id: Option<&'a str>,
+    pub selection: SyncTargetSelection<'a>,
+    pub limit: u32,
+}
+
+/// Selected channel IDs and whether more matching channels exist beyond the limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncTargets {
+    pub channel_ids: Vec<String>,
+    pub truncated: bool,
+}
+
+/// `NOT EXISTS` guard over persisted channel/guild exclusions; `?1` binds the account.
+fn not_excluded(channel: &str, guild: &str) -> String {
+    format!("NOT EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?1 AND ((e.id_kind='channel' AND e.id={channel}) OR (e.id_kind='guild' AND e.id={guild})))")
+}
+
+const PAD: &str = "'00000000000000000000'";
+
+impl SyncTargetSelection<'_> {
+    /// SQL returning `channel_id` rows; binds `?1` account, `?2` guild, `?3` limit, `?4` selector.
+    fn sql(&self) -> String {
+        match self {
+            Self::Explicit(_) => format!(
+                "SELECT DISTINCT j.value FROM json_each(?4) j
+                 WHERE (?2 IS NULL OR EXISTS(SELECT 1 FROM channels c WHERE c.id=j.value AND c.guild_id=?2)
+                        OR EXISTS(SELECT 1 FROM messages m INDEXED BY messages_channel_idx WHERE m.channel_id=j.value AND m.guild_id=?2))
+                   AND {}
+                 ORDER BY j.value LIMIT ?3",
+                not_excluded(
+                    "j.value",
+                    "COALESCE((SELECT guild_id FROM channels WHERE id=j.value),
+                      (SELECT MAX(guild_id) FROM messages INDEXED BY messages_channel_idx WHERE channel_id=j.value))"
+                )
+            ),
+            Self::Changed => format!(
+                "SELECT c.id FROM channels c LEFT JOIN channel_sync s ON s.channel_id=c.id
+                 WHERE c.last_message_id IS NOT NULL AND (?2 IS NULL OR c.guild_id=?2)
+                   AND (s.last_synced_message_id IS NULL
+                        OR CAST(c.last_message_id AS INTEGER) > CAST(s.last_synced_message_id AS INTEGER))
+                   AND {} AND ?4 IS NULL
+                 ORDER BY CAST(c.last_message_id AS INTEGER) DESC, c.id LIMIT ?3",
+                not_excluded("c.id", "c.guild_id")
+            ),
+            Self::Cached => format!(
+                "WITH known(channel_id,guild_id,activity) AS (
+                    SELECT c.id,c.guild_id,CAST(c.last_message_id AS INTEGER) FROM channels c
+                    UNION ALL SELECT s.channel_id,NULL,CAST(s.last_message_id AS INTEGER) FROM channel_sync s
+                    UNION ALL SELECT m.channel_id,MAX(m.guild_id),MAX(CAST(m.id AS INTEGER))
+                      FROM messages m INDEXED BY messages_channel_idx GROUP BY m.channel_id
+                 ), targets AS (
+                    SELECT channel_id,MAX(guild_id) AS guild_id,MAX(activity) AS activity FROM known GROUP BY channel_id
+                 )
+                 SELECT channel_id FROM targets
+                 WHERE (?2 IS NULL OR guild_id=?2) AND {} AND ?4 IS NULL
+                 ORDER BY activity IS NULL, activity DESC, channel_id LIMIT ?3",
+                not_excluded("channel_id", "guild_id")
+            ),
+            Self::RefetchPending => format!(
+                "SELECT m.channel_id FROM messages m LEFT JOIN channels c ON c.id=m.channel_id
+                 WHERE CASE WHEN json_valid(m.message_json)
+                       THEN COALESCE(json_extract(m.message_json,'$.metadata_state'),'requires_refetch')!='available'
+                       ELSE 1 END
+                   AND (?2 IS NULL OR COALESCE(m.guild_id,c.guild_id)=?2)
+                   AND {} AND ?4 IS NULL
+                 GROUP BY m.channel_id
+                 ORDER BY MAX(CAST(m.id AS INTEGER)) DESC, m.channel_id LIMIT ?3",
+                not_excluded("m.channel_id", "COALESCE(m.guild_id,c.guild_id)")
+            ),
+            Self::InboxCandidates { replies_only, .. } => {
+                let notifying = if *replies_only {
+                    "0"
+                } else {
+                    "json_extract(r.body,'$.mention_everyone')=1
+                     OR json_array_length(r.body,'$.mention_roles')>0
+                     OR EXISTS(SELECT 1 FROM json_each(r.body,'$.mentions') j WHERE j.type='object' AND json_extract(j.value,'$.id')=?1)"
+                };
+                let direct = if *replies_only { "0" } else { "r.kind IN (1,3)" };
+                format!(
+                    "WITH recent AS (
+                        SELECT m.id,m.channel_id,m.author_id,COALESCE(m.guild_id,c.guild_id) AS guild_id,c.kind AS kind,
+                          CASE WHEN length(CAST(m.message_json AS BLOB))<=65536 AND json_valid(m.message_json)
+                               THEN m.message_json END AS body
+                        FROM messages m INDEXED BY messages_recent_idx LEFT JOIN channels c ON c.id=m.channel_id
+                        WHERE substr({PAD}||m.id,-20)>substr({PAD}||?4,-20)
+                     )
+                     SELECT r.channel_id FROM recent r
+                     WHERE (?2 IS NULL OR r.guild_id=?2) AND {}
+                       AND ({direct} OR (r.author_id IS NOT ?1 AND r.body IS NOT NULL AND (
+                         (COALESCE(json_extract(r.body,'$.reply_to.reference_type'),0)=0
+                          AND json_type(r.body,'$.reply_to.message_id')='text')
+                         AND COALESCE(json_extract(r.body,'$.reply_to.referenced.author.id'),
+                           (SELECT p.author_id FROM messages p WHERE p.id=json_extract(r.body,'$.reply_to.message_id') AND p.channel_id=r.channel_id))=?1
+                         OR {notifying})))
+                     GROUP BY r.channel_id
+                     ORDER BY MAX(substr({PAD}||r.id,-20)) DESC, r.channel_id LIMIT ?3",
+                    not_excluded("r.channel_id", "r.guild_id")
+                )
+            }
+        }
+    }
+
+    fn selector(&self) -> Result<Option<String>, StoreError> {
+        Ok(match self {
+            Self::Explicit(ids) => Some(
+                serde_json::to_string(ids)
+                    .map_err(|_| StoreError::Data("invalid explicit sync targets".into()))?,
+            ),
+            Self::Changed | Self::Cached | Self::RefetchPending => None,
+            Self::InboxCandidates {
+                since_message_id, ..
+            } => Some((*since_message_id).to_owned()),
+        })
+    }
+}
+
 fn decode(value: String) -> rusqlite::Result<Value> {
     serde_json::from_str(&value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
@@ -331,6 +470,63 @@ impl Store {
         Ok(self.conn.lock().expect("store lock").query_row("SELECT generation,account_user_id,started_at,refreshed_at,status,discovery_json FROM account_inventory WHERE account_user_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",[user],|r|Ok(AccountInventory{generation:r.get(0)?,account_user_id:r.get(1)?,started_at:r.get(2)?,refreshed_at:r.get(3)?,status:r.get(4)?,discovery:decode(r.get(5)?)?})).optional()?)
     }
 
+    /// Select at most `query.limit` cached channels for a scoped synchronization.
+    ///
+    /// Exclusions are applied in SQL before the limit, so excluded channels never consume it.
+    /// Individual withholding and scope checks remain the caller's responsibility.
+    pub fn scoped_sync_targets(
+        &self,
+        query: &SyncTargetQuery<'_>,
+    ) -> Result<SyncTargets, StoreError> {
+        if matches!(query.selection, SyncTargetSelection::InboxCandidates { .. })
+            && query.account_user_id.is_none()
+        {
+            return Err(StoreError::Data(
+                "inbox candidate targets require the account identity".into(),
+            ));
+        }
+        let selector = query.selection.selector()?;
+        let fetch = i64::from(query.limit) + 1;
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare(&query.selection.sql())?;
+        let mut channel_ids = stmt
+            .query_map(
+                params![query.account_user_id, query.guild_id, fetch, selector],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let truncated = channel_ids.len() > query.limit as usize;
+        channel_ids.truncate(query.limit as usize);
+        Ok(SyncTargets {
+            channel_ids,
+            truncated,
+        })
+    }
+
+    /// Mark one unfinished discovery generation as interrupted, keeping its observed targets.
+    pub fn interrupt_account_inventory(
+        &self,
+        generation: &str,
+        at: &str,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.interrupt_inventory(Some(generation), at, reason)? > 0)
+    }
+
+    /// Mark every unfinished discovery generation interrupted at process restart.
+    pub fn interrupt_account_inventories(&self, at: &str) -> Result<usize, StoreError> {
+        self.interrupt_inventory(None, at, "daemon_restart")
+    }
+
+    fn interrupt_inventory(
+        &self,
+        generation: Option<&str>,
+        at: &str,
+        reason: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.lock().expect("store lock").execute("UPDATE account_inventory SET status='interrupted',discovery_json=json_patch(CASE WHEN json_valid(discovery_json) THEN discovery_json ELSE '{}' END,json_object('complete',json('false'),'interruption',?3,'interrupted_at',?2,'reasons',json_array('inventory_discovery_interrupted','inventory_discovery_not_proven_exhaustive'))) WHERE status='running' AND (?1 IS NULL OR generation=?1)",params![generation,at,reason])?)
+    }
+
     /// Return all retained targets, including blocked and previously seen targets.
     pub fn account_targets(&self, user: &str) -> Result<Vec<AccountTarget>, StoreError> {
         let conn = self.conn.lock().expect("store lock");
@@ -450,7 +646,9 @@ impl Store {
         Ok(ranges)
     }
 
-    /// Schedule untouched targets first, then oldest attempts; blocked targets need explicit intervention.
+    /// Schedule direct messages first, then the most recently active targets, then untouched
+    /// targets and oldest attempts. Targets attempted within the last 15 minutes yield to all
+    /// others so priority cannot starve the fair rotation; blocked targets need intervention.
     pub fn due_account_targets(
         &self,
         user: &str,
@@ -458,7 +656,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<AccountTarget>, StoreError> {
         let conn = self.conn.lock().expect("store lock");
-        let mut stmt=conn.prepare(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT {TARGET_COLUMNS} FROM account_targets WHERE account_user_id=?1 AND history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=account_targets.channel_id) AND (next_check_at IS NULL OR next_check_at<=?2) ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id LIMIT ?3"))?;
+        let mut stmt=conn.prepare(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT {TARGET_COLUMNS} FROM account_targets WHERE account_user_id=?1 AND history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=account_targets.channel_id) AND (next_check_at IS NULL OR next_check_at<=?2) ORDER BY COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0),kind NOT IN (1,3),(SELECT CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER) FROM (SELECT 1) LEFT JOIN channels c ON c.id=account_targets.channel_id LEFT JOIN channel_sync s ON s.channel_id=account_targets.channel_id) DESC NULLS LAST,last_attempt_at IS NOT NULL,attempt_sequence,channel_id LIMIT ?3"))?;
         let targets = stmt
             .query_map(params![user, at, limit], target)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1316,5 +1514,300 @@ mod tests {
                 .as_deref(),
             Some("10")
         );
+    }
+
+    fn listed(id: &str, guild: Option<&str>, kind: i32, last: Option<&str>) -> Channel {
+        Channel {
+            id: id.into(),
+            guild_id: guild.map(Into::into),
+            kind,
+            last_message_id: last.map(Into::into),
+            ..Channel::default()
+        }
+    }
+
+    fn cached(
+        store: &Store,
+        id: &str,
+        channel: &str,
+        guild: Option<&str>,
+        extra: serde_json::Value,
+    ) {
+        let mut value = serde_json::json!({
+            "id": id, "channel_id": channel, "guild_id": guild,
+            "author": {"id": "8"}, "content": "x", "timestamp": "2026-11-01T00:00:00Z"
+        });
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        store
+            .insert_message(&serde_json::from_value(value).unwrap())
+            .unwrap();
+    }
+
+    fn select(store: &Store, query: SyncTargetQuery<'_>) -> SyncTargets {
+        store.scoped_sync_targets(&query).unwrap()
+    }
+
+    #[test]
+    fn inbox_candidate_targets_skip_unrelated_old_and_excluded_channels() {
+        let store = Store::open_in_memory().unwrap();
+        for channel in [
+            listed("100", Some("1"), 0, None),
+            listed("101", Some("1"), 0, None),
+            listed("102", None, 1, None),
+            listed("103", Some("1"), 0, None),
+            listed("104", Some("1"), 0, None),
+            listed("105", Some("9"), 0, None),
+        ] {
+            store.upsert_channel(&channel).unwrap();
+        }
+        cached(
+            &store,
+            "5001",
+            "100",
+            Some("1"),
+            serde_json::json!({"mentions":[{"id":"7"}]}),
+        );
+        cached(
+            &store,
+            "5002",
+            "101",
+            Some("1"),
+            serde_json::json!({"mentions":[{"id":"6"}]}),
+        );
+        cached(&store, "5003", "102", None, serde_json::json!({}));
+        cached(
+            &store,
+            "4000",
+            "103",
+            Some("1"),
+            serde_json::json!({"author":{"id":"7"}}),
+        );
+        cached(
+            &store,
+            "5004",
+            "103",
+            Some("1"),
+            serde_json::json!({"type":19,"message_reference":{"message_id":"4000","channel_id":"103"}}),
+        );
+        cached(
+            &store,
+            "500",
+            "104",
+            Some("1"),
+            serde_json::json!({"mentions":[{"id":"7"}]}),
+        );
+        cached(
+            &store,
+            "5005",
+            "105",
+            Some("9"),
+            serde_json::json!({"mention_everyone":true}),
+        );
+        cached(
+            &store,
+            "5006",
+            "106",
+            Some("1"),
+            serde_json::json!({"message_reference":{"type":1,"message_id":"4000","channel_id":"103"}}),
+        );
+        cached(&store, "5007", "107", Some("1"), serde_json::json!({}));
+        store.conn.lock().unwrap().execute("UPDATE messages SET message_json=json_set(message_json,'$.mentions',json_array('legacy')) WHERE id='5007'",[]).unwrap();
+        store
+            .persist_account_exclusions("7", &["9".into()], &[], "2026-01-01")
+            .unwrap();
+        let query = |replies_only| SyncTargetQuery {
+            account_user_id: Some("7"),
+            guild_id: None,
+            selection: SyncTargetSelection::InboxCandidates {
+                since_message_id: "1000",
+                replies_only,
+            },
+            limit: 10,
+        };
+        let mentions = select(&store, query(false));
+        assert_eq!(mentions.channel_ids, vec!["103", "102", "100"]);
+        assert!(!mentions.truncated);
+        assert_eq!(select(&store, query(true)).channel_ids, vec!["103"]);
+    }
+
+    #[test]
+    fn scoped_targets_truncate_in_sql_and_apply_persisted_exclusions() {
+        let store = Store::open_in_memory().unwrap();
+        for channel in [
+            listed("1", Some("5"), 0, Some("10")),
+            listed("2", Some("5"), 0, Some("30")),
+            listed("3", Some("5"), 0, Some("20")),
+            listed("4", Some("6"), 0, Some("40")),
+        ] {
+            store.upsert_channel(&channel).unwrap();
+        }
+        cached(&store, "50", "8", Some("5"), serde_json::json!({}));
+        store
+            .persist_account_exclusions("7", &["6".into()], &["2".into()], "2026-01-01")
+            .unwrap();
+        let cached_page = select(
+            &store,
+            SyncTargetQuery {
+                account_user_id: Some("7"),
+                guild_id: None,
+                selection: SyncTargetSelection::Cached,
+                limit: 2,
+            },
+        );
+        assert_eq!(cached_page.channel_ids, vec!["8", "3"]);
+        assert!(cached_page.truncated);
+        let changed = select(
+            &store,
+            SyncTargetQuery {
+                account_user_id: Some("7"),
+                guild_id: Some("5"),
+                selection: SyncTargetSelection::Changed,
+                limit: 2,
+            },
+        );
+        assert_eq!(changed.channel_ids, vec!["3", "1"]);
+        assert!(!changed.truncated);
+        let unrestricted = select(
+            &store,
+            SyncTargetQuery {
+                account_user_id: None,
+                guild_id: None,
+                selection: SyncTargetSelection::Changed,
+                limit: 10,
+            },
+        );
+        assert_eq!(unrestricted.channel_ids, vec!["4", "2", "3", "1"]);
+    }
+
+    #[test]
+    fn explicit_targets_are_filtered_individually_by_guild_and_exclusion() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_channel(&listed("1", Some("5"), 0, None))
+            .unwrap();
+        store
+            .upsert_channel(&listed("2", Some("5"), 0, None))
+            .unwrap();
+        cached(&store, "50", "3", Some("5"), serde_json::json!({}));
+        store
+            .persist_account_exclusions("7", &[], &["2".into()], "2026-01-01")
+            .unwrap();
+        let ids: Vec<String> = ["3", "1", "2", "1", "999"].map(String::from).to_vec();
+        let explicit = |guild_id, limit| SyncTargetQuery {
+            account_user_id: Some("7"),
+            guild_id,
+            selection: SyncTargetSelection::Explicit(&ids),
+            limit,
+        };
+        assert_eq!(
+            select(&store, explicit(Some("5"), 10)).channel_ids,
+            vec!["1", "3"]
+        );
+        let unscoped = select(&store, explicit(None, 2));
+        assert_eq!(unscoped.channel_ids, vec!["1", "3"]);
+        assert!(unscoped.truncated);
+    }
+
+    #[test]
+    fn due_targets_prefer_direct_messages_then_recent_activity() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let targets = [
+            listed("1", Some("42"), 0, None),
+            listed("2", Some("42"), 0, Some("50")),
+            listed("3", Some("42"), 0, Some("90")),
+            listed("4", None, 1, Some("10")),
+            listed("5", Some("42"), 0, None),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01")
+            .unwrap();
+        store
+            .record_account_attempt("me", "1", "2026-01-02")
+            .unwrap();
+        let due: Vec<_> = store
+            .due_account_targets("me", "2026-01-03", 10)
+            .unwrap()
+            .into_iter()
+            .map(|target| target.channel_id)
+            .collect();
+        assert_eq!(due, vec!["4", "3", "2", "5", "1"]);
+        store
+            .record_account_attempt("me", "4", "2026-01-03T00:00:00Z")
+            .unwrap();
+        let rotated = store
+            .due_account_targets("me", "2026-01-03T00:05:00Z", 10)
+            .unwrap();
+        assert_eq!(rotated.last().unwrap().channel_id, "4");
+        assert_eq!(rotated[0].channel_id, "3");
+    }
+
+    #[test]
+    fn refetch_targets_only_include_channels_with_pending_metadata() {
+        let store = Store::open_in_memory().unwrap();
+        cached(&store, "10", "1", Some("5"), serde_json::json!({}));
+        cached(&store, "20", "2", Some("5"), serde_json::json!({}));
+        cached(&store, "30", "3", Some("6"), serde_json::json!({}));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET message_json=NULL WHERE id IN ('10','30')",
+                [],
+            )
+            .unwrap();
+        let page = select(
+            &store,
+            SyncTargetQuery {
+                account_user_id: None,
+                guild_id: Some("5"),
+                selection: SyncTargetSelection::RefetchPending,
+                limit: 10,
+            },
+        );
+        assert_eq!(page.channel_ids, vec!["1"]);
+    }
+
+    #[test]
+    fn interrupted_inventory_is_no_longer_reported_running() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "done", "2026-01-01")
+            .unwrap();
+        store
+            .finish_account_inventory("done", "2026-01-01", &serde_json::json!({}))
+            .unwrap();
+        store
+            .begin_account_inventory("me", "inventory:j", "2026-01-02")
+            .unwrap();
+        assert!(store
+            .interrupt_account_inventory("inventory:j", "2026-01-03", "budget_timeout")
+            .unwrap());
+        assert!(!store
+            .interrupt_account_inventory("done", "2026-01-03", "budget_timeout")
+            .unwrap());
+        let inventory = store.account_inventory("me").unwrap().unwrap();
+        assert_eq!(inventory.generation, "inventory:j");
+        assert_eq!(inventory.status, "interrupted");
+        assert_eq!(inventory.discovery["interruption"], "budget_timeout");
+        assert_eq!(inventory.discovery["complete"], false);
+        store
+            .begin_account_inventory("me", "inventory:k", "2026-01-04")
+            .unwrap();
+        assert_eq!(
+            store.interrupt_account_inventories("2026-01-05").unwrap(),
+            1
+        );
+        let restarted = store.account_inventory("me").unwrap().unwrap();
+        assert_eq!(restarted.status, "interrupted");
+        assert_eq!(restarted.discovery["interruption"], "daemon_restart");
     }
 }

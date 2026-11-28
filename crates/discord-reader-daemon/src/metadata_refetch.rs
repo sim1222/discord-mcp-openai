@@ -7,6 +7,7 @@ use discord_store::{Store, StoreError};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::cancellation::CancelSignal;
 use crate::message_lookup::MessageLookup;
 
 /// Retained messages awaiting authentic metadata, ordered newest first.
@@ -135,6 +136,9 @@ fn cache_failure(channel: &str, error: StoreError) -> Value {
 }
 
 /// Attempts each selected pending row once; refreshed rows persist as the resume state.
+///
+/// Cancellation is checked before every attempt and races the in-flight lookup; a cancelled
+/// run reports `cancelled` with its continuation cursors and skips the remaining-row count.
 pub(crate) async fn run_refetch(
     cache: &dyn RefetchCache,
     lookup: &dyn MessageLookup,
@@ -142,6 +146,7 @@ pub(crate) async fn run_refetch(
     channels: &[String],
     max_messages: u32,
     refetch_before: &HashMap<String, String>,
+    cancel: &CancelSignal,
 ) -> RefetchReport {
     let mut report = RefetchReport {
         scope: "refetch",
@@ -162,6 +167,9 @@ pub(crate) async fn run_refetch(
         let mut channel_exhausted = false;
         let mut before = refetch_before.get(channel).cloned();
         while report.attempted < u64::from(max_messages) {
+            if cancel.is_cancelled() {
+                break;
+            }
             match cache.withheld(channel) {
                 Ok(false) => {}
                 Ok(true) => {
@@ -186,12 +194,15 @@ pub(crate) async fn run_refetch(
                 channel_exhausted = true;
                 break;
             };
+            let Some(outcome) = cancel.run(lookup.lookup(channel, &id)).await else {
+                break;
+            };
             before = Some(id.clone());
             report
                 .next_refetch_before
                 .insert(channel.clone(), id.clone());
             report.attempted += 1;
-            match lookup.lookup(channel, &id).await {
+            match outcome {
                 Ok(located) => match cache.save(&located.message) {
                     Ok(()) => report.refetched += 1,
                     Err(error) => {
@@ -207,12 +218,23 @@ pub(crate) async fn run_refetch(
         if channel_exhausted && report.failures.len() == failures_before {
             report.channels_done += 1;
         }
-        if cache_failed {
+        if cache_failed || cancel.is_cancelled() {
             break;
         }
     }
+    if cancel.is_cancelled() && !cache_failed {
+        report.status = "cancelled";
+        progress.record(&report);
+        return report;
+    }
     let mut remaining = 0;
     for channel in channels {
+        if cancel.is_cancelled() {
+            report.remaining_channels.clear();
+            report.status = "cancelled";
+            progress.record(&report);
+            return report;
+        }
         match cache.remaining(channel) {
             Ok(count) => {
                 remaining += count;
@@ -257,6 +279,7 @@ pub(crate) async fn run_refetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cancellation::CancelSignal;
     use crate::message_lookup::{LocatedMessage, LookupError};
     use async_trait::async_trait;
     use std::sync::Mutex;
@@ -344,6 +367,7 @@ mod tests {
             &["200".into()],
             10,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -365,6 +389,7 @@ mod tests {
             &["200".into()],
             1,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(report.status, "paused");
@@ -390,6 +415,7 @@ mod tests {
             &["200".into()],
             10,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(report.status, "done");
@@ -423,6 +449,7 @@ mod tests {
             &["200".into()],
             10,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(report.status, "failed");
@@ -460,6 +487,7 @@ mod tests {
             &["200".into()],
             10,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(report.status, "done_with_gaps");
@@ -521,6 +549,7 @@ mod tests {
             &["200".into()],
             1,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(first.status, "paused");
@@ -532,6 +561,7 @@ mod tests {
             &["200".into()],
             1,
             &HashMap::new(),
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(retry.refetched, 0);
@@ -542,6 +572,7 @@ mod tests {
             &["200".into()],
             1,
             &first.next_refetch_before,
+            &CancelSignal::new(),
         )
         .await;
         assert_eq!(continued.refetched, 1);
@@ -560,5 +591,51 @@ mod tests {
             .known_view()
             .is_none());
         assert!(store.coverage("200").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_in_flight_lookup_and_keeps_rows_pending() {
+        struct PendingLookup(CancelSignal);
+        #[async_trait]
+        impl MessageLookup for PendingLookup {
+            async fn lookup(&self, _: &str, _: &str) -> Result<LocatedMessage, LookupError> {
+                self.0.cancel();
+                std::future::pending().await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = legacy_store(&dir.path().join("cancel.sqlite3"));
+        let cache = SqliteRefetchCache::new(Arc::clone(&store));
+        let signal = CancelSignal::new();
+        let progress = Progress::default();
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_refetch(
+                &cache,
+                &PendingLookup(signal.clone()),
+                &progress,
+                &["200".into(), "300".into()],
+                10,
+                &HashMap::new(),
+                &signal,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, "cancelled");
+        assert_eq!(report.attempted, 0);
+        assert!(report.next_refetch_before.is_empty());
+        assert_eq!(report.refetched, 0);
+        assert_eq!(report.remaining, None);
+        assert_eq!(
+            progress.0.lock().unwrap().last().unwrap().status,
+            "cancelled"
+        );
+        assert!(store
+            .get_message("20")
+            .unwrap()
+            .unwrap()
+            .known_view()
+            .is_none());
     }
 }

@@ -62,7 +62,8 @@ MCP publishes machine-readable input schemas for these tools.
 | `get_account_coverage`, `get_sync_status` | `guild_id?: string`, `channel_id?: string`, `include_details?: boolean = false`, `limit?: integer (1..100) = 50`, `cursor?: string` |
 | `start_account_sync` | Strict allowlists/exclusions, independent discovery/body/message/time budgets, cached `dry_run`, and fair-round limits; see integrated safety contract below |
 | `get_sync_progress` | `job_id: string` |
-| `cancel_sync` | `job_id: string` (local account jobs only) |
+| `start_sync` | `scope?: "changed_channels" | "all" | "mentions" | "replies" | "refetch" = "changed_channels"`, `guild_id?: string`, `channel_ids?: string[] (1..2000)`, `max_channels?: integer (1..2000) = 200`, `max_messages?: integer (1..1000) = 100`, `refetch_before?: object` (refetch only); see scoped sync jobs below |
+| `cancel_sync` | `job_id: string` (durable local account jobs and in-memory scoped `sync-*` jobs) |
 | `record_inbox_state` | `channel_id: string`, `message_id: string`, `notified_at?: timestamp`, `snoozed_until?: timestamp`, `action_required?: boolean`, `action_evidence?: string`, `completed_at?: timestamp`, `completion_evidence?: string` |
 | `list_mentions`, `list_replies` | Existing scope/window/limit/refresh fields; `next_cursor` is now an opaque snapshot cursor |
 
@@ -456,6 +457,76 @@ beyond the deadline; the next check stops retrieval and preserves incomplete
 coverage. Candidate listing still loads the retained fair queue, rather than
 claiming that all account-wide preprocessing has constant cost.
 
+
+### Scoped sync jobs (`start_sync`)
+
+Target selection runs before the job is admitted and is bounded in SQL: at most
+`max_channels` (default 200, maximum 2000) channels are selected, and the account's
+persisted channel/guild exclusions are filtered out before the limit so excluded
+channels never consume it. Selected channels then pass the individual withholding
+and scope checks; failures are counted in `channels_withheld`. The response and the
+progress report `channels_total` (channels the job will read), `channels_withheld`,
+`channels_truncated` (more channels matched than the cap) and `max_channels`.
+
+| Scope | Candidate channels (newest activity first) |
+|---|---|
+| `changed_channels` | Listed channels whose `last_message_id` exceeds the local sync cursor |
+| `mentions` | Channels with retained messages from the last 7 days (snowflake window over the recent-message index) that are DMs/group DMs, mention the account directly, mention any role or @everyone/@here, or reply (not forward) to an account message; malformed retained metadata is skipped |
+| `replies` | As `mentions`, restricted to replies to account messages |
+| `all` | Every cached channel (listings, sync rows and retained messages) |
+| `refetch` | Channels holding retained messages whose metadata still requires refetch |
+| explicit `channel_ids` | Only the named IDs, deduplicated and checked individually; the cache is not enumerated |
+
+`mentions`/`replies` need the authenticated account ID and resolve it (one memoized
+`GET /users/@me`) when it is not cached. Candidate selection reads only the local
+cache; it is a refresh heuristic, not inbox completeness evidence. Exclusions
+inherited through a thread's parent are enforced by the individual check after the
+SQL limit, so such threads can still occupy part of `max_channels`.
+
+Only one scoped job runs at a time; the slot is reserved before identity lookup and
+target selection (a failed preparation releases it without leaving a job). A second
+`start_sync` while one is active fails with RPC `-32007`, `code: "SYNC_JOB_RUNNING"`,
+`retryable: true` and `running_job_id`. Scoped jobs are independent of
+`start_account_sync`, which keeps its own single-job lock.
+
+Scoped job states: `queued` → `running` → `done` | `done_with_gaps` | `paused`
+(refetch attempt budget reached) | `failed` | `cancelled`; `cancelling` is shown
+between a cancel request and the worker stopping. `cancel_sync` on a non-terminal
+scoped job returns `cancel_requested: true` and `status: "cancelling"`. Cancellation
+is checked before every channel (or refetch attempt) and raced against the
+in-flight Discord GET, which is abandoned; the abandoned channel is neither counted
+done nor failed and gets no checkpoint. The final status is `cancelled`, and the
+progress so far (`channels_done`, `channels_failed`, `channels_remaining`, refetch
+cursors) is retained. A refetch cancelled mid-run reports `remaining: null` instead
+of recounting pending rows, and its `next_refetch_before` cursor is not advanced past
+the abandoned lookup, so resuming retries that row. Cancelling a finished scoped job returns
+`cancel_requested: false` with its terminal `status`. Durable account jobs keep the
+page-boundary cancellation described above. Scoped job state is in memory only
+(the newest 32 finished jobs are retained) and is lost on daemon restart.
+
+The daemon logs scoped job start (job ID, scope, target count), progress every 25
+channels or 10 seconds (processed, failed, remaining), and finish/cancel (status,
+elapsed time, counts) at `info`, and failures at `warn`. Logs never contain
+channel names, message content, URLs with queries, or credentials.
+
+### Account inventory interruption and round ordering
+
+Each account discovery writes the inventory generation `inventory:<job_id>` with
+status `running`. If the job's time budget expires or the job fails before discovery
+finishes, that generation is marked `interrupted` (`discovery.interruption` holds
+the cause, e.g. `budget_timeout`, and `discovery.complete` is `false`); at daemon
+startup every still-`running` generation is marked `interrupted` with
+`daemon_restart`, next to interrupting account jobs. Observed targets of an
+interrupted generation are retained. Exclusions and retained discovery blocks are
+loaded once per discovery run; per-target withholding checks still run live.
+
+Due account targets are ordered DMs and group DMs first, then by most recent
+listed activity (`last_message_id`, descending; unknown activity last), then by the
+existing fair order (untouched first, then oldest attempt sequence). Targets attempted
+within the last 15 minutes yield to every other due target, and retry delays
+(`next_check_at`) still gate eligibility, so priority targets with full pages cannot
+monopolize consecutive rounds. Account coverage's inventory summary exposes
+`discovery.interruption` and `discovery.interrupted_at`.
 
 ### Nullable role labels and error aliases
 

@@ -323,7 +323,13 @@ pub struct SyncStartParams {
     /// Exclusive per-channel boundaries from a previous refetch job.
     #[serde(default)]
     pub refetch_before: Option<std::collections::HashMap<String, String>>,
+    /// Cap on selected channels, 1..=2000, defaults to 200; applied before policy checks.
+    #[serde(default)]
+    pub max_channels: Option<u32>,
 }
+
+/// Upper bound for `start_sync` `max_channels` and explicit `channel_ids`.
+pub(crate) const MAX_SYNC_CHANNELS: u32 = 2000;
 
 /// Scope for a read-state observation; IDs are Discord snowflake strings.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -659,6 +665,19 @@ pub(crate) fn validate_sync_start(params: &SyncStartParams) -> Result<(), RpcErr
                 "channel_ids must be a nonempty list of positive Discord ID strings",
             ));
         }
+        if channels.len() > MAX_SYNC_CHANNELS as usize {
+            return Err(RpcError::invalid_params(format!(
+                "channel_ids must contain at most {MAX_SYNC_CHANNELS} IDs"
+            )));
+        }
+    }
+    if params
+        .max_channels
+        .is_some_and(|max| !(1..=MAX_SYNC_CHANNELS).contains(&max))
+    {
+        return Err(RpcError::invalid_params(format!(
+            "max_channels must be between 1 and {MAX_SYNC_CHANNELS}"
+        )));
     }
     if let Some(boundaries) = &params.refetch_before {
         if scope != "refetch" {
