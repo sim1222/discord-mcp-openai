@@ -556,7 +556,7 @@ impl Store {
         }
         let selector = query.selection.selector()?;
         let fetch = i64::from(query.limit) + 1;
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(&query.selection.sql())?;
         let mut channel_ids = stmt
             .query_map(
@@ -761,7 +761,7 @@ impl Store {
         user: &str,
         at: &str,
     ) -> Result<(i64, Vec<(AccountTarget, i64)>), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let attempts: i64 = conn.query_row(
             "SELECT COALESCE(MAX(attempt_sequence),0) FROM account_targets WHERE account_user_id=?1",
             params![user],
