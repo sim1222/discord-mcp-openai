@@ -24,8 +24,11 @@ and unproven replies in `classification_unresolved`. No nested message history
 or per-channel coverage arrays are returned. The escaped successful MCP response
 fits within 32 KiB for ordinary JSON-RPC request IDs. The daemon stops waiting
 after two seconds, and the MCP tool after three seconds; scheduling, transport,
-and connector overhead are additional. Cache-lock contention returns retryable
-`CACHE_BUSY`. These are waiting budgets, not a guarantee that a live Discord
+and connector overhead are additional. The page's cache read runs on the
+blocking pool under that two-second limit: once it elapses (or the client
+disconnects) the running SQL is interrupted and its read connection returned,
+and the call fails with retryable `RECENT_MENTIONS_TIMEOUT`. When no read
+connection is idle the call fails at once with retryable `CACHE_BUSY`. These are waiting budgets, not a guarantee that a live Discord
 notification will be available within that time.
 
 Rows whose guild, channel, or (for a cached thread) parent channel is in the
@@ -92,9 +95,10 @@ never classified or returned and do not count toward `rows_examined`,
 `rows_visited` or the key-ordered batch size. `checked.messages_excluded`
 counts excluded rows whose message ID lies in the window's snowflake range,
 from index arithmetic (index entries of a chunk minus the non-excluded rows
-read), plus excluded rows found by the older residual timestamp walk, which
-labels them within its own row limit. Excluded rows of the newer residual walk
-(IDs above the window) are skipped uncounted. A non-zero count adds the
+read), plus excluded rows of the older residual timestamp walk, counted by a
+separate statement over the key range each residual batch covered (at most
+50,000 per batch call, so the count is then a lower bound). Excluded rows of
+the newer residual walk (IDs above the window) are skipped uncounted. A non-zero count adds the
 coverage reason `account_exclusions_applied`. A requested
 `guild_id`/`channel_id` that is itself excluded (or whose cached guild/parent
 is) short-circuits: no rows are read, `checked.scope_excluded=true` and
@@ -113,16 +117,56 @@ startup); otherwise the tools return `IDENTITY_NOT_INITIALIZED`.
 `invalid_params`). It fetches up to 100 recent messages for the requested
 channel, or for at most the 10 most recently active non-excluded listed
 channels of the guild, before the cached scan. All channel fetches share one
-20 s budget: a fetch still running when it ends is cancelled, and channels not
-tried are skipped. Each failed or skipped channel is recorded in
+20 s budget (less when the request deadline below leaves less): a fetch still
+running when it ends is cancelled, and channels not tried are skipped. Each failed or skipped channel is recorded in
 `checked.refresh_failures` (`channel_id`, `reason` = `request_failed` or
-`refresh_budget_exhausted`, `attempted`, `rpc_code`, structured `error`) and
+`refresh_budget_exhausted`, `attempted`, `rpc_code`, structured `error`; when
+the guild's channels cannot be listed because the cache is busy, one entry with
+`guild_id`, `channel_id=null` and `reason="refresh_targets_unavailable"`) and
 adds the coverage reason `refresh_failed` instead of aborting the scan;
-successful ones are listed in `checked.refreshed_channels`. The cached scan
-then runs with its own budgets below, so a refresh call stays well inside the
-RPC deadline and always returns partial results. Only the
+successful ones are listed in `checked.refreshed_channels`. Only the
 refresh path may resolve the identity with a live GET. This is bounded
 retrieval, not a requested-time backfill.
+
+### Request deadline
+
+Each `list_mentions` / `list_replies` call has one absolute deadline 60 s after
+the daemon starts it, well below the 80 s RPC deadline, shared by identity
+resolution, refresh, the cached scan, coverage, enrichment and the snapshot
+write. Identity resolution and refresh must leave 25 s for the cached part; an
+identity GET still running then fails the call with `DAEMON_DEADLINE_EXCEEDED`
+(`deadline_ms` is the 35 s identity limit).
+The scope check, the refresh channel listing, snapshot continuation and the
+cached scan run on the blocking pool with the request's cache limit: dropping
+the request (client disconnect, RPC deadline) interrupts running SQL, abandons
+connection and lock waits, and rolls back an uncommitted snapshot (a commit
+hook rejects the commit itself once the request is cancelled), so a client
+that disconnects before the snapshot commits never leaves one behind. A
+disconnect after the commit, while the response is in flight, keeps it. Inside the cached part
+each phase ends at its own instant, then later phases still run:
+
+| Phase | Ends at | When it ends |
+| --- | --- | --- |
+| Walk | 15 s after it starts, at most 8 s before the deadline | `truncated_reason="time_budget"` |
+| Coverage reads and evaluation | 3 s before the deadline | reason `coverage_time_budget`, `complete=false`; channels not assessed are left out (`channels_evaluated`) |
+| Enrichment | 20 s after the walk starts, at most 3 s before the deadline | hits returned with `enriched=false` |
+| Snapshot write | 1 s before the deadline | first page without a snapshot (below) |
+
+A phase also ends when the cache stays busy (no read connection, or the writer
+held by other work) until its end; this is reported exactly like running out
+of time, so a busy cache yields a partial response, not an error. If even the
+exclusion generation cannot be read in time, nothing is scanned:
+`scan_truncated=true`, `truncated_reason="time_budget"`,
+`account_exclusions_generation=null`.
+
+When the snapshot cannot be written before its phase ends, the response is
+still the first page of the observation: `snapshot_unavailable=true`,
+`snapshot_id`, `snapshot_created_at` and `next_cursor` are `null` and
+`has_more=false`. Matches beyond the first page are not returned
+(`checked.mentions_withheld`); when there are any, coverage gets
+`complete=false` with reason `snapshot_unavailable`. Retry later, or narrow
+the scope, to page through all matches. Saved responses carry
+`snapshot_unavailable=false` and `mentions_withheld=0`.
 
 ## Classification and paging
 
@@ -159,9 +203,18 @@ pass it unchanged with the same scope, window and list mode. Continuation reject
 `refresh=true` and another account. The cursor is not a Discord message ID.
 Each snapshot records `checked.account_exclusions_generation`, the number of
 the account's persisted exclusions read before the scan touched any row
-(exclusions are append-only). Continuation compares it with the current count,
-so after a new exclusion (for example through `start_account_sync`), even one
-added while the scan was running, a cursor fails with `invalid_params`
+(exclusions are append-only). The snapshot is only inserted in a write
+transaction that first re-reads that count. If an exclusion was added while
+the scan ran, nothing is saved and the scan is repeated once when walk time
+remains; otherwise (or if it changes again) the response carries no matches at
+all (any of them may be excluded now; `checked.mentions_withheld` counts them),
+no snapshot (`snapshot_unavailable=true`), coverage reason
+`exclusions_changed_during_scan` and `complete=false`. A response returned
+without a snapshot because the write could not run in time is checked the same
+way through a read connection first; if that check cannot finish before the
+deadline either, the scan-start generation is trusted. Continuation compares
+the recorded generation with the current count, so after a new exclusion (for
+example through `start_account_sync`) a cursor fails with `invalid_params`
 ("account exclusions changed since this inbox snapshot; start a new scan")
 instead of replaying excluded matches. `get_read_state` snapshots are not
 affected.
@@ -180,8 +233,9 @@ affected.
 | `messages_prefiltered` | Rows proven non-matching in SQL; included in `messages_classified` |
 | `messages_excluded` | Excluded rows skipped inside the window's snowflake ID range; not classified |
 | `rows_examined` / `rows_visited` | Non-excluded rows read / non-excluded index entries visited, any timestamp |
-| `enrichment_truncated` / `mentions_unenriched` | The total time budget ended before every hit got read, workflow and delivery evidence |
+| `enrichment_truncated` / `mentions_unenriched` | The enrichment phase ended before every hit got read, workflow and delivery evidence |
 | `response_truncated` / `mentions_dropped` | The oldest hits dropped so the snapshot fits its byte budget |
+| `mentions_withheld` | Matches not returned because no snapshot could be saved for later pages |
 
 `channels_scanned` counts channels with available messages classified in the
 window; `channels_skipped` counts coverage-evidence channels without such
@@ -196,13 +250,13 @@ all classification dependencies.
 
 The scan walks the v6 recent-message indexes (`messages_recent_idx`,
 `messages_guild_recent_idx`, `messages_channel_recent_idx`) newest-first by
-zero-padded message ID, each batch under a short store lock inside a blocking
-worker. A batch reads one chunk of 1000 index entries (counted from the index
+zero-padded message ID, each batch in its own read transaction on a pooled read
+connection inside a blocking worker. A batch reads one chunk of 1000 index entries (counted from the index
 alone), then the non-excluded rows of that chunk, both in one read
 transaction; chunks made only of excluded rows are skipped, up to 50,000
 excluded entries or 64 chunk statements per batch call, before control returns
-to the budget checks. The older residual walk labels excluded rows within its
-1000-row limit (they do not count as visited). Window filtering stays exact: every
+to the budget checks. The older residual walk also skips excluded rows before
+its 1000-row limit (they do not count as visited) and counts them separately. Window filtering stays exact: every
 visited row is checked against the RFC3339 bounds in Rust. Snowflake bounds
 only skip rows: the main walk covers IDs whose snowflake time lies inside the
 window, and two residual walks visit rows outside that ID range whose stored
@@ -226,14 +280,13 @@ relies on metadata being written by the daemon's compact serializer.
 
 Budgets per scan: 50,000 examined rows, 2,000,000 visited non-excluded index
 entries, 64 MiB of parsed metadata, 1,000 matches and 15 s of wall clock for
-the walk. The whole list path has a 20 s budget: hits whose read, workflow and
-delivery evidence would be loaded after it are still returned, marked
-`enriched=false` with `read_status="unknown"`,
-`read_status_reason="enrichment_time_budget"`, `notification_status` and
-`completion_status` `unknown` and null workflow fields, and
-`checked.enrichment_truncated=true`. Coverage evaluation and the snapshot write
-run after that deadline; their size is bounded by the evidence caps below, not
-by the clock. The serialized snapshot, with room reserved for the paging
+the walk. Coverage is assessed next, then enrichment: hits whose read, workflow
+and delivery evidence would be loaded after the enrichment phase ends (see the
+request deadline) are still returned, marked `enriched=false` with
+`read_status="unknown"`, `read_status_reason="enrichment_time_budget"`,
+`notification_status` and `completion_status` `unknown` and null workflow
+fields, and `checked.enrichment_truncated=true`. Enrichment reads use the read
+connections, never the writer. The serialized snapshot, with room reserved for the paging
 fields, is capped at 2 MiB: the oldest hits are dropped to fit, `checked.response_truncated=true`
 and `mentions_dropped` report it, and coverage gets `complete=false` with
 reason `response_size_budget`. When a budget
@@ -257,13 +310,15 @@ milliseconds; no IDs or contents.
 
 The `coverage` object contains `requested_window`, `requested_id_window`,
 `checked_ranges`, `uncovered_ranges`, `cached_history`, `channels_checked`,
-`channels_total_known`, `complete`, `history_complete`, `observation_scope`,
+`channels_evaluated`, `channels_total_known`, `complete`, `history_complete`, `observation_scope`,
 and `reasons`. Listed evidence is bounded: at most 1,000 `checked_ranges` and
 1,000 `uncovered_ranges` entries, at most 200 `cached_history` channels, and 10
 stored ranges per channel (`ranges_total` has the count). The totals
 `checked_ranges_total`, `uncovered_ranges_total` and `cached_history_total`
 and `evidence_truncated` report the cut; completeness and reasons are still
-evaluated over every channel.
+evaluated over every channel assessed before the coverage phase ends
+(`channels_evaluated` of `channels_total_known`; fewer adds
+`coverage_time_budget`).
 
 `requested_window` records normalized UTC bounds, inclusive boundary flags,
 and `scope` (`time_window` or `cached_history` for two omitted bounds).
@@ -301,8 +356,9 @@ Reasons include `open_window_bound`, `unknown_channel_inventory`,
 `no_confirmed_coverage`, `uncovered_requested_range`,
 `metadata_requires_refetch`, `classification_unresolved`,
 `guild_unverified`, the scan-level `scan_budget_exhausted`,
-`account_exclusions_applied`, `scope_excluded`, `refresh_failed` and
-`response_size_budget`, plus `window_outside_snowflake_horizon` for later-than-
+`account_exclusions_applied`, `scope_excluded`, `refresh_failed`,
+`response_size_budget`, `coverage_time_budget`, `snapshot_unavailable` and
+`exclusions_changed_during_scan`, plus `window_outside_snowflake_horizon` for later-than-
 representable timestamps. A complete retrieval interval can still have classification
 uncertainty: empty `uncovered_ranges` alone does not imply `complete=true`.
 
@@ -344,7 +400,9 @@ rate limits, edits/deletions, and restart behavior, needs separate live testing.
 old exclusive message-ID cursor. Keep scope, window and list mode unchanged;
 refresh-on-resume fails. Entries, coverage, read evidence and explicit local
 workflow are frozen at capture; edits/new messages do not change subsequent pages.
-Snapshots survive restart and have no time-based pruning; a new account exclusion deletes that account's snapshots.
+Snapshots survive restart and have no time-based pruning. Snapshot deletion is
+not implemented: a new account exclusion leaves existing snapshots stored but
+makes their cursors fail (generation rejection, see above).
 Incoming confirmed DM/group DM messages are classified as `dm`/`group_dm` when
 there is no stronger direct/reply match. Unknown channel kind is not guessed.
 Fresh independently observed Gateway ACK positions can supply read comparison;

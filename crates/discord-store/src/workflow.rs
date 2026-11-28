@@ -204,12 +204,7 @@ impl Store {
         message: &str,
     ) -> Result<Option<WorkflowRevision>, StoreError> {
         validate_ids(user, channel, message)?;
-        load_revision(
-            &self.conn.lock().expect("store lock"),
-            user,
-            channel,
-            message,
-        )
+        load_revision(&*self.reader()?, user, channel, message)
     }
 
     /// Apply only explicit fields if the retained revision still matches.
@@ -274,6 +269,25 @@ mod tests {
             message_id: "300".into(),
             ..InboxWorkflow::default()
         }
+    }
+
+    #[test]
+    fn inbox_evidence_reads_proceed_while_a_write_holds_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("cache.sqlite3")).unwrap();
+        store.record_inbox_workflow(&state()).unwrap();
+        let writer = store.writer().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let bounded = store.bounded(crate::sqlite::AccessLimit::until(
+            std::time::Instant::now() + std::time::Duration::from_millis(500),
+        ));
+        let revision = bounded.inbox_workflow_revision("7", "200", "300").unwrap();
+        assert_eq!(revision.unwrap().version, 1);
+        let delivery = bounded
+            .notification_delivery_summary("7", "200", "300")
+            .unwrap();
+        assert_eq!(delivery.notification_status, "not_recorded");
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]

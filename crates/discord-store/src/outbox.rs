@@ -463,7 +463,7 @@ impl Store {
         message: &str,
     ) -> Result<NotificationDeliverySummary, StoreError> {
         validate_ids(user, channel, message)?;
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let (delivered, ambiguous, pending, total, latest): (i64,i64,i64,i64,Option<String>) = conn.query_row(
             "SELECT COALESCE(SUM(json_extract(entry_json,'$.status')='delivered'),0), COALESCE(SUM(json_extract(entry_json,'$.status')='ambiguous_delivery'),0), COALESCE(SUM(json_extract(entry_json,'$.status') IN ('queued','claimed','sending')),0), COUNT(*), (SELECT json_extract(delivery.entry_json,'$.delivered_at') FROM notification_outbox delivery WHERE delivery.account_user_id=?1 AND delivery.channel_id=?2 AND delivery.message_id=?3 AND json_extract(delivery.entry_json,'$.status')='delivered' ORDER BY julianday(json_extract(delivery.entry_json,'$.delivered_at')) DESC,delivery.rowid DESC LIMIT 1) FROM notification_outbox WHERE account_user_id=?1 AND channel_id=?2 AND message_id=?3",
             params![user,channel,message], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?;

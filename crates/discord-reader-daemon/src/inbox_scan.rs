@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
-use discord_api::account_observation::ReadStateObservation;
+use discord_api::account_observation::{AccountObservation, ReadStateObservation};
 use discord_api::types::MessageView;
 use discord_store::sqlite::inbox_candidates::{
     InboxCandidateReader, InboxCandidateRow, InboxCandidateScan, InboxRowContent, InboxScanQuery,
 };
+use discord_store::sqlite::snapshots::InboxSnapshotSave;
+use discord_store::sqlite::AccessLimit;
 use discord_store::{Store, StoreError};
 use serde_json::{json, Value};
 
@@ -35,6 +37,12 @@ pub(crate) struct Budgets {
     pub time: Duration,
     /// Wall clock for the whole list path; per-hit enrichment stops once it is spent.
     pub total_time: Duration,
+    /// Time the walk leaves before the request deadline for coverage, enrichment and the snapshot.
+    pub scan_reserve: Duration,
+    /// Time coverage and enrichment leave before the request deadline for the snapshot write.
+    pub evidence_reserve: Duration,
+    /// Time the snapshot write leaves before the request deadline for the first page.
+    pub save_reserve: Duration,
     /// Serialized snapshot size; the oldest hits are dropped to fit.
     pub max_response_bytes: usize,
     pub batch_rows: u32,
@@ -51,10 +59,80 @@ impl Default for Budgets {
             hits: 1_000,
             time: Duration::from_secs(15),
             total_time: Duration::from_secs(20),
+            scan_reserve: Duration::from_secs(8),
+            evidence_reserve: Duration::from_secs(3),
+            save_reserve: Duration::from_secs(1),
             max_response_bytes: 2 * 1024 * 1024,
             batch_rows: 1_000,
             max_row_metadata_bytes: 256 * 1024,
         }
+    }
+}
+
+/// Wall clock of one `list_mentions` / `list_replies` request, from RPC start to its response.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestBudget {
+    /// Absolute budget, kept below the RPC deadline so a partial response is still delivered.
+    pub total: Duration,
+    /// Time identity resolution and refresh leave for the cached scan and its snapshot.
+    pub list_reserve: Duration,
+    pub scan: Budgets,
+}
+
+impl Default for RequestBudget {
+    fn default() -> Self {
+        Self {
+            total: Duration::from_secs(60),
+            list_reserve: Duration::from_secs(25),
+            scan: Budgets::default(),
+        }
+    }
+}
+
+/// Absolute end of each phase of one list call.
+struct Schedule {
+    scan: Instant,
+    coverage: Instant,
+    enrichment: Instant,
+    save: Instant,
+    /// End of the exclusion check of a response returned without a snapshot.
+    verify: Instant,
+}
+
+impl Schedule {
+    fn new(started: Instant, deadline: Instant, budgets: &Budgets) -> Self {
+        let before_end = |reserve: Duration| deadline.checked_sub(reserve).unwrap_or(started);
+        let evidence = before_end(budgets.evidence_reserve);
+        Self {
+            scan: (started + budgets.time).min(before_end(budgets.scan_reserve)),
+            coverage: evidence,
+            enrichment: (started + budgets.total_time).min(evidence),
+            save: before_end(budgets.save_reserve),
+            verify: before_end(budgets.save_reserve / 2),
+        }
+    }
+}
+
+/// `store` limited to also stop at `until`.
+fn phase(store: &Store, until: Instant) -> Store {
+    store.bounded(store.limit().at_most(until))
+}
+
+/// Run `work` inside a phase: `None` when the phase ended first (its deadline passed or the
+/// cache stayed busy until then) while the request itself, bounded by `request`, goes on.
+fn within_phase<T>(
+    request: &AccessLimit,
+    work: impl FnOnce() -> Result<T, ScanError>,
+) -> Result<Option<T>, ScanError> {
+    match work() {
+        Ok(value) => Ok(Some(value)),
+        Err(ScanError::Cache(error))
+            if matches!(error.code(), "CACHE_BUSY" | "CACHE_DEADLINE_EXCEEDED")
+                && !request.exceeded() =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -128,6 +206,8 @@ pub(crate) struct ListRequest {
     /// Cached channel metadata already places `filter.channel_id` in `filter.guild_id`.
     pub channel_guild_confirmed: bool,
     pub refresh: Option<RefreshReport>,
+    /// Absolute end of the request; the first page is returned before it.
+    pub deadline: Instant,
 }
 
 /// Snapshot query identity; resuming requires the same account and query.
@@ -158,6 +238,7 @@ fn snapshot_page(
     let page = entries[offset..end].to_vec();
     response["mentions"] = json!(page);
     response["snapshot_id"] = json!(snapshot_id);
+    response["snapshot_unavailable"] = json!(false);
     response["has_more"] = json!(has_more);
     response["next_cursor"] = if has_more {
         json!(format!("{snapshot_id}:{end}"))
@@ -167,10 +248,52 @@ fn snapshot_page(
     Ok(response)
 }
 
-/// Persisted exclusions are only ever added, so their count identifies the set a scan used.
-fn exclusions_generation(store: &Store, account_user_id: &str) -> Result<u64, ScanError> {
-    let (guilds, channels) = store.account_exclusions(account_user_id)?;
-    Ok((guilds.len() + channels.len()) as u64)
+/// What a response returned without a snapshot may contain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsaved {
+    /// Its first page; the rest of its matches are withheld.
+    FirstPage,
+    /// No matches: exclusions changed since the scan started, so any of them may be excluded now.
+    ExclusionsChanged,
+}
+
+/// A response that could not be saved as a snapshot; no later page exists.
+fn unsaved_page(mut response: Value, limit: u32, unsaved: Unsaved) -> Result<Value, ScanError> {
+    let entries = response["mentions"]
+        .as_array_mut()
+        .ok_or_else(|| invalid_data("invalid inbox response"))?;
+    let page = match unsaved {
+        Unsaved::FirstPage => limit.clamp(1, 100) as usize,
+        Unsaved::ExclusionsChanged => 0,
+    };
+    let withheld = entries.len().saturating_sub(page);
+    entries.truncate(page);
+    response["checked"]["mentions_withheld"] = json!(withheld);
+    match unsaved {
+        Unsaved::FirstPage if withheld > 0 => {
+            mark_incomplete(&mut response, "snapshot_unavailable")
+        }
+        Unsaved::FirstPage => {}
+        Unsaved::ExclusionsChanged => {
+            mark_incomplete(&mut response, "exclusions_changed_during_scan")
+        }
+    }
+    response["snapshot_id"] = Value::Null;
+    response["snapshot_created_at"] = Value::Null;
+    response["snapshot_unavailable"] = json!(true);
+    response["has_more"] = json!(false);
+    response["next_cursor"] = Value::Null;
+    Ok(response)
+}
+
+/// Record that the response's coverage is incomplete for `reason`.
+fn mark_incomplete(response: &mut Value, reason: &'static str) {
+    response["coverage"]["complete"] = json!(false);
+    if let Some(reasons) = response["coverage"]["reasons"].as_array_mut() {
+        if !reasons.iter().any(|known| known == reason) {
+            reasons.push(json!(reason));
+        }
+    }
 }
 
 /// Return a later page of a frozen inbox snapshot.
@@ -200,7 +323,7 @@ pub(crate) fn resume(
     let mut response: Value = serde_json::from_str(&snapshot.response_json)
         .map_err(|_| invalid_data("invalid inbox snapshot"))?;
     if response["checked"]["account_exclusions_generation"].as_u64()
-        != Some(exclusions_generation(store, account_user_id)?)
+        != Some(store.inbox_exclusions_generation(account_user_id)?)
     {
         return Err(ScanError::InvalidParams(
             "account exclusions changed since this inbox snapshot; start a new scan".into(),
@@ -289,11 +412,14 @@ struct Classification {
 }
 
 struct Scanner<'a> {
+    /// Bounded by the end of the scan phase.
     store: &'a Store,
+    /// The limit of the request as a whole.
+    request_limit: &'a AccessLimit,
     request: &'a ListRequest,
     window: &'a InboxWindow,
     budgets: &'a Budgets,
-    started: Instant,
+    until: Instant,
     memberships: HashMap<String, Membership>,
     tally: Tally,
 }
@@ -418,7 +544,7 @@ impl Scanner<'_> {
     }
 
     fn budget_exhausted(&self) -> Option<Truncation> {
-        if self.started.elapsed() >= self.budgets.time {
+        if Instant::now() >= self.until {
             Some(Truncation::Time)
         } else if self.tally.rows_examined >= self.budgets.rows_examined
             || self.tally.rows_visited >= self.budgets.rows_visited
@@ -433,7 +559,16 @@ impl Scanner<'_> {
         }
     }
 
+    /// Walk until the window is exhausted or a budget or the scan phase ends.
     fn run(mut self) -> Result<Tally, ScanError> {
+        let request_limit = self.request_limit;
+        if within_phase(request_limit, || self.walk())?.is_none() {
+            self.tally.truncated = Some(Truncation::Time);
+        }
+        Ok(self.tally)
+    }
+
+    fn walk(&mut self) -> Result<(), ScanError> {
         let (after, before) = self.window.utc();
         let filter = &self.request.filter;
         let mut walk = InboxCandidateScan::new(InboxScanQuery {
@@ -445,10 +580,10 @@ impl Scanner<'_> {
             before,
             max_metadata_bytes: self.budgets.max_row_metadata_bytes,
         })?;
-        'walk: while !walk.is_finished() {
+        while !walk.is_finished() {
             if let Some(reason) = self.budget_exhausted() {
                 self.tally.truncated = Some(reason);
-                break;
+                return Ok(());
             }
             let remaining = self
                 .budgets
@@ -466,12 +601,12 @@ impl Scanner<'_> {
                 if let Some(reason) = self.budget_exhausted() {
                     if rows.peek().is_some() || !walk.is_finished() {
                         self.tally.truncated = Some(reason);
-                        break 'walk;
+                        return Ok(());
                     }
                 }
             }
         }
-        Ok(self.tally)
+        Ok(())
     }
 
     fn consume(&mut self, row: InboxCandidateRow) -> Result<(), ScanError> {
@@ -608,19 +743,78 @@ fn hit_entry(me: &str, hit: &Hit) -> Value {
     })
 }
 
-/// Hits rendered with read, workflow and delivery evidence until `deadline`.
+/// Hits rendered with read, workflow and delivery evidence until the enrichment phase ends.
 struct RenderedHits {
     entries: Vec<Value>,
     unenriched: usize,
 }
 
-fn render_hits(
+/// Fields of a hit whose evidence was not loaded before the enrichment phase ended.
+fn unenriched_fields() -> Value {
+    let read = json!({"status":"unknown","reason":"enrichment_time_budget"});
+    json!({
+        "enriched": false,
+        "read_status": read["status"],
+        "read_status_reason": read["reason"],
+        "read_evidence": read,
+        "notification_status": "unknown",
+        "notification_delivery_evidence": null,
+        "action_required": null,
+        "action_evidence": null,
+        "completion_status": "unknown",
+        "workflow": null,
+        "workflow_version": null,
+    })
+}
+
+/// Read, local workflow and notification delivery evidence of one hit.
+fn hit_evidence(
     store: &Store,
     me: &str,
+    hit: &Hit,
+    observation: Option<&AccountObservation>,
+    read_states: &HashMap<&str, &ReadStateObservation>,
+    as_of: DateTime<Utc>,
+) -> Result<Value, ScanError> {
+    let revision = store.inbox_workflow_revision(me, &hit.channel_id, &hit.view.id)?;
+    let workflow = revision.as_ref().map(|state| &state.workflow);
+    let delivery = store.notification_delivery_summary(me, &hit.channel_id, &hit.view.id)?;
+    let read = match observation {
+        Some(snapshot) => crate::read_state::classify_observed_read(
+            &snapshot.observed_at,
+            read_states.get(hit.channel_id.as_str()).copied(),
+            &hit.view.id,
+            as_of,
+        ),
+        None => json!({"status":"unknown","reason":"read_state_not_observed"}),
+    };
+    Ok(json!({
+        "enriched": true,
+        "read_status": read["status"],
+        "read_status_reason": read["reason"],
+        "read_evidence": read,
+        "notification_status": if workflow.and_then(|state| state.notified_at.as_ref()).is_some() {"notified"} else {delivery.notification_status},
+        "notification_delivery_evidence": delivery,
+        "action_required": workflow.and_then(|state| state.action_required),
+        "action_evidence": workflow.and_then(|state| state.action_evidence.as_deref()),
+        "completion_status": if workflow.and_then(|state| state.completed_at.as_ref()).is_some() {"confirmed_complete"} else {"not_confirmed"},
+        "workflow": workflow,
+        "workflow_version": revision.as_ref().map_or(0, |state| state.version),
+    }))
+}
+
+/// Render every hit; `store` is bounded by the end of the enrichment phase, after which the
+/// remaining hits are returned without their evidence.
+fn render_hits(
+    store: &Store,
+    request_limit: &AccessLimit,
+    me: &str,
     hits: &[Hit],
-    deadline: Instant,
+    until: Instant,
 ) -> Result<RenderedHits, ScanError> {
-    let observation = store.load_account_observation(me)?;
+    let observation = within_phase(request_limit, || Ok(store.load_account_observation(me)?))?;
+    let mut enriching = observation.is_some();
+    let observation = observation.flatten();
     let read_states: HashMap<&str, &ReadStateObservation> = observation
         .iter()
         .flat_map(|snapshot| snapshot.read_states.iter())
@@ -633,50 +827,19 @@ fn render_hits(
     };
     for hit in hits {
         let mut entry = hit_entry(me, hit);
-        let fields = if Instant::now() >= deadline {
-            rendered.unenriched += 1;
-            let read = json!({"status":"unknown","reason":"enrichment_time_budget"});
-            json!({
-                "enriched": false,
-                "read_status": read["status"],
-                "read_status_reason": read["reason"],
-                "read_evidence": read,
-                "notification_status": "unknown",
-                "notification_delivery_evidence": null,
-                "action_required": null,
-                "action_evidence": null,
-                "completion_status": "unknown",
-                "workflow": null,
-                "workflow_version": null,
-            })
+        enriching &= Instant::now() < until;
+        let evidence = if enriching {
+            within_phase(request_limit, || {
+                hit_evidence(store, me, hit, observation.as_ref(), &read_states, as_of)
+            })?
         } else {
-            let revision = store.inbox_workflow_revision(me, &hit.channel_id, &hit.view.id)?;
-            let workflow = revision.as_ref().map(|state| &state.workflow);
-            let delivery =
-                store.notification_delivery_summary(me, &hit.channel_id, &hit.view.id)?;
-            let read = match &observation {
-                Some(snapshot) => crate::read_state::classify_observed_read(
-                    &snapshot.observed_at,
-                    read_states.get(hit.channel_id.as_str()).copied(),
-                    &hit.view.id,
-                    as_of,
-                ),
-                None => json!({"status":"unknown","reason":"read_state_not_observed"}),
-            };
-            json!({
-                "enriched": true,
-                "read_status": read["status"],
-                "read_status_reason": read["reason"],
-                "read_evidence": read,
-                "notification_status": if workflow.and_then(|state| state.notified_at.as_ref()).is_some() {"notified"} else {delivery.notification_status},
-                "notification_delivery_evidence": delivery,
-                "action_required": workflow.and_then(|state| state.action_required),
-                "action_evidence": workflow.and_then(|state| state.action_evidence.as_deref()),
-                "completion_status": if workflow.and_then(|state| state.completed_at.as_ref()).is_some() {"confirmed_complete"} else {"not_confirmed"},
-                "workflow": workflow,
-                "workflow_version": revision.as_ref().map_or(0, |state| state.version),
-            })
+            None
         };
+        let fields = evidence.unwrap_or_else(|| {
+            enriching = false;
+            rendered.unenriched += 1;
+            unenriched_fields()
+        });
         if let (Some(entry), Value::Object(fields)) = (entry.as_object_mut(), fields) {
             entry.extend(fields);
         }
@@ -721,55 +884,72 @@ fn fit_response(response: &mut Value, max_bytes: usize) -> Result<usize, ScanErr
     Ok(dropped)
 }
 
+/// Assess the requested window; `store` is bounded by the end of the coverage phase, after
+/// which the assessment stops with reason `coverage_time_budget`.
 fn coverage(
     store: &Store,
+    request_limit: &AccessLimit,
     request: &ListRequest,
     window: &InboxWindow,
     tally: &Tally,
     scan_reasons: &[&'static str],
+    until: Instant,
 ) -> Result<Value, ScanError> {
     let filter = &request.filter;
-    let mut channels: BTreeSet<String> = tally.channels.keys().cloned().collect();
-    let mut listed_in_guild = BTreeSet::new();
-    if let Some(channel) = &filter.channel_id {
-        channels.insert(channel.clone());
-    } else if let Some(guild) = &filter.guild_id {
-        listed_in_guild.extend(store.inbox_guild_channels(
-            &request.account_user_id,
-            guild,
-            GUILD_EVIDENCE_CHANNELS,
-        )?);
-        channels.extend(listed_in_guild.iter().cloned());
-    }
-    let channels: Vec<String> = channels.into_iter().collect();
-    let mut ranges = store.inbox_coverage_ranges(&channels)?;
-    let empty = ChannelTally::default();
-    let evidence: Vec<_> = channels
-        .iter()
-        .map(|channel_id| {
-            let tally = tally.channels.get(channel_id).unwrap_or(&empty);
-            let confirmed = filter.guild_id.is_none()
-                || tally.scope_confirmed
-                || listed_in_guild.contains(channel_id)
-                || (filter.channel_id.as_ref() == Some(channel_id)
-                    && request.channel_guild_confirmed);
-            crate::inbox_coverage::ChannelEvidence {
-                channel_id: channel_id.clone(),
-                ranges: ranges.remove(channel_id).unwrap_or_default(),
-                messages_classified: tally.classified,
-                messages_requiring_refetch: tally.requiring_refetch,
-                messages_unresolved: tally.unresolved,
-                guild_unverified: !confirmed || tally.scope_unverified > 0,
-            }
-        })
-        .collect();
+    let read = within_phase(request_limit, || {
+        let mut channels: BTreeSet<String> = tally.channels.keys().cloned().collect();
+        let mut listed_in_guild = BTreeSet::new();
+        if let Some(channel) = &filter.channel_id {
+            channels.insert(channel.clone());
+        } else if let Some(guild) = &filter.guild_id {
+            listed_in_guild.extend(store.inbox_guild_channels(
+                &request.account_user_id,
+                guild,
+                GUILD_EVIDENCE_CHANNELS,
+            )?);
+            channels.extend(listed_in_guild.iter().cloned());
+        }
+        let channels: Vec<String> = channels.into_iter().collect();
+        let ranges = store.inbox_coverage_ranges(&channels)?;
+        Ok((channels, listed_in_guild, ranges))
+    })?;
+    let mut reasons = scan_reasons.to_vec();
+    let evidence: Vec<_> = match read {
+        None => {
+            reasons.push("coverage_time_budget");
+            Vec::new()
+        }
+        Some((channels, listed_in_guild, mut ranges)) => {
+            let empty = ChannelTally::default();
+            channels
+                .iter()
+                .map(|channel_id| {
+                    let tally = tally.channels.get(channel_id).unwrap_or(&empty);
+                    let confirmed = filter.guild_id.is_none()
+                        || tally.scope_confirmed
+                        || listed_in_guild.contains(channel_id)
+                        || (filter.channel_id.as_ref() == Some(channel_id)
+                            && request.channel_guild_confirmed);
+                    crate::inbox_coverage::ChannelEvidence {
+                        channel_id: channel_id.clone(),
+                        ranges: ranges.remove(channel_id).unwrap_or_default(),
+                        messages_classified: tally.classified,
+                        messages_requiring_refetch: tally.requiring_refetch,
+                        messages_unresolved: tally.unresolved,
+                        guild_unverified: !confirmed || tally.scope_unverified > 0,
+                    }
+                })
+                .collect()
+        }
+    };
     let (after, before) = window.utc();
     crate::inbox_coverage::evaluate(
         after,
         before,
         &evidence,
         filter.channel_id.is_some(),
-        scan_reasons,
+        &reasons,
+        until,
     )
     .map_err(|error| match error {
         crate::inbox_coverage::CoverageError::InvalidWindow => {
@@ -783,31 +963,53 @@ fn elapsed_ms(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-/// Classify retained messages for one account and return the first page of a frozen snapshot.
-pub(crate) fn list(
+/// One classified and rendered scan, not yet saved as a snapshot.
+struct Observation {
+    response: Value,
+    /// Exclusion generation the scan ran under; `None` when it could not be read in time.
+    generation: Option<u64>,
+}
+
+/// Scan, assess coverage and render hits, each phase ending at its `schedule` deadline.
+fn observe(
     store: &Store,
     request: &ListRequest,
     budgets: &Budgets,
-) -> Result<Value, ScanError> {
+    schedule: &Schedule,
+) -> Result<Observation, ScanError> {
     let started = Instant::now();
     let filter = &request.filter;
     let window = InboxWindow::from_filter(filter)?;
-    // Read before any row so an exclusion added during the scan invalidates its cursors.
-    let generation = exclusions_generation(store, &request.account_user_id)?;
-    let scope_excluded = store.inbox_scope_excluded(
-        &request.account_user_id,
-        filter.guild_id.as_deref(),
-        filter.channel_id.as_deref(),
-    )?;
+    let request_limit = store.limit();
+    let scan_store = phase(store, schedule.scan);
+    let preflight = within_phase(request_limit, || {
+        let generation = scan_store.inbox_exclusions_generation(&request.account_user_id)?;
+        let scope_excluded = scan_store.inbox_scope_excluded(
+            &request.account_user_id,
+            filter.guild_id.as_deref(),
+            filter.channel_id.as_deref(),
+        )?;
+        Ok((generation, scope_excluded))
+    })?;
+    let (generation, scope_excluded) = match preflight {
+        Some((generation, excluded)) => (Some(generation), excluded),
+        None => (None, false),
+    };
     let mut tally = if scope_excluded {
         Tally::default()
+    } else if generation.is_none() {
+        Tally {
+            truncated: Some(Truncation::Time),
+            ..Tally::default()
+        }
     } else {
         Scanner {
-            store,
+            store: &scan_store,
+            request_limit,
             request,
             window: &window,
             budgets,
-            started,
+            until: schedule.scan,
             memberships: HashMap::new(),
             tally: Tally::default(),
         }
@@ -815,12 +1017,6 @@ pub(crate) fn list(
     };
     let scanned_at = Instant::now();
     tally.hits.sort_by_key(|hit| std::cmp::Reverse(hit.key));
-    let rendered = render_hits(
-        store,
-        &request.account_user_id,
-        &tally.hits,
-        started + budgets.total_time,
-    )?;
     let mut scan_reasons = Vec::new();
     if scope_excluded {
         scan_reasons.push("scope_excluded");
@@ -838,8 +1034,23 @@ pub(crate) fn list(
     {
         scan_reasons.push("refresh_failed");
     }
-    let coverage = coverage(store, request, &window, &tally, &scan_reasons)?;
-    let enriched_at = Instant::now();
+    let coverage = coverage(
+        &phase(store, schedule.coverage),
+        request_limit,
+        request,
+        &window,
+        &tally,
+        &scan_reasons,
+        schedule.coverage,
+    )?;
+    let assessed_at = Instant::now();
+    let rendered = render_hits(
+        &phase(store, schedule.enrichment),
+        request_limit,
+        &request.account_user_id,
+        &tally.hits,
+        schedule.enrichment,
+    )?;
     let refetch_channels: Vec<Value> = tally
         .channels
         .iter()
@@ -882,6 +1093,7 @@ pub(crate) fn list(
             "mentions_unenriched": rendered.unenriched,
             "response_truncated": false,
             "mentions_dropped": 0,
+            "mentions_withheld": 0,
             "budgets": {
                 "rows_examined": budgets.rows_examined,
                 "rows_visited": budgets.rows_visited,
@@ -900,21 +1112,8 @@ pub(crate) fn list(
     if dropped > 0 {
         response["checked"]["response_truncated"] = json!(true);
         response["checked"]["mentions_dropped"] = json!(dropped);
-        response["coverage"]["complete"] = json!(false);
-        if let Some(reasons) = response["coverage"]["reasons"].as_array_mut() {
-            reasons.push(json!("response_size_budget"));
-        }
+        mark_incomplete(&mut response, "response_size_budget");
     }
-    let snapshot_id = store.save_inbox_snapshot(
-        &request.account_user_id,
-        &snapshot_query(filter, request.replies_only),
-        &response.to_string(),
-    )?;
-    response["snapshot_created_at"] = json!(store
-        .inbox_snapshot_created_at(&snapshot_id)?
-        .ok_or_else(|| invalid_data("saved inbox snapshot missing"))?);
-    let page = snapshot_page(response, &snapshot_id, 0, filter.limit)?;
-    let classify_time = scanned_at.duration_since(started);
     tracing::info!(
         kind = if request.replies_only {
             "replies"
@@ -928,12 +1127,105 @@ pub(crate) fn list(
         dropped,
         truncated_reason = tally.truncated.map(Truncation::reason).unwrap_or("none"),
         candidates_ms = elapsed_ms(tally.store_time),
-        classify_ms = elapsed_ms(classify_time.saturating_sub(tally.store_time)),
-        enrich_ms = elapsed_ms(enriched_at.duration_since(scanned_at)),
-        snapshot_ms = elapsed_ms(enriched_at.elapsed()),
+        classify_ms = elapsed_ms(
+            scanned_at
+                .duration_since(started)
+                .saturating_sub(tally.store_time)
+        ),
+        coverage_ms = elapsed_ms(assessed_at.duration_since(scanned_at)),
+        enrich_ms = elapsed_ms(assessed_at.elapsed()),
         "inbox scan finished"
     );
-    Ok(page)
+    Ok(Observation {
+        response,
+        generation,
+    })
+}
+
+/// Save `observation` as a snapshot unless its exclusion generation is unknown or the save
+/// phase ends first (`None`).
+fn save(
+    store: &Store,
+    request: &ListRequest,
+    observation: &Observation,
+    until: Instant,
+) -> Result<Option<InboxSnapshotSave>, ScanError> {
+    let Some(generation) = observation.generation else {
+        return Ok(None);
+    };
+    let bounded = phase(store, until);
+    within_phase(store.limit(), || {
+        Ok(bounded.save_inbox_snapshot_for_generation(
+            &request.account_user_id,
+            &snapshot_query(&request.filter, request.replies_only),
+            &observation.response.to_string(),
+            generation,
+        )?)
+    })
+}
+
+/// Whether the account's exclusions are known, before `until`, to differ from the generation
+/// `observation` ran under; a check that cannot finish in time counts as unchanged.
+fn exclusions_changed(
+    store: &Store,
+    request: &ListRequest,
+    observation: &Observation,
+    until: Instant,
+) -> Result<bool, ScanError> {
+    let Some(generation) = observation.generation else {
+        return Ok(false);
+    };
+    let bounded = phase(store, until);
+    let current = within_phase(store.limit(), || {
+        Ok(bounded.inbox_exclusions_generation(&request.account_user_id)?)
+    })?;
+    Ok(current.is_some_and(|current| current != generation))
+}
+
+/// Classify retained messages for one account and return the first page of a frozen snapshot.
+///
+/// `store` carries the request's limit (deadline and disconnect). When the snapshot cannot be
+/// saved before `request.deadline`, the first page is returned without one; when exclusions
+/// changed during the scan, it is repeated once if scan time remains, and otherwise no match
+/// is returned.
+pub(crate) fn list(
+    store: &Store,
+    request: &ListRequest,
+    budgets: &Budgets,
+) -> Result<Value, ScanError> {
+    let schedule = Schedule::new(Instant::now(), request.deadline, budgets);
+    let limit = request.filter.limit;
+    let mut observation = observe(store, request, budgets, &schedule)?;
+    let mut rescanned = false;
+    loop {
+        match save(store, request, &observation, schedule.save)? {
+            Some(InboxSnapshotSave::Saved {
+                snapshot_id,
+                created_at,
+            }) => {
+                observation.response["snapshot_created_at"] = json!(created_at);
+                return snapshot_page(observation.response, &snapshot_id, 0, limit);
+            }
+            Some(InboxSnapshotSave::ExclusionsChanged)
+                if !rescanned && Instant::now() < schedule.scan =>
+            {
+                rescanned = true;
+                observation = observe(store, request, budgets, &schedule)?;
+            }
+            Some(InboxSnapshotSave::ExclusionsChanged) => {
+                return unsaved_page(observation.response, limit, Unsaved::ExclusionsChanged)
+            }
+            None => {
+                let unsaved = if exclusions_changed(store, request, &observation, schedule.verify)?
+                {
+                    Unsaved::ExclusionsChanged
+                } else {
+                    Unsaved::FirstPage
+                };
+                return unsaved_page(observation.response, limit, unsaved);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -970,6 +1262,7 @@ mod tests {
             replies_only: false,
             channel_guild_confirmed: false,
             refresh: None,
+            deadline: Instant::now() + Duration::from_secs(60),
         }
     }
 
@@ -1407,5 +1700,137 @@ mod tests {
             "{}",
             response["checked"]
         );
+    }
+
+    /// Budgets for a request ending 1.5 s from now, with sub-second phase reserves.
+    fn short_request(filter: InboxFilter) -> (ListRequest, Budgets) {
+        let mut request = request(filter);
+        request.deadline = Instant::now() + Duration::from_millis(1_500);
+        let budgets = Budgets {
+            scan_reserve: Duration::from_millis(900),
+            evidence_reserve: Duration::from_millis(600),
+            save_reserve: Duration::from_millis(300),
+            ..Budgets::default()
+        };
+        (request, budgets)
+    }
+
+    fn file_store() -> (tempfile::TempDir, std::path::PathBuf, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let store = Store::open(&path).unwrap();
+        (dir, path, store)
+    }
+
+    fn snapshot_rows(path: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM inbox_snapshots", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_blocked_snapshot_write_still_returns_the_first_page_before_the_deadline() {
+        let (_dir, path, store) = file_store();
+        for offset in 0..3 {
+            insert(&store, BASE + offset, json!({"mentions": [{"id": "7"}]}));
+        }
+        let external = rusqlite::Connection::open(&path).unwrap();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (mut request, budgets) = short_request(InboxFilter::default());
+        request.filter.limit = 1;
+        let started = Instant::now();
+        let response = list(&store, &request, &budgets).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+        external.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(hit_ids(&response), [(BASE + 2).to_string()]);
+        assert_eq!(response["snapshot_unavailable"], true);
+        assert_eq!(response["has_more"], false);
+        assert!(response["next_cursor"].is_null());
+        assert!(response["snapshot_id"].is_null());
+        assert_eq!(response["checked"]["mentions_withheld"], 2);
+        assert_eq!(response["checked"]["enrichment_truncated"], false);
+        assert_eq!(response["coverage"]["complete"], false);
+        assert!(response["coverage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("snapshot_unavailable")));
+        assert_eq!(snapshot_rows(&path), 0);
+    }
+
+    #[test]
+    fn evidence_phases_that_run_out_leave_a_saved_partial_page() {
+        let store = store();
+        for offset in 0..2 {
+            insert(&store, BASE + offset, json!({"mentions": [{"id": "7"}]}));
+        }
+        let (request, mut budgets) = short_request(InboxFilter {
+            channel_id: Some("200".into()),
+            ..InboxFilter::default()
+        });
+        budgets.scan_reserve = Duration::ZERO;
+        budgets.evidence_reserve = Duration::from_secs(5);
+        let response = list(&store, &request, &budgets).unwrap();
+        assert_eq!(hit_ids(&response).len(), 2);
+        assert_eq!(response["checked"]["scan_truncated"], false);
+        assert_eq!(response["checked"]["mentions_unenriched"], 2);
+        assert_eq!(response["coverage"]["channels_total_known"], 0);
+        assert_eq!(response["coverage"]["complete"], false);
+        assert!(response["coverage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("coverage_time_budget")));
+        assert_eq!(response["snapshot_unavailable"], false);
+        assert!(response["snapshot_id"].is_string());
+    }
+
+    #[test]
+    fn a_cancelled_request_fails_without_writing_a_snapshot() {
+        let (_dir, path, store) = file_store();
+        insert(&store, BASE, json!({"mentions": [{"id": "7"}]}));
+        let cancelled = store.bounded(AccessLimit::default().cancelled_by(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        )));
+        let outcome = list(
+            &cancelled,
+            &request(InboxFilter::default()),
+            &Budgets::default(),
+        );
+        assert!(outcome.is_err());
+        assert_eq!(snapshot_rows(&path), 0);
+    }
+
+    #[test]
+    fn a_scan_observed_under_older_exclusions_returns_none_of_its_matches() {
+        let store = store();
+        insert(&store, BASE, json!({"mentions": [{"id": "7"}]}));
+        let request = request(InboxFilter::default());
+        let budgets = Budgets::default();
+        let schedule = Schedule::new(Instant::now(), request.deadline, &budgets);
+        let observation = observe(&store, &request, &budgets, &schedule).unwrap();
+        assert_eq!(observation.generation, Some(0));
+        assert!(!exclusions_changed(&store, &request, &observation, schedule.verify).unwrap());
+        store
+            .persist_account_exclusions("7", &["42".into()], &[], "2026-01-01")
+            .unwrap();
+        assert!(exclusions_changed(&store, &request, &observation, schedule.verify).unwrap());
+        assert_eq!(
+            save(&store, &request, &observation, schedule.save).unwrap(),
+            Some(InboxSnapshotSave::ExclusionsChanged)
+        );
+        let page = unsaved_page(observation.response, 100, Unsaved::ExclusionsChanged).unwrap();
+        assert!(hit_ids(&page).is_empty());
+        assert_eq!(page["checked"]["mentions_withheld"], 1);
+        assert_eq!(page["snapshot_unavailable"], true);
+        assert_eq!(page["has_more"], false);
+        assert_eq!(page["coverage"]["complete"], false);
+        assert!(page["coverage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("exclusions_changed_during_scan")));
+        let rescanned = list(&store, &request, &budgets).unwrap();
+        assert!(hit_ids(&rescanned).is_empty());
+        assert_eq!(rescanned["snapshot_unavailable"], false);
+        assert_eq!(rescanned["checked"]["account_exclusions_generation"], 1);
     }
 }
