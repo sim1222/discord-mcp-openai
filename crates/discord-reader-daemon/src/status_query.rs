@@ -1,7 +1,15 @@
 //! Scope-bound keyset pagination for live status observations.
 
+use std::time::Duration;
+
 use crate::rpc::{RpcError, StatusParams};
 use serde::{Deserialize, Serialize};
+
+/// Bound on all cache work of one status inspection.
+pub(crate) const STATUS_BUDGET: Duration = Duration::from_secs(20);
+/// Share of the status budget for scanning message JSON for pending metadata;
+/// a longer scan is reported as `checks_truncated` instead of stalling callers.
+pub(crate) const METADATA_CHECK_BUDGET: Duration = Duration::from_secs(3);
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

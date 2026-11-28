@@ -9,7 +9,7 @@ description = "SQLite cache and FTS5 full-text search for Discord messages."
 [dependencies]
 chrono = { workspace = true }
 discord-api = { path = "../discord-api" }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

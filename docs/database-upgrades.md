@@ -37,8 +37,9 @@ guild, and channel. Each uses a zero-padded 20-digit message-ID expression so
 exclusive keyset ranges seek directly without signed-integer overflow or a
 full sort. Index construction and the backup happen at startup, outside the
 connector request path; allow upgrade time and disk space for large caches.
-The bounded query path fails quickly on Rust or SQLite lock contention with
-retryable `CACHE_BUSY` instead of waiting behind other cache work.
+The bounded recent-message query fails quickly with retryable `CACHE_BUSY` when
+no read connection is idle or SQLite reports lock contention, instead of waiting
+behind other cache work.
 Migration also fills missing message guild associations from known channel
 metadata. Subsequent channel observations maintain those missing associations
 transactionally; explicit conflicting message guild observations are preserved.
@@ -47,6 +48,56 @@ Stop other writers before upgrade. The consistent backup precedes the migration
 transaction: another writer could commit in between. A daemon started with a
 wrong database path can still open a valid but different cache; compare startup
 diagnostics and cache counts with the expected deployment before proceeding.
+
+## Concurrent access: WAL, read connections, deadlines
+
+After migration `Store::open` switches the file database to `journal_mode=WAL`
+(persistent; startup fails if SQLite refuses it) and sets `synchronous=NORMAL`
+on the writer. NORMAL keeps the database consistent but a power loss can drop
+the most recent commits; everything in the cache can be fetched again.
+Migration and its `VACUUM INTO` backup run before the switch, and the backup
+includes committed WAL content of an already converted database. Keep the
+database on a local filesystem and copy it only through such a backup (or with
+the daemon stopped): the `-wal` and `-shm` files belong to the database.
+
+The store owns one writer connection and two read-only connections
+(`SQLITE_OPEN_READ_ONLY`, verified at startup by reading the schema). Reads —
+cached pages and fallbacks, coverage, channel snapshots, target policy checks,
+status and sync-status inspection, recent and inbox candidates — use a read
+connection and see the last committed state; WAL lets them run while a write
+transaction is open, and writes are not held up by long reads. Each read lease
+is one read transaction, so one store call observes a single snapshot, as it
+did when all access was serialized on one connection. In-memory
+databases (tests) have a single connection; reads then share the writer with
+`PRAGMA query_only` enforced for the duration of the read.
+
+Interactive daemon paths run cache work on the blocking thread pool under a
+budget (`cache_task`): 5 s for cached fallbacks and policy checks, 10 s for
+persisting a fetched page or message, 1 s for the best-effort body-attempt
+marker, 20 s for `get_sync_status`. The request's own deadline and the client
+disconnect watcher therefore stay responsive. A request that ends — deadline,
+timeout or disconnect — cancels its cache work: the bounded store handle
+interrupts the running query through a SQLite progress handler and makes
+pending connection, writer-lock and SQLite file-lock waits give up, so
+abandoned work neither runs on nor commits writes later. An interrupted write
+is rolled back as a whole; a write that committed before the cancellation was
+observed stays committed.
+
+- `CACHE_BUSY` (retryable): no read connection or writer lock became free
+  within the budget, or SQLite lock contention outlasted it (bounded leases cap
+  `busy_timeout` at the remaining time).
+- `CACHE_DEADLINE_EXCEEDED` (retryable): a query was interrupted at its
+  deadline or because its request was cancelled, or the budget had already
+  expired when the work would have started.
+
+`get_sync_status` no longer scans all message JSON unboundedly. The pending
+metadata count runs in 5,000-message keyset chunks per channel within a 3 s
+share of the status budget, in the same read snapshot as the other counts. `messages_requiring_refetch` is exact when
+`checks_truncated` is false; otherwise it is a lower bound over
+`metadata_check.messages_checked` messages (`metadata_check` also reports
+`channels_checked` and `channels_total`, null if the budget ended before the
+scope was listed). Exceeding the overall status budget is an error, not a
+truncated result.
 
 ## Retained data and unknown metadata
 
@@ -98,8 +149,8 @@ bounds, disclosed by `requested_id_window.clamped` and per-bound flags. Their
 time conditions are retained, and `window_outside_snowflake_horizon` prevents
 `complete=true` even when all representable IDs are covered.
 
-`get_sync_status` exposes `schema_version` and the total
-`messages_requiring_refetch`. `cached_messages` counts retained rows;
+`get_sync_status` exposes `schema_version` and the
+`messages_requiring_refetch` count (bounded; see `checks_truncated` above). `cached_messages` counts retained rows;
 `channels_tracked` and `coverage` describe recorded sync evidence, not every
 channel with cached messages. Thus 18,384 cached messages with zero tracked
 channels and empty coverage is possible for a legacy cache and is not proof of
@@ -233,7 +284,7 @@ evidence of compatibility with a user credential.
 Cache failures use RPC code `-32004`, `error_source: "cache"`, a stable code,
 the RPC method as `operation`, and `retryable`. Schema mismatches are
 `CACHE_SCHEMA_MISMATCH` and nonretryable; lock contention is `CACHE_BUSY` and
-retryable. Startup migration errors identify the database in local diagnostics.
+retryable, as is `CACHE_DEADLINE_EXCEEDED` for interrupted or cancelled queries. Startup migration errors identify the database in local diagnostics.
 Structured cache data is also in the JSON-RPC `data` field, with the existing
 JSON-encoded `message` retained for compatibility with deployed MCP clients.
 All dispatched errors use `data.error` with `error_source`, `code`, `operation`,

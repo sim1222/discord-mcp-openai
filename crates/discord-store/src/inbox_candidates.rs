@@ -300,7 +300,7 @@ impl InboxCandidateReader for Store {
         let limit = limit.clamp(1, 10_000);
         let mut batch = InboxBatch::default();
         while batch.visited == 0 && !scan.is_finished() {
-            let conn = self.conn.lock().expect("store lock");
+            let conn = self.reader()?;
             let mut statement = conn.prepare(&scan.sql())?;
             let floor = match scan.phase {
                 Phase::Newer => scan.upper_key.clone(),
@@ -374,7 +374,7 @@ impl Store {
         guild: Option<&str>,
         channel: Option<&str>,
     ) -> Result<bool, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row(
+        Ok(self.reader()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_exclusions e LEFT JOIN channels c ON c.id=?3
              WHERE e.account_user_id=?1 AND (
                (e.id_kind='guild' AND (e.id=?2 OR e.id=c.guild_id))
@@ -389,7 +389,7 @@ impl Store {
         &self,
         channels: &[String],
     ) -> Result<HashMap<String, Vec<(String, String)>>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut statement = conn.prepare_cached(
             "SELECT from_id,to_id FROM coverage WHERE channel_id=?1 ORDER BY CAST(from_id AS INTEGER)",
         )?;
@@ -410,7 +410,7 @@ impl Store {
         guild: &str,
         limit: u32,
     ) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut statement = conn.prepare(
             "SELECT c.id FROM channels c LEFT JOIN channel_sync s ON s.channel_id=c.id
              WHERE c.guild_id=?2 AND NOT EXISTS(SELECT 1 FROM account_exclusions e

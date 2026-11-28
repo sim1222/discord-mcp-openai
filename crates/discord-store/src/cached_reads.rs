@@ -49,7 +49,7 @@ impl Store {
         after_id: &str,
         limit: u32,
     ) -> Result<Vec<MessageRow>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.timestamp,
                     m.edited_timestamp, m.content, u.username, u.global_name,
