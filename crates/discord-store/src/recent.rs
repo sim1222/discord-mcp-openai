@@ -2,17 +2,28 @@
 
 use std::time::Duration;
 
+use rusqlite::Connection;
+
 use super::{row_to_message, MessageRow, Store, StoreError};
+
+const KEY: &str = "substr('00000000000000000000'||m.id,-20)";
+const KEY_CEILING: &str = "99999999999999999999";
+/// Index entries read per statement, so one statement stays short however many rows are excluded.
+const CHUNK_ENTRIES: u32 = 4_096;
+const MAX_VISITED: u32 = 1_000_000;
 
 /// An exclusive message-ID window over cached candidates, with at most 201 rows.
 pub struct RecentMessageQuery {
-    /// The account whose persisted guild and channel exclusions label candidates.
+    /// The account whose persisted guild and channel exclusions remove candidates.
     pub account_user_id: String,
     pub since_message_id: String,
     pub before_message_id: Option<String>,
     pub guild_id: Option<String>,
     pub channel_id: Option<String>,
+    /// Maximum non-excluded candidates returned, 1..=201.
     pub limit: u32,
+    /// Maximum index entries walked, excluded rows included, 1..=1,000,000.
+    pub max_visited: u32,
 }
 
 /// One bounded cached observation and optional same-channel reply-author evidence.
@@ -20,45 +31,73 @@ pub struct RecentMessageQuery {
 pub struct RecentMessageCandidate {
     pub row: MessageRow,
     pub reply_author_id: Option<String>,
-    /// The row's guild, channel or parent channel is excluded for the account.
-    pub excluded: bool,
+}
+
+/// Non-excluded candidates of one bounded walk, newest first.
+#[derive(Debug, Default)]
+pub struct RecentCandidates {
+    pub candidates: Vec<RecentMessageCandidate>,
+    /// Set when `max_visited` stopped the walk before `limit` candidates were found:
+    /// every row with this ID or newer was visited, so continue strictly below it.
+    pub visited_floor: Option<String>,
+    /// The newest row visited, excluded rows included; a polling checkpoint candidate.
+    pub newest_visited: Option<String>,
 }
 
 /// Read recent cache candidates without network access or waiting for the cache lock.
 pub trait RecentMessageReader {
-    fn recent_candidates(
-        &self,
-        query: &RecentMessageQuery,
-    ) -> Result<Vec<RecentMessageCandidate>, StoreError>;
+    fn recent_candidates(&self, query: &RecentMessageQuery)
+        -> Result<RecentCandidates, StoreError>;
+}
+
+fn padded(id: &str) -> String {
+    format!("{id:0>20}")
+}
+
+fn unpadded(key: &str) -> String {
+    key.trim_start_matches('0').to_owned()
 }
 
 impl RecentMessageQuery {
-    fn sql(&self) -> String {
-        let (index, scope) = if self.channel_id.is_some() {
+    fn index_and_scope(&self) -> (&'static str, &'static str) {
+        if self.channel_id.is_some() {
             ("messages_channel_recent_idx", " AND m.channel_id=?4")
         } else if self.guild_id.is_some() {
             ("messages_guild_recent_idx", " AND m.guild_id=?4")
         } else {
             ("messages_recent_idx", "")
-        };
+        }
+    }
+
+    /// Count, oldest and newest key of the next `?3` index entries in `(?1, ?2)`, read from the index only.
+    fn chunk_sql(&self) -> String {
+        let (index, scope) = self.index_and_scope();
+        format!(
+            "SELECT count(*),min(k),max(k) FROM (SELECT {KEY} AS k FROM messages m INDEXED BY {index}
+             WHERE {KEY}>?1 AND {KEY}<?2{scope} ORDER BY {KEY} DESC LIMIT ?3)"
+        )
+    }
+
+    /// Non-excluded rows in `[?1, ?2)`, newest first; exclusions apply before the limit.
+    fn sql(&self) -> String {
+        let (index, scope) = self.index_and_scope();
         format!(
             "SELECT m.id,m.channel_id,COALESCE(m.guild_id,c.guild_id),m.author_id,m.timestamp,
              m.edited_timestamp,substr(m.content,1,512),NULL,NULL,
              CASE WHEN length(CAST(m.message_json AS BLOB))<=65536 THEN m.message_json END,
-             m.fetched_at,reply.author_id,
-             EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5 AND (
-               (e.id_kind='guild' AND e.id=COALESCE(m.guild_id,c.guild_id))
-               OR (e.id_kind='channel' AND (e.id=m.channel_id OR e.id=c.parent_id))))
+             m.fetched_at,reply.author_id
              FROM messages m INDEXED BY {index}
              LEFT JOIN channels c ON c.id=m.channel_id
              LEFT JOIN messages reply ON reply.id=CASE
                WHEN length(CAST(m.message_json AS BLOB))<=65536 AND json_valid(m.message_json)
                THEN json_extract(m.message_json,'$.reply_to.message_id') END
                AND reply.channel_id=m.channel_id
-             WHERE substr('00000000000000000000'||m.id,-20)>substr('00000000000000000000'||?1,-20)
-               AND substr('00000000000000000000'||m.id,-20)<substr('00000000000000000000'||?2,-20)
-             {scope}
-             ORDER BY substr('00000000000000000000'||m.id,-20) DESC LIMIT ?3"
+             WHERE {KEY}>=?1 AND {KEY}<?2{scope}
+               AND NOT EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5
+                 AND e.id_kind='guild' AND e.id=COALESCE(m.guild_id,c.guild_id))
+               AND NOT EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5
+                 AND e.id_kind='channel' AND e.id IN (m.channel_id,c.parent_id))
+             ORDER BY {KEY} DESC LIMIT ?3"
         )
     }
 
@@ -66,6 +105,11 @@ impl RecentMessageQuery {
         if !(1..=201).contains(&self.limit) {
             return Err(StoreError::Data(
                 "recent candidate limit must be 1..201".into(),
+            ));
+        }
+        if !(1..=MAX_VISITED).contains(&self.max_visited) {
+            return Err(StoreError::Data(
+                "recent candidate visit budget must be 1..1000000".into(),
             ));
         }
         for id in [
@@ -89,43 +133,82 @@ impl RecentMessageQuery {
         }
         Ok(())
     }
+
+    fn scope(&self) -> Option<&str> {
+        self.channel_id.as_deref().or(self.guild_id.as_deref())
+    }
+
+    /// Walk index chunks newest-first until `limit` candidates, the window end or `max_visited`.
+    fn walk(&self, conn: &Connection) -> Result<RecentCandidates, StoreError> {
+        let since = padded(&self.since_message_id);
+        let mut cursor = self
+            .before_message_id
+            .as_deref()
+            .map_or_else(|| KEY_CEILING.to_owned(), padded);
+        let mut chunks = conn.prepare(&self.chunk_sql())?;
+        let mut rows = conn.prepare(&self.sql())?;
+        let mut page = RecentCandidates::default();
+        let mut visited = 0;
+        loop {
+            let entries = CHUNK_ENTRIES.min(self.max_visited - visited);
+            chunks.raw_bind_parameter(1, &since)?;
+            chunks.raw_bind_parameter(2, &cursor)?;
+            chunks.raw_bind_parameter(3, entries)?;
+            if let Some(scope) = self.scope() {
+                chunks.raw_bind_parameter(4, scope)?;
+            }
+            let (count, floor, newest): (u32, Option<String>, Option<String>) = {
+                let mut result = chunks.raw_query();
+                let row = result
+                    .next()?
+                    .ok_or_else(|| StoreError::Data("recent chunk query returned no row".into()))?;
+                (row.get(0)?, row.get(1)?, row.get(2)?)
+            };
+            if page.newest_visited.is_none() {
+                page.newest_visited = newest.as_deref().map(unpadded);
+            }
+            let Some(floor) = floor.filter(|_| count > 0) else {
+                return Ok(page);
+            };
+            rows.raw_bind_parameter(1, &floor)?;
+            rows.raw_bind_parameter(2, &cursor)?;
+            rows.raw_bind_parameter(3, self.limit - page.candidates.len() as u32)?;
+            if let Some(scope) = self.scope() {
+                rows.raw_bind_parameter(4, scope)?;
+            }
+            rows.raw_bind_parameter(5, &self.account_user_id)?;
+            let mut result = rows.raw_query();
+            while let Some(row) = result.next()? {
+                page.candidates.push(RecentMessageCandidate {
+                    row: row_to_message(row)?,
+                    reply_author_id: row.get(11)?,
+                });
+            }
+            visited += count;
+            if page.candidates.len() == self.limit as usize || count < entries {
+                return Ok(page);
+            }
+            if visited >= self.max_visited {
+                page.visited_floor = Some(unpadded(&floor));
+                return Ok(page);
+            }
+            cursor = floor;
+        }
+    }
 }
 
 impl RecentMessageReader for Store {
     fn recent_candidates(
         &self,
         query: &RecentMessageQuery,
-    ) -> Result<Vec<RecentMessageCandidate>, StoreError> {
+    ) -> Result<RecentCandidates, StoreError> {
         query.validate()?;
         let conn = self.try_reader()?;
         let timeout_ms: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         conn.busy_timeout(Duration::ZERO)?;
-        let result = (|| {
-            let mut statement = conn.prepare(&query.sql())?;
-            statement.raw_bind_parameter(1, &query.since_message_id)?;
-            statement.raw_bind_parameter(
-                2,
-                query
-                    .before_message_id
-                    .as_deref()
-                    .unwrap_or("99999999999999999999"),
-            )?;
-            statement.raw_bind_parameter(3, query.limit)?;
-            if let Some(scope) = query.channel_id.as_deref().or(query.guild_id.as_deref()) {
-                statement.raw_bind_parameter(4, scope)?;
-            }
-            statement.raw_bind_parameter(5, &query.account_user_id)?;
-            let mut rows = statement.raw_query();
-            let mut candidates = Vec::new();
-            while let Some(row) = rows.next()? {
-                candidates.push(RecentMessageCandidate {
-                    row: row_to_message(row)?,
-                    reply_author_id: row.get(11)?,
-                    excluded: row.get(12)?,
-                });
-            }
-            Ok(candidates)
-        })();
+        // A read lease is one read transaction, so counting a chunk and reading its rows
+        // observe the same database state.
+        let result = query.walk(&conn);
         conn.busy_timeout(Duration::from_millis(u64::from(timeout_ms)))?;
         result
     }
@@ -146,6 +229,7 @@ mod tests {
             guild_id: None,
             channel_id: None,
             limit: 201,
+            max_visited: 100_000,
         }
     }
 
@@ -158,6 +242,10 @@ mod tests {
 
     fn ids(rows: Vec<RecentMessageCandidate>) -> Vec<String> {
         rows.into_iter().map(|candidate| candidate.row.id).collect()
+    }
+
+    fn fetch(store: &Store, request: &RecentMessageQuery) -> Vec<RecentMessageCandidate> {
+        store.recent_candidates(request).unwrap().candidates
     }
 
     #[test]
@@ -173,7 +261,7 @@ mod tests {
             .unwrap();
         let mut request = query();
         request.guild_id = Some("30".into());
-        assert!(store.recent_candidates(&request).unwrap().is_empty());
+        assert!(fetch(&store, &request).is_empty());
         store
             .upsert_channel(&Channel {
                 id: "20".into(),
@@ -181,12 +269,12 @@ mod tests {
                 ..Channel::default()
             })
             .unwrap();
-        let rows = store.recent_candidates(&request).unwrap();
+        let rows = fetch(&store, &request);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].row.id, "10");
         assert_eq!(rows[0].row.guild_id.as_deref(), Some("30"));
         request.channel_id = Some("20".into());
-        let channel_rows = store.recent_candidates(&request).unwrap();
+        let channel_rows = fetch(&store, &request);
         assert_eq!(channel_rows[1].row, rows[0].row);
         assert_eq!(channel_rows[0].row.guild_id.as_deref(), Some("31"));
     }
@@ -230,9 +318,9 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let mut request = query();
         request.guild_id = Some("30".into());
-        assert_eq!(ids(store.recent_candidates(&request).unwrap()), ["10"]);
+        assert_eq!(ids(fetch(&store, &request)), ["10"]);
         request.guild_id = Some("31".into());
-        assert_eq!(ids(store.recent_candidates(&request).unwrap()), ["11"]);
+        assert_eq!(ids(fetch(&store, &request)), ["11"]);
         let backup_path = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
@@ -267,17 +355,14 @@ mod tests {
         let mut request = query();
         request.limit = 2;
         assert_eq!(
-            ids(store.recent_candidates(&request).unwrap()),
+            ids(fetch(&store, &request)),
             ["18446744073709551615", "9223372036854775808"]
         );
         request.before_message_id = Some("9223372036854775808".into());
         request.since_message_id = "9".into();
-        assert_eq!(
-            ids(store.recent_candidates(&request).unwrap()),
-            ["100", "10"]
-        );
+        assert_eq!(ids(fetch(&store, &request)), ["100", "10"]);
         request.before_message_id = Some("10".into());
-        assert!(store.recent_candidates(&request).unwrap().is_empty());
+        assert!(fetch(&store, &request).is_empty());
     }
 
     #[test]
@@ -288,14 +373,14 @@ mod tests {
         insert(&store, "3", "20", "30", None);
         let mut request = query();
         request.guild_id = Some("31".into());
-        assert_eq!(ids(store.recent_candidates(&request).unwrap()), ["2"]);
+        assert_eq!(ids(fetch(&store, &request)), ["2"]);
         request.channel_id = Some("20".into());
         request.limit = 1;
-        assert_eq!(ids(store.recent_candidates(&request).unwrap()), ["3"]);
+        assert_eq!(ids(fetch(&store, &request)), ["3"]);
         request.channel_id = None;
         request.guild_id = None;
         request.limit = 1;
-        assert_eq!(ids(store.recent_candidates(&request).unwrap()), ["3"]);
+        assert_eq!(ids(fetch(&store, &request)), ["3"]);
         request.limit = 202;
         assert!(store.recent_candidates(&request).is_err());
     }
@@ -323,7 +408,7 @@ mod tests {
                 ["x".repeat(100_000)],
             )
             .unwrap();
-        let rows = store.recent_candidates(&query()).unwrap();
+        let rows = fetch(&store, &query());
         assert!(rows[0].row.message_json.is_none());
         assert_eq!(rows[0].row.content.chars().count(), 512);
         assert_eq!(rows[1].reply_author_id, None);
@@ -331,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_guild_channel_and_thread_parent_rows_are_labelled_within_the_scan_limit() {
+    fn excluded_guild_channel_and_thread_parent_rows_are_skipped_before_the_limit() {
         let store = Store::open_in_memory().unwrap();
         store
             .upsert_channel(&Channel {
@@ -342,30 +427,71 @@ mod tests {
                 ..Channel::default()
             })
             .unwrap();
-        insert(&store, "2", "20", "31", None);
-        insert(&store, "3", "21", "30", None);
-        insert(&store, "4", "22", "30", None);
-        insert(&store, "5", "20", "30", None);
+        insert(&store, "2", "20", "30", None);
+        insert(&store, "3", "20", "31", None);
+        insert(&store, "4", "21", "30", None);
+        insert(&store, "5", "22", "30", None);
+        insert(&store, "6", "20", "30", None);
         store
             .persist_account_exclusions("7", &["31".into()], &["21".into()], "2026-01-01")
             .unwrap();
         let mut request = query();
-        request.limit = 4;
-        let rows = store.recent_candidates(&request).unwrap();
-        let labels: Vec<_> = rows
-            .iter()
-            .map(|candidate| (candidate.row.id.as_str(), candidate.excluded))
-            .collect();
-        assert_eq!(
-            labels,
-            [("5", false), ("4", true), ("3", true), ("2", true)]
-        );
+        request.limit = 2;
+        let page = store.recent_candidates(&request).unwrap();
+        assert_eq!(ids(page.candidates), ["6", "2"]);
+        assert!(page.visited_floor.is_none());
         request.account_user_id = "8".into();
-        assert!(store
-            .recent_candidates(&request)
-            .unwrap()
-            .iter()
-            .all(|candidate| !candidate.excluded));
+        assert_eq!(
+            ids(store.recent_candidates(&request).unwrap().candidates),
+            ["6", "5"]
+        );
+    }
+
+    #[test]
+    fn many_newer_excluded_rows_do_not_hide_an_older_candidate() {
+        let store = Store::open_in_memory().unwrap();
+        insert(&store, "1000", "20", "30", None);
+        for id in 2000..2300 {
+            insert(&store, &id.to_string(), "21", "31", None);
+        }
+        store
+            .persist_account_exclusions("7", &["31".into()], &[], "2026-01-01")
+            .unwrap();
+        let page = store.recent_candidates(&query()).unwrap();
+        assert_eq!(page.newest_visited.as_deref(), Some("2299"));
+        assert_eq!(ids(page.candidates), ["1000"]);
+        assert!(page.visited_floor.is_none());
+    }
+
+    #[test]
+    fn visit_budget_reports_a_resumable_floor_without_skipping_rows() {
+        let store = Store::open_in_memory().unwrap();
+        insert(&store, "1000", "20", "30", None);
+        for id in 2000..2300 {
+            insert(&store, &id.to_string(), "21", "31", None);
+        }
+        store
+            .persist_account_exclusions("7", &["31".into()], &[], "2026-01-01")
+            .unwrap();
+        let mut request = query();
+        request.max_visited = 120;
+        let mut floors = Vec::new();
+        loop {
+            let page = store.recent_candidates(&request).unwrap();
+            if !page.candidates.is_empty() {
+                assert_eq!(ids(page.candidates), ["1000"]);
+                assert!(page.visited_floor.is_none());
+                break;
+            }
+            let floor = page
+                .visited_floor
+                .expect("an empty capped page has a floor");
+            floors.push(floor.clone());
+            request.before_message_id = Some(floor);
+        }
+        assert_eq!(floors, ["2180", "2060"]);
+        request.max_visited = 0;
+        assert!(store.recent_candidates(&request).is_err());
     }
 
     #[test]
@@ -392,27 +518,36 @@ mod tests {
         ] {
             request.guild_id = guild.map(str::to_owned);
             request.channel_id = channel.map(str::to_owned);
-            assert!(store.recent_candidates(&request).unwrap().is_empty());
+            assert!(fetch(&store, &request).is_empty());
             let conn = store.conn.lock().unwrap();
-            let mut statement = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {}", request.sql()))
-                .unwrap();
-            let mut rows = statement.raw_query();
-            let mut plan = Vec::new();
-            while let Some(row) = rows.next().unwrap() {
-                plan.push(row.get::<_, String>(3).unwrap());
+            for (sql, search) in [
+                (request.chunk_sql(), "SEARCH m USING COVERING INDEX"),
+                (request.sql(), "SEARCH m USING INDEX"),
+            ] {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let mut rows = statement.raw_query();
+                let mut plan = Vec::new();
+                while let Some(row) = rows.next().unwrap() {
+                    plan.push(row.get::<_, String>(3).unwrap());
+                }
+                assert!(
+                    plan.iter()
+                        .any(|row| row.contains(search) && row.contains(index)),
+                    "{plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|row| row.contains("USE TEMP B-TREE")
+                        || row.starts_with("SCAN m")
+                        || row.starts_with("SCAN e")),
+                    "{plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .filter(|row| row.contains(" e USING"))
+                        .all(|row| row.contains("id_kind=? AND id=?")),
+                    "{plan:?}"
+                );
             }
-            assert!(
-                plan.iter()
-                    .any(|row| row.contains("SEARCH m USING INDEX") && row.contains(index)),
-                "{plan:?}"
-            );
-            assert!(
-                !plan
-                    .iter()
-                    .any(|row| row.contains("USE TEMP B-TREE") || row.starts_with("SCAN m")),
-                "{plan:?}"
-            );
         }
     }
 
@@ -438,7 +573,10 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("BEGIN EXCLUSIVE; DELETE FROM messages;")
             .unwrap();
-        assert_eq!(ids(store.recent_candidates(&query()).unwrap()), ["10"]);
+        assert_eq!(
+            ids(store.recent_candidates(&query()).unwrap().candidates),
+            ["10"]
+        );
         conn.execute_batch("ROLLBACK").unwrap();
         let leases = (store.reader().unwrap(), store.reader().unwrap());
         let error = store.recent_candidates(&query()).unwrap_err();
@@ -451,7 +589,7 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(timeout, 5000);
-        assert_eq!(ids(store.recent_candidates(&query()).unwrap()), ["10"]);
+        assert_eq!(ids(fetch(&store, &query())), ["10"]);
     }
 
     #[test]
@@ -480,7 +618,7 @@ mod tests {
         for _ in 0..2 {
             let store = Store::open(&path).unwrap();
             assert_eq!(store.schema_version().unwrap(), 6);
-            assert_eq!(ids(store.recent_candidates(&query()).unwrap()), ["10"]);
+            assert_eq!(ids(fetch(&store, &query())), ["10"]);
         }
         let backups = std::fs::read_dir(dir.path())
             .unwrap()

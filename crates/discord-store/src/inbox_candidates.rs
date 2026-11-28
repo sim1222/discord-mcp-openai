@@ -1,7 +1,8 @@
 //! Bounded newest-first walks over cached messages that may belong to an account's inbox.
 //!
 //! A walk visits every retained row whose timestamp may lie inside the requested window,
-//! in descending message-ID order, a bounded batch at a time. Each row is labelled in SQL
+//! in descending message-ID order, a bounded batch at a time. Rows excluded for the account
+//! are skipped in SQL before any limit applies, and the remaining rows are labelled in SQL
 //! so callers only parse metadata that can possibly match the account.
 
 use std::collections::HashMap;
@@ -15,6 +16,16 @@ const DISCORD_EPOCH_MILLIS: i64 = 1_420_070_400_000;
 const SEQUENCE_BITS: u64 = (1 << 22) - 1;
 const KEY_CEILING: &str = "99999999999999999999";
 const KEY: &str = "substr('00000000000000000000'||m.id,-20)";
+/// Separate guild and channel probes so each uses the whole `account_exclusions` key.
+const NOT_EXCLUDED: &str =
+    "(NOT EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5
+    AND e.id_kind='guild' AND e.id=COALESCE(m.guild_id,c.guild_id))
+  AND NOT EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5
+    AND e.id_kind='channel' AND e.id IN (m.channel_id,c.parent_id)))";
+/// Excluded index entries one batch call may skip before returning to its caller.
+const MAX_SKIPPED_PER_BATCH: usize = 50_000;
+/// Chunk statements one batch call may issue before returning to its caller.
+const MAX_CHUNKS_PER_BATCH: usize = 64;
 
 /// What an inbox walk should visit.
 #[derive(Debug, Clone)]
@@ -37,8 +48,6 @@ pub struct InboxScanQuery {
 /// The cached evidence for one visited row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxRowContent {
-    /// The row belongs to a guild, channel or parent channel excluded for the account.
-    Excluded,
     /// Well-formed available metadata without any marker that could classify it.
     NoMatchPossible,
     /// Metadata is missing or too large to evaluate; the message needs a refetch.
@@ -65,8 +74,11 @@ pub struct InboxCandidateRow {
 #[derive(Debug, Default)]
 pub struct InboxBatch {
     pub rows: Vec<InboxCandidateRow>,
-    /// Index entries read, including rows provably outside the window.
+    /// Non-excluded index entries read, including rows provably outside the window.
     pub visited: usize,
+    /// Excluded rows skipped inside the window's snowflake ID range or found by the
+    /// residual timestamp walk.
+    pub excluded: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +200,20 @@ impl InboxCandidateScan {
         }
     }
 
+    /// Count and oldest key of the next `?3` index entries of a key-ordered phase, index only.
+    fn chunk_sql(&self) -> String {
+        let (index, scope) = self.scope_sql();
+        let floor = if self.phase == Phase::Newer {
+            ">"
+        } else {
+            ">="
+        };
+        format!(
+            "SELECT count(*),min(k) FROM (SELECT {KEY} AS k FROM messages m INDEXED BY {index}
+             WHERE {KEY}<?1 AND {KEY}{floor}?2{scope} ORDER BY {KEY} DESC LIMIT ?3)"
+        )
+    }
+
     fn sql(&self) -> String {
         let markers = if self.query.replies_only {
             "instr(m.message_json,'\"reply_to\":')=0".to_owned()
@@ -200,16 +226,24 @@ impl InboxCandidateScan {
                 .to_owned()
         };
         let (index, scope) = self.scope_sql();
+        // Key-ordered phases skip excluded rows before the limit and count them from the index;
+        // the residual walk is not key-ordered, so it labels them within its limit instead.
+        let excluded = if self.phase == Phase::Older {
+            format!("NOT {NOT_EXCLUDED}")
+        } else {
+            "0".to_owned()
+        };
         let (in_window, source) = match self.phase {
+            // Key-ordered phases read `[?2, ?1)`, where `?2` is the oldest key of the chunk.
             Phase::Newer => (
                 "julianday(m.timestamp) IS NULL OR julianday(m.timestamp)<=julianday(?7)+1.0/86400",
                 format!("messages m INDEXED BY {index} LEFT JOIN channels c ON c.id=m.channel_id
-                 WHERE {KEY}<?1 AND {KEY}>?2{scope}"),
+                 WHERE {KEY}<?1 AND {KEY}>=?2{scope} AND {NOT_EXCLUDED}"),
             ),
             Phase::Window => (
                 "1",
                 format!("messages m INDEXED BY {index} LEFT JOIN channels c ON c.id=m.channel_id
-                 WHERE {KEY}<?1 AND {KEY}>=?2{scope}"),
+                 WHERE {KEY}<?1 AND {KEY}>=?2{scope} AND {NOT_EXCLUDED}"),
             ),
             Phase::Older => (
                 "1",
@@ -224,12 +258,9 @@ impl InboxCandidateScan {
         format!(
             "WITH walk AS (
                SELECT m.rowid AS rid, COALESCE(m.guild_id,c.guild_id) AS guild_id, c.kind AS kind,
-                 ({in_window}) AS in_window,
-                 EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?5 AND (
-                   (e.id_kind='guild' AND e.id=COALESCE(m.guild_id,c.guild_id))
-                   OR (e.id_kind='channel' AND (e.id=m.channel_id OR e.id=c.parent_id)))) AS excluded
+                 ({in_window}) AS in_window, ({excluded}) AS excluded
                FROM {source} ORDER BY {KEY} DESC LIMIT ?3)
-             SELECT m.id,m.channel_id,w.guild_id,w.kind,m.timestamp,w.in_window,w.excluded,
+             SELECT m.id,m.channel_id,w.guild_id,w.kind,m.timestamp,w.in_window,
                CASE WHEN NOT w.in_window OR w.excluded THEN 3
                  WHEN m.message_json IS NULL OR length(CAST(m.message_json AS BLOB))>?6 THEN 2
                  WHEN substr(m.message_json,instr(m.message_json,'\"metadata_state\":'),28)='\"metadata_state\":\"available\"'
@@ -238,7 +269,9 @@ impl InboxCandidateScan {
                CASE WHEN w.in_window AND NOT w.excluded THEN m.message_json END,
                CASE WHEN w.in_window AND NOT w.excluded AND instr(m.message_json,'\"reply_to\":')>0
                  AND length(CAST(m.message_json AS BLOB))<=?6 AND json_valid(m.message_json)
-                 THEN (SELECT r.author_id FROM messages r WHERE r.id=json_extract(m.message_json,'$.reply_to.message_id')) END
+                 THEN (SELECT r.author_id FROM messages r WHERE r.id=json_extract(m.message_json,'$.reply_to.message_id')
+                   AND r.channel_id=m.channel_id) END,
+               w.excluded
              FROM walk w JOIN messages m ON m.rowid=w.rid"
         )
     }
@@ -248,29 +281,32 @@ fn rfc3339(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn decode_row(row: &rusqlite::Row<'_>) -> Result<(bool, InboxCandidateRow), StoreError> {
+/// One row read by a walk statement.
+struct Visited {
+    in_window: bool,
+    excluded: bool,
+    row: InboxCandidateRow,
+}
+
+fn decode_row(row: &rusqlite::Row<'_>) -> Result<Visited, StoreError> {
     let kind: Option<i64> = row.get(3)?;
     let in_window: bool = row.get(5)?;
-    let excluded: bool = row.get(6)?;
-    let disposition: i64 = row.get(7)?;
-    let content = if excluded {
-        InboxRowContent::Excluded
-    } else {
-        match disposition {
-            0 => InboxRowContent::NoMatchPossible,
-            2 => InboxRowContent::MetadataUnavailable,
-            _ => match row.get_ref(8)? {
-                ValueRef::Text(text) => InboxRowContent::Metadata {
-                    json: String::from_utf8_lossy(text).into_owned(),
-                    reply_author_id: row.get(9)?,
-                },
-                _ => InboxRowContent::MetadataUnavailable,
+    let disposition: i64 = row.get(6)?;
+    let content = match disposition {
+        0 => InboxRowContent::NoMatchPossible,
+        2 => InboxRowContent::MetadataUnavailable,
+        _ => match row.get_ref(7)? {
+            ValueRef::Text(text) => InboxRowContent::Metadata {
+                json: String::from_utf8_lossy(text).into_owned(),
+                reply_author_id: row.get(8)?,
             },
-        }
+            _ => InboxRowContent::MetadataUnavailable,
+        },
     };
-    Ok((
+    Ok(Visited {
         in_window,
-        InboxCandidateRow {
+        excluded: row.get(9)?,
+        row: InboxCandidateRow {
             id: row.get(0)?,
             channel_id: row.get(1)?,
             guild_id: row.get(2)?,
@@ -278,7 +314,7 @@ fn decode_row(row: &rusqlite::Row<'_>) -> Result<(bool, InboxCandidateRow), Stor
             timestamp: row.get(4)?,
             content,
         },
-    ))
+    })
 }
 
 /// Newest-first bounded reads of rows that may match an account's inbox.
@@ -291,6 +327,95 @@ pub trait InboxCandidateReader {
     ) -> Result<InboxBatch, StoreError>;
 }
 
+/// One chunk of a key-ordered phase: how many index entries it holds and its oldest key.
+struct Chunk {
+    entries: usize,
+    oldest: String,
+}
+
+impl InboxCandidateScan {
+    fn phase_floor(&self) -> String {
+        match self.phase {
+            Phase::Newer => self.upper_key.clone(),
+            _ => self.lower_key.clone(),
+        }
+        .unwrap_or_else(|| key(0))
+    }
+
+    fn scope_value(&self) -> Option<String> {
+        self.query
+            .channel_id
+            .clone()
+            .or_else(|| self.query.guild_id.clone())
+    }
+
+    fn next_chunk(
+        &self,
+        conn: &rusqlite::Connection,
+        limit: u32,
+    ) -> Result<Option<Chunk>, StoreError> {
+        let mut statement = conn.prepare_cached(&self.chunk_sql())?;
+        statement.raw_bind_parameter(1, &self.cursor)?;
+        statement.raw_bind_parameter(2, self.phase_floor())?;
+        statement.raw_bind_parameter(3, i64::from(limit))?;
+        if let Some(scope) = self.scope_value() {
+            statement.raw_bind_parameter(4, scope)?;
+        }
+        let mut rows = statement.raw_query();
+        let row = rows
+            .next()?
+            .ok_or_else(|| StoreError::Data("inbox chunk query returned no row".into()))?;
+        let entries: i64 = row.get(0)?;
+        let oldest: Option<String> = row.get(1)?;
+        Ok(oldest.filter(|_| entries > 0).map(|oldest| Chunk {
+            entries: entries as usize,
+            oldest,
+        }))
+    }
+
+    /// Visit the rows between `floor` and the cursor, or (residual phase) the next `limit` rows.
+    fn read_rows(
+        &self,
+        conn: &rusqlite::Connection,
+        floor: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Visited>, StoreError> {
+        let mut statement = conn.prepare_cached(&self.sql())?;
+        let bindings: [(usize, Option<rusqlite::types::Value>); 9] = [
+            (1, Some(self.cursor.clone().into())),
+            (2, floor.map(|floor| floor.to_owned().into())),
+            (3, Some(i64::from(limit).into())),
+            (4, self.scope_value().map(Into::into)),
+            (5, Some(self.query.account_user_id.clone().into())),
+            (6, Some(i64::from(self.query.max_metadata_bytes).into())),
+            (7, self.query.before.map(|before| rfc3339(before).into())),
+            (8, self.query.after.map(|after| rfc3339(after).into())),
+            (
+                9,
+                self.query.after.map(|after| {
+                    (after - Duration::days(2))
+                        .format("%Y-%m-%d")
+                        .to_string()
+                        .into()
+                }),
+            ),
+        ];
+        let used = statement.parameter_count();
+        for (index, value) in bindings {
+            if let Some(value) = value.filter(|_| index <= used) {
+                statement.raw_bind_parameter(index, value)?;
+            }
+        }
+        let mut rows = statement.raw_query();
+        let mut visited = Vec::new();
+        while let Some(row) = rows.next()? {
+            visited.push(decode_row(row)?);
+        }
+        visited.sort_by_key(|visited| std::cmp::Reverse(key_of(&visited.row.id)));
+        Ok(visited)
+    }
+}
+
 impl InboxCandidateReader for Store {
     fn next_inbox_batch(
         &self,
@@ -299,64 +424,56 @@ impl InboxCandidateReader for Store {
     ) -> Result<InboxBatch, StoreError> {
         let limit = limit.clamp(1, 10_000);
         let mut batch = InboxBatch::default();
-        while batch.visited == 0 && !scan.is_finished() {
+        let (mut skipped, mut chunks) = (0, 0);
+        while batch.visited == 0
+            && skipped < MAX_SKIPPED_PER_BATCH
+            && chunks < MAX_CHUNKS_PER_BATCH
+            && !scan.is_finished()
+        {
+            chunks += 1;
+            // A read lease is one read transaction, so counting a chunk and reading its rows
+            // observe the same database state.
             let conn = self.reader()?;
-            let mut statement = conn.prepare(&scan.sql())?;
-            let floor = match scan.phase {
-                Phase::Newer => scan.upper_key.clone(),
-                _ => scan.lower_key.clone(),
+            let read: &rusqlite::Connection = &conn;
+            let visited = if scan.phase == Phase::Older {
+                let visited = scan.read_rows(&read, None, limit)?;
+                if let Some(oldest) = visited.last() {
+                    scan.cursor = key_of(&oldest.row.id);
+                }
+                if visited.len() < limit as usize {
+                    scan.advance();
+                }
+                visited
+            } else {
+                let Some(chunk) = scan.next_chunk(&read, limit)? else {
+                    scan.advance();
+                    continue;
+                };
+                let visited = scan.read_rows(&read, Some(&chunk.oldest), limit)?;
+                let excluded = chunk.entries.saturating_sub(visited.len());
+                skipped += excluded;
+                if scan.phase == Phase::Window {
+                    batch.excluded += excluded;
+                }
+                if chunk.entries < limit as usize {
+                    scan.advance();
+                } else {
+                    scan.cursor = chunk.oldest;
+                }
+                visited
             };
-            let scope = scan
-                .query
-                .channel_id
-                .clone()
-                .or_else(|| scan.query.guild_id.clone());
-            let bindings: [(usize, Option<rusqlite::types::Value>); 9] = [
-                (1, Some(scan.cursor.clone().into())),
-                (2, Some(floor.unwrap_or_else(|| key(0)).into())),
-                (3, Some(i64::from(limit).into())),
-                (4, scope.map(Into::into)),
-                (5, Some(scan.query.account_user_id.clone().into())),
-                (6, Some(i64::from(scan.query.max_metadata_bytes).into())),
-                (7, scan.query.before.map(|before| rfc3339(before).into())),
-                (8, scan.query.after.map(|after| rfc3339(after).into())),
-                (
-                    9,
-                    scan.query.after.map(|after| {
-                        (after - Duration::days(2))
-                            .format("%Y-%m-%d")
-                            .to_string()
-                            .into()
-                    }),
-                ),
-            ];
-            let used = statement.parameter_count();
-            for (index, value) in bindings {
-                if let Some(value) = value.filter(|_| index <= used) {
-                    statement.raw_bind_parameter(index, value)?;
+            drop(conn);
+            for visited in visited {
+                if visited.excluded {
+                    skipped += 1;
+                    batch.excluded += 1;
+                    continue;
+                }
+                batch.visited += 1;
+                if visited.in_window {
+                    batch.rows.push(visited.row);
                 }
             }
-            let mut rows = statement.raw_query();
-            let mut visited = Vec::new();
-            while let Some(row) = rows.next()? {
-                visited.push(decode_row(row)?);
-            }
-            drop(rows);
-            drop(statement);
-            drop(conn);
-            visited.sort_by_key(|(_, row)| std::cmp::Reverse(key_of(&row.id)));
-            if let Some((_, oldest)) = visited.last() {
-                scan.cursor = key_of(&oldest.id);
-            }
-            if visited.len() < limit as usize {
-                scan.advance();
-            }
-            batch.visited += visited.len();
-            batch.rows.extend(
-                visited
-                    .into_iter()
-                    .filter_map(|(in_window, row)| in_window.then_some(row)),
-            );
         }
         Ok(batch)
     }
@@ -486,14 +603,36 @@ mod tests {
     }
 
     fn walk(store: &Store, query: InboxScanQuery, limit: u32) -> Vec<InboxCandidateRow> {
+        walk_counting(store, query, limit).0
+    }
+
+    /// Visited rows and the total excluded rows skipped by the walk.
+    fn walk_counting(
+        store: &Store,
+        query: InboxScanQuery,
+        limit: u32,
+    ) -> (Vec<InboxCandidateRow>, usize) {
         let mut scan = InboxCandidateScan::new(query).unwrap();
         let mut rows = Vec::new();
+        let mut excluded = 0;
         while !scan.is_finished() {
             let batch = store.next_inbox_batch(&mut scan, limit).unwrap();
             assert!(batch.visited <= limit as usize);
             rows.extend(batch.rows);
+            excluded += batch.excluded;
         }
-        rows
+        (rows, excluded)
+    }
+
+    fn plan(store: &Store, sql: &str) -> Vec<String> {
+        let conn = store.conn.lock().unwrap();
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut rows = statement.raw_query();
+        let mut plan = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            plan.push(row.get::<_, String>(3).unwrap());
+        }
+        plan
     }
 
     fn ids(rows: &[InboxCandidateRow]) -> Vec<&str> {
@@ -549,7 +688,6 @@ mod tests {
             InboxRowContent::NoMatchPossible => "noise",
             InboxRowContent::MetadataUnavailable => "unavailable",
             InboxRowContent::Metadata { .. } => "metadata",
-            InboxRowContent::Excluded => "excluded",
         };
         for (id, expected) in [
             ("1", "noise"),
@@ -582,9 +720,13 @@ mod tests {
     }
 
     #[test]
-    fn reply_author_comes_from_the_cached_target() {
+    fn reply_author_comes_from_the_cached_target_in_the_same_channel() {
         let store = Store::open_in_memory().unwrap();
         insert(&store, json!({"id":"1","author":{"id":"7"}}));
+        insert(
+            &store,
+            json!({"id":"5","channel_id":"201","author":{"id":"7"}}),
+        );
         insert(
             &store,
             json!({"id":"2","message_reference":{"message_id":"1"}}),
@@ -592,6 +734,10 @@ mod tests {
         insert(
             &store,
             json!({"id":"3","message_reference":{"message_id":"404"}}),
+        );
+        insert(
+            &store,
+            json!({"id":"6","message_reference":{"message_id":"5"}}),
         );
         let rows = walk(&store, query(), 10);
         let author = |id: &str| match &rows.iter().find(|row| row.id == id).unwrap().content {
@@ -602,6 +748,7 @@ mod tests {
         };
         assert_eq!(author("2").as_deref(), Some("7"));
         assert_eq!(author("3"), None);
+        assert_eq!(author("6"), None);
     }
 
     #[test]
@@ -625,17 +772,71 @@ mod tests {
         store
             .persist_account_exclusions("7", &["41".into()], &["300".into()], "2026-01-01")
             .unwrap();
-        let rows = walk(&store, query(), 10);
-        let excluded: Vec<_> = rows
-            .iter()
-            .filter(|row| row.content == InboxRowContent::Excluded)
-            .map(|row| row.id.as_str())
-            .collect();
-        assert_eq!(excluded, ["3", "2", "1"]);
+        let (rows, excluded) = walk_counting(&store, query(), 10);
+        assert_eq!(ids(&rows), ["4"]);
+        assert_eq!(excluded, 3);
+        let (other, excluded) = walk_counting(
+            &store,
+            InboxScanQuery {
+                account_user_id: "8".into(),
+                ..query()
+            },
+            10,
+        );
+        assert_eq!(ids(&other), ["4", "3", "2", "1"]);
+        assert_eq!(excluded, 0);
         assert!(store.inbox_scope_excluded("7", Some("41"), None).unwrap());
         assert!(store.inbox_scope_excluded("7", None, Some("301")).unwrap());
         assert!(!store.inbox_scope_excluded("7", None, Some("302")).unwrap());
         assert!(!store.inbox_scope_excluded("8", Some("41"), None).unwrap());
+    }
+
+    #[test]
+    fn residual_walk_counts_excluded_rows_with_inconsistent_ids() {
+        let store = Store::open_in_memory().unwrap();
+        let inside = "2026-10-07T08:30:00Z";
+        insert(
+            &store,
+            json!({"id":"3","guild_id":"41","timestamp":inside,"mentions":[{"id":"7"}]}),
+        );
+        insert(
+            &store,
+            json!({"id":"4","guild_id":"40","timestamp":inside,"mentions":[{"id":"7"}]}),
+        );
+        store
+            .persist_account_exclusions("7", &["41".into()], &[], "2026-01-01")
+            .unwrap();
+        let (rows, excluded) = walk_counting(
+            &store,
+            InboxScanQuery {
+                after: Some(time("2026-10-07T08:00:00Z")),
+                before: Some(time("2026-10-07T09:00:00Z")),
+                ..query()
+            },
+            10,
+        );
+        assert_eq!(ids(&rows), ["4"]);
+        assert_eq!(excluded, 1);
+    }
+
+    #[test]
+    fn excluded_rows_do_not_use_the_batch_limit_or_visited_count() {
+        let store = Store::open_in_memory().unwrap();
+        insert(&store, json!({"id":"100","mentions":[{"id":"7"}]}));
+        for id in 1_000..1_300 {
+            insert(
+                &store,
+                json!({"id":id.to_string(),"guild_id":"41","mentions":[{"id":"7"}]}),
+            );
+        }
+        store
+            .persist_account_exclusions("7", &["41".into()], &[], "2026-01-01")
+            .unwrap();
+        let mut scan = InboxCandidateScan::new(query()).unwrap();
+        let batch = store.next_inbox_batch(&mut scan, 10).unwrap();
+        assert_eq!(ids(&batch.rows), ["100"]);
+        assert_eq!(batch.visited, 1);
+        assert_eq!(batch.excluded, 300);
     }
 
     #[test]
@@ -726,24 +927,28 @@ mod tests {
             })
             .unwrap();
             scan.phase = phase;
-            let conn = store.conn.lock().unwrap();
-            let mut statement = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {}", scan.sql()))
-                .unwrap();
-            let mut rows = statement.raw_query();
-            let mut plan = Vec::new();
-            while let Some(row) = rows.next().unwrap() {
-                plan.push(row.get::<_, String>(3).unwrap());
+            for (sql, search) in [
+                (
+                    scan.chunk_sql(),
+                    "SEARCH m USING COVERING INDEX messages_guild_recent_idx",
+                ),
+                (scan.sql(), "SEARCH m USING INDEX messages_guild_recent_idx"),
+            ] {
+                let plan = plan(&store, &sql);
+                assert!(plan.iter().any(|row| row.contains(search)), "{plan:?}");
+                assert!(
+                    plan.iter()
+                        .filter(|row| row.contains(" e USING"))
+                        .all(|row| row.contains("id_kind=? AND id=?")),
+                    "{plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|row| row.starts_with("SCAN m")
+                        || row.starts_with("SCAN e")
+                        || row.contains("TEMP B-TREE")),
+                    "{plan:?}"
+                );
             }
-            assert!(
-                plan.iter()
-                    .any(|row| row.contains("INDEX messages_guild_recent_idx")),
-                "{plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|row| row.starts_with("SCAN m")),
-                "{plan:?}"
-            );
         }
     }
 
@@ -756,15 +961,7 @@ mod tests {
         })
         .unwrap();
         scan.phase = Phase::Older;
-        let conn = store.conn.lock().unwrap();
-        let mut statement = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", scan.sql()))
-            .unwrap();
-        let mut rows = statement.raw_query();
-        let mut plan = Vec::new();
-        while let Some(row) = rows.next().unwrap() {
-            plan.push(row.get::<_, String>(3).unwrap());
-        }
+        let plan = plan(&store, &scan.sql());
         assert!(
             plan.iter()
                 .any(|row| row.contains("INDEX messages_timestamp_idx (timestamp>?)")),

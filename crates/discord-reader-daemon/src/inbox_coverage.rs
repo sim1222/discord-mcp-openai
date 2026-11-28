@@ -6,6 +6,11 @@ use std::collections::BTreeSet;
 
 const DISCORD_EPOCH_MILLIS: i64 = 1_420_070_400_000;
 const SNOWFLAKE_SEQUENCE_BITS: u128 = (1 << 22) - 1;
+/// Listed entries of `checked_ranges` and of `uncovered_ranges`.
+const LISTED_RANGES: usize = 1_000;
+/// Listed `cached_history` channels, and stored ranges listed per channel.
+const LISTED_CHANNELS: usize = 200;
+const LISTED_CHANNEL_RANGES: usize = 10;
 
 pub(crate) struct ChannelEvidence {
     pub channel_id: String,
@@ -26,7 +31,8 @@ pub(crate) enum CoverageError {
 
 /// Assess a requested window. `scan_reasons` are incompleteness reasons the caller
 /// established itself (for example an exhausted scan budget); any of them makes the
-/// result incomplete.
+/// result incomplete. Every channel counts toward the assessment, but listed ranges and
+/// channels are capped so the evidence stays bounded in size.
 pub(crate) fn evaluate(
     after: Option<DateTime<Utc>>,
     before: Option<DateTime<Utc>>,
@@ -67,6 +73,8 @@ pub(crate) fn evaluate(
     let mut uncovered_ranges = Vec::new();
     let mut cached_history = Vec::new();
     let mut channels_checked = 0;
+    let (mut checked_total, mut uncovered_total) = (0, 0);
+    let mut truncated = false;
     for channel in channels {
         let ranges = IdInterval::normalize(&channel.ranges)?;
         let checked: Vec<_> = ranges
@@ -93,23 +101,33 @@ pub(crate) fn evaluate(
             channel_reasons.insert("guild_unverified");
         }
         reasons.extend(channel_reasons.iter().copied());
-        checked_ranges.extend(
-            checked
-                .iter()
-                .map(|range| range.describe(&channel.channel_id)),
-        );
-        uncovered_ranges.extend(
-            uncovered
-                .iter()
-                .map(|range| range.describe(&channel.channel_id)),
-        );
+        checked_total += checked.len();
+        uncovered_total += uncovered.len();
+        for (listed, ranges) in [
+            (&mut checked_ranges, &checked),
+            (&mut uncovered_ranges, &uncovered),
+        ] {
+            let room = LISTED_RANGES.saturating_sub(listed.len());
+            listed.extend(
+                ranges
+                    .iter()
+                    .take(room)
+                    .map(|range| range.describe(&channel.channel_id)),
+            );
+        }
+        if cached_history.len() == LISTED_CHANNELS {
+            truncated = true;
+            continue;
+        }
+        truncated |= ranges.len() > LISTED_CHANNEL_RANGES;
         cached_history.push(json!({
             "channel_id": channel.channel_id,
             "representation": "message_id",
             "from_id": ranges.first().map(|range| range.from.to_string()),
             "to_id": ranges.last().map(|range| range.to.to_string()),
             "has_gaps": ranges.len() > 1,
-            "ranges": ranges.iter().map(|range| range.describe(&channel.channel_id)).collect::<Vec<_>>(),
+            "ranges": ranges.iter().take(LISTED_CHANNEL_RANGES).map(|range| range.describe(&channel.channel_id)).collect::<Vec<_>>(),
+            "ranges_total": ranges.len(),
             "history_complete": false,
             "messages_classified": channel.messages_classified,
             "messages_requiring_refetch": channel.messages_requiring_refetch,
@@ -137,8 +155,12 @@ pub(crate) fn evaluate(
         },
         "observation_scope": "cached_observations",
         "checked_ranges": checked_ranges,
+        "checked_ranges_total": checked_total,
         "uncovered_ranges": uncovered_ranges,
+        "uncovered_ranges_total": uncovered_total,
         "cached_history": cached_history,
+        "cached_history_total": channels.len(),
+        "evidence_truncated": truncated || checked_total > LISTED_RANGES || uncovered_total > LISTED_RANGES,
         "channels_checked": channels_checked,
         "channels_total_known": channels.len(),
         "complete": reasons.is_empty(),
@@ -486,5 +508,43 @@ mod tests {
         .unwrap();
         assert_eq!(result["requested_id_window"]["from_id"], "0");
         assert_eq!(result["complete"], true);
+    }
+
+    #[test]
+    fn listed_evidence_is_capped_while_completeness_uses_all_of_it() {
+        let channels: Vec<_> = (0..1_100)
+            .map(|index| ChannelEvidence {
+                channel_id: (1_000 + index).to_string(),
+                ..evidence(&[(0, (20 << 22) | BITS)])
+            })
+            .collect();
+        let result = evaluate(Some(time(10)), Some(time(20)), &channels, true, &[]).unwrap();
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["channels_checked"], 1_100);
+        assert_eq!(
+            result["checked_ranges"].as_array().unwrap().len(),
+            LISTED_RANGES
+        );
+        assert_eq!(result["checked_ranges_total"], 1_100);
+        assert_eq!(
+            result["cached_history"].as_array().unwrap().len(),
+            LISTED_CHANNELS
+        );
+        assert_eq!(result["cached_history_total"], 1_100);
+        assert_eq!(result["evidence_truncated"], true);
+        let gaps: Vec<_> = (0..50_u64)
+            .map(|index| (index * 10, index * 10 + 5))
+            .collect();
+        let fragmented = evaluate(None, None, &[evidence(&gaps)], true, &[]).unwrap();
+        let history = &fragmented["cached_history"][0];
+        assert_eq!(
+            history["ranges"].as_array().unwrap().len(),
+            LISTED_CHANNEL_RANGES
+        );
+        assert_eq!(history["ranges_total"], 50);
+        assert_eq!(history["to_id"], "495");
+        assert_eq!(fragmented["evidence_truncated"], true);
+        let small = evaluate(None, None, &[evidence(&[(0, 5)])], true, &[]).unwrap();
+        assert_eq!(small["evidence_truncated"], false);
     }
 }
