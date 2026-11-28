@@ -33,9 +33,7 @@ impl Store {
         user: &str,
     ) -> Result<Option<AccountObservation>, StoreError> {
         let json: Option<String> = self
-            .conn
-            .lock()
-            .expect("store lock")
+            .reader()?
             .query_row(
                 "SELECT observation_json FROM account_observations WHERE account_user_id=?1",
                 [user],

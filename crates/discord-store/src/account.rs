@@ -279,7 +279,7 @@ const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,
 impl Store {
     /// Detect retained execution restrictions before requiring an account identity lookup.
     pub fn has_execution_restrictions(&self) -> Result<bool, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("SELECT EXISTS(SELECT 1 FROM account_exclusions) OR EXISTS(SELECT 1 FROM account_targets WHERE history_status='blocked') OR EXISTS(SELECT 1 FROM account_gaps WHERE resolved_at IS NULL AND (layer='orchestration_approval' OR status IN ('excluded','cancelled')))",[],|r|r.get(0))?)
+        Ok(self.reader()?.query_row("SELECT EXISTS(SELECT 1 FROM account_exclusions) OR EXISTS(SELECT 1 FROM account_targets WHERE history_status='blocked') OR EXISTS(SELECT 1 FROM account_gaps WHERE resolved_at IS NULL AND (layer='orchestration_approval' OR status IN ('excluded','cancelled')))",[],|r|r.get(0))?)
     }
 
     /// Count retained targets excluded by explicit policy, separately from approval or cancellation gaps.
@@ -289,7 +289,7 @@ impl Store {
         guild: Option<&str>,
         channel: Option<&str>,
     ) -> Result<u64, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
+        Ok(self.reader()?.query_row("WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
             SELECT t.channel_id,t.channel_id,COALESCE(t.guild_id,c.guild_id),COALESCE(t.parent_id,c.parent_id) FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id WHERE t.account_user_id=?1 AND (?2 IS NULL OR t.guild_id=?2) AND (?3 IS NULL OR t.channel_id=?3)
             UNION SELECT l.root,l.parent_id,COALESCE(t.guild_id,c.guild_id,l.guild_id),COALESCE(t.parent_id,c.parent_id) FROM lineage l LEFT JOIN account_targets t ON t.account_user_id=?1 AND t.channel_id=l.parent_id LEFT JOIN channels c ON c.id=l.parent_id WHERE l.parent_id IS NOT NULL
         ) SELECT COUNT(DISTINCT l.root) FROM lineage l WHERE EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?1 AND ((e.id_kind='channel' AND e.id=l.id) OR (e.id_kind='guild' AND e.id=l.guild_id))) OR EXISTS(SELECT 1 FROM account_gaps g WHERE g.account_user_id=?1 AND g.channel_id=l.id AND g.resolved_at IS NULL AND g.status='excluded')",params![user,guild,channel],|r|Ok(r.get::<_,i64>(0)? as u64))?)
@@ -301,7 +301,7 @@ impl Store {
         user: &str,
         channel: &str,
     ) -> Result<bool, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("WITH RECURSIVE lineage(id,guild_id,parent_id,kind,known) AS (
+        Ok(self.reader()?.query_row("WITH RECURSIVE lineage(id,guild_id,parent_id,kind,known) AS (
             SELECT ?2,COALESCE(t.guild_id,c.guild_id),COALESCE(t.parent_id,c.parent_id),COALESCE(t.kind,c.kind),((t.channel_id IS NOT NULL OR c.id IS NOT NULL) AND (t.guild_id IS NULL OR c.guild_id IS NULL OR t.guild_id=c.guild_id) AND (t.kind IS NULL OR c.kind IS NULL OR t.kind=c.kind) AND (t.parent_id IS NULL OR c.parent_id IS NULL OR t.parent_id=c.parent_id))
             FROM (SELECT 1) LEFT JOIN account_targets t ON t.account_user_id=?1 AND t.channel_id=?2 LEFT JOIN channels c ON c.id=?2
             UNION SELECT l.parent_id,COALESCE(t.guild_id,c.guild_id),COALESCE(t.parent_id,c.parent_id),COALESCE(t.kind,c.kind),((t.channel_id IS NOT NULL OR c.id IS NOT NULL) AND (t.guild_id IS NULL OR c.guild_id IS NULL OR t.guild_id=c.guild_id) AND (t.kind IS NULL OR c.kind IS NULL OR t.kind=c.kind) AND (t.parent_id IS NULL OR c.parent_id IS NULL OR t.parent_id=c.parent_id))
@@ -314,7 +314,7 @@ impl Store {
 
     /// Check durable withholding policy before every body-reading route, including thread descendants.
     pub fn target_sync_withheld(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("WITH RECURSIVE lineage(id,guild_id,parent_id) AS (
+        Ok(self.reader()?.query_row("WITH RECURSIVE lineage(id,guild_id,parent_id) AS (
             SELECT ?2,COALESCE(t.guild_id,c.guild_id,(SELECT guild_id FROM messages WHERE channel_id=?2 AND guild_id IS NOT NULL LIMIT 1)),COALESCE(t.parent_id,c.parent_id)
             FROM (SELECT 1) LEFT JOIN account_targets t ON t.account_user_id=?1 AND t.channel_id=?2 LEFT JOIN channels c ON c.id=?2
             UNION SELECT l.parent_id,COALESCE(t.guild_id,c.guild_id,l.guild_id),COALESCE(t.parent_id,c.parent_id)
@@ -329,7 +329,7 @@ impl Store {
         user: &str,
         key: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let encoded:Option<String>=self.conn.lock().expect("store lock").query_row("SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key=?2",params![user,key],|r|r.get(0)).optional()?;
+        let encoded:Option<String>=self.reader()?.query_row("SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key=?2",params![user,key],|r|r.get(0)).optional()?;
         encoded
             .map(|value| {
                 serde_json::from_str(&value)
@@ -343,7 +343,7 @@ impl Store {
         &self,
         user: &str,
     ) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare(
             "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1",
         )?;
@@ -380,7 +380,7 @@ impl Store {
         state: &Value,
         at: &str,
     ) -> Result<(), StoreError> {
-        self.conn.lock().expect("store lock").execute("INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,scope_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at",params![user,key,state.to_string(),at])?;
+        self.writer()?.execute("INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,scope_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at",params![user,key,state.to_string(),at])?;
         Ok(())
     }
 
@@ -405,7 +405,7 @@ impl Store {
 
     /// Read account-scoped guild and channel exclusions without clearing earlier policy.
     pub fn account_exclusions(&self, user: &str) -> Result<(Vec<String>, Vec<String>), StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt=conn.prepare("SELECT id_kind,id FROM account_exclusions WHERE account_user_id=?1 ORDER BY id_kind,id")?;
         let rows = stmt
             .query_map([user], |r| {
@@ -467,7 +467,7 @@ impl Store {
 
     /// Return the latest generation observed for this account.
     pub fn account_inventory(&self, user: &str) -> Result<Option<AccountInventory>, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("SELECT generation,account_user_id,started_at,refreshed_at,status,discovery_json FROM account_inventory WHERE account_user_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",[user],|r|Ok(AccountInventory{generation:r.get(0)?,account_user_id:r.get(1)?,started_at:r.get(2)?,refreshed_at:r.get(3)?,status:r.get(4)?,discovery:decode(r.get(5)?)?})).optional()?)
+        Ok(self.reader()?.query_row("SELECT generation,account_user_id,started_at,refreshed_at,status,discovery_json FROM account_inventory WHERE account_user_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",[user],|r|Ok(AccountInventory{generation:r.get(0)?,account_user_id:r.get(1)?,started_at:r.get(2)?,refreshed_at:r.get(3)?,status:r.get(4)?,discovery:decode(r.get(5)?)?})).optional()?)
     }
 
     /// Select at most `query.limit` cached channels for a scoped synchronization.
@@ -529,7 +529,7 @@ impl Store {
 
     /// Return all retained targets, including blocked and previously seen targets.
     pub fn account_targets(&self, user: &str) -> Result<Vec<AccountTarget>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt=conn.prepare(&format!("SELECT {TARGET_COLUMNS} FROM account_targets WHERE account_user_id=?1 ORDER BY channel_id"))?;
         let targets = stmt
             .query_map([user], target)?
@@ -545,7 +545,7 @@ impl Store {
         channel: Option<&str>,
         at: &str,
     ) -> Result<AccountTargetCounts, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT COUNT(*),COALESCE(SUM(s.body_last_success_at IS NOT NULL),0),COALESCE(SUM(s.body_last_success_at IS NULL),0),COALESCE(SUM(t.last_error_json IS NOT NULL),0),COALESCE(SUM(t.history_status='blocked'),0),COALESCE(SUM(t.history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=t.channel_id) AND (t.next_check_at IS NULL OR t.next_check_at<=?4)),0) FROM account_targets t LEFT JOIN channel_sync s ON s.channel_id=t.channel_id WHERE t.account_user_id=?1 AND (?2 IS NULL OR t.guild_id=?2) AND (?3 IS NULL OR t.channel_id=?3)"),params![user,guild,channel,at],|row|Ok(AccountTargetCounts{total:row.get::<_,i64>(0)? as u64,synced:row.get::<_,i64>(1)? as u64,unfetched:row.get::<_,i64>(2)? as u64,failed:row.get::<_,i64>(3)? as u64,blocked:row.get::<_,i64>(4)? as u64,due:row.get::<_,i64>(5)? as u64}))?)
+        Ok(self.reader()?.query_row(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT COUNT(*),COALESCE(SUM(s.body_last_success_at IS NOT NULL),0),COALESCE(SUM(s.body_last_success_at IS NULL),0),COALESCE(SUM(t.last_error_json IS NOT NULL),0),COALESCE(SUM(t.history_status='blocked'),0),COALESCE(SUM(t.history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=t.channel_id) AND (t.next_check_at IS NULL OR t.next_check_at<=?4)),0) FROM account_targets t LEFT JOIN channel_sync s ON s.channel_id=t.channel_id WHERE t.account_user_id=?1 AND (?2 IS NULL OR t.guild_id=?2) AND (?3 IS NULL OR t.channel_id=?3)"),params![user,guild,channel,at],|row|Ok(AccountTargetCounts{total:row.get::<_,i64>(0)? as u64,synced:row.get::<_,i64>(1)? as u64,unfetched:row.get::<_,i64>(2)? as u64,failed:row.get::<_,i64>(3)? as u64,blocked:row.get::<_,i64>(4)? as u64,due:row.get::<_,i64>(5)? as u64}))?)
     }
 
     /// Read at most one bounded keyset page plus one continuation witness.
@@ -557,7 +557,7 @@ impl Store {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<AccountTarget>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt=conn.prepare(&format!("SELECT {TARGET_COLUMNS} FROM account_targets WHERE account_user_id=?1 AND (?2 IS NULL OR guild_id=?2) AND (?3 IS NULL OR channel_id=?3) AND (?4 IS NULL OR channel_id>?4) ORDER BY channel_id LIMIT ?5"))?;
         let page = stmt
             .query_map(
@@ -581,7 +581,7 @@ impl Store {
         guild: Option<&str>,
         channel: Option<&str>,
     ) -> Result<(u64, u64), StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("SELECT COUNT(*),COALESCE(SUM(g.resolved_at IS NULL),0) FROM account_gaps g LEFT JOIN account_targets t ON t.account_user_id=g.account_user_id AND t.channel_id=g.channel_id WHERE g.account_user_id=?1 AND (?2 IS NULL OR t.guild_id=?2) AND (?3 IS NULL OR g.channel_id=?3)", params![user,guild,channel], |r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))?)
+        Ok(self.reader()?.query_row("SELECT COUNT(*),COALESCE(SUM(g.resolved_at IS NULL),0) FROM account_gaps g LEFT JOIN account_targets t ON t.account_user_id=g.account_user_id AND t.channel_id=g.channel_id WHERE g.account_user_id=?1 AND (?2 IS NULL OR t.guild_id=?2) AND (?3 IS NULL OR g.channel_id=?3)", params![user,guild,channel], |r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))?)
     }
 
     /// Read bounded chronological gap evidence, including subsequently resolved observations.
@@ -593,7 +593,7 @@ impl Store {
         after: Option<u64>,
         limit: u32,
     ) -> Result<Vec<AccountGap>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt = conn.prepare("SELECT g.gap_id,g.channel_id,g.layer,g.status,g.reason,g.observed_at,g.resolved_at,g.last_success_at,g.last_success_cursor,g.error_json FROM account_gaps g LEFT JOIN account_targets t ON t.account_user_id=g.account_user_id AND t.channel_id=g.channel_id WHERE g.account_user_id=?1 AND (?2 IS NULL OR t.guild_id=?2) AND (?3 IS NULL OR g.channel_id=?3) AND (?4 IS NULL OR g.gap_id>?4) ORDER BY g.gap_id LIMIT ?5")?;
         let rows = stmt
             .query_map(
@@ -632,7 +632,7 @@ impl Store {
         channel: &str,
         limit: u32,
     ) -> Result<Vec<CoverageRange>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         let mut stmt=conn.prepare("SELECT channel_id,from_id,to_id FROM coverage WHERE channel_id=?1 ORDER BY CAST(from_id AS INTEGER) LIMIT ?2")?;
         let ranges = stmt
             .query_map(params![channel, limit.clamp(1, 100) + 1], |row| {
@@ -791,7 +791,7 @@ impl Store {
 
     /// Read durable progress, including cancellation and interruption state.
     pub fn account_job(&self, id: &str) -> Result<Option<AccountJob>, StoreError> {
-        Ok(self.conn.lock().expect("store lock").query_row("SELECT job_id,account_user_id,generation,status,created_at,updated_at,cancel_requested,progress_json FROM account_sync_jobs WHERE job_id=?1",[id],|r|Ok(AccountJob{job_id:r.get(0)?,account_user_id:r.get(1)?,generation:r.get(2)?,status:r.get(3)?,created_at:r.get(4)?,updated_at:r.get(5)?,cancel_requested:r.get(6)?,progress:decode(r.get(7)?)?})).optional()?)
+        Ok(self.reader()?.query_row("SELECT job_id,account_user_id,generation,status,created_at,updated_at,cancel_requested,progress_json FROM account_sync_jobs WHERE job_id=?1",[id],|r|Ok(AccountJob{job_id:r.get(0)?,account_user_id:r.get(1)?,generation:r.get(2)?,status:r.get(3)?,created_at:r.get(4)?,updated_at:r.get(5)?,cancel_requested:r.get(6)?,progress:decode(r.get(7)?)?})).optional()?)
     }
 
     /// Request cancellation without discarding successful page checkpoints.

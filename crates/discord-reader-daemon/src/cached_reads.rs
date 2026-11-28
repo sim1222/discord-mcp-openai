@@ -8,6 +8,7 @@
 mod replies;
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use discord_api::types::{DmView, MessageView};
@@ -15,6 +16,7 @@ use discord_store::sqlite::CoverageRange;
 use discord_store::{Store, StoreError};
 use serde_json::{json, Value};
 
+use crate::cache_task::{self, INTERACTIVE_BUDGET};
 use crate::rpc::RpcError;
 
 pub(crate) use replies::{resolve_replies, resolve_replies_from_cache, ReplyBudget, ReplyTargets};
@@ -133,7 +135,32 @@ pub(crate) struct CachedPage {
 }
 
 /// Cached messages of `window`, or `None` when the cache knows nothing about the channel.
-pub(crate) fn cached_page(
+///
+/// Runs off the async runtime within the interactive cache budget.
+pub(crate) async fn cached_page(
+    store: &Arc<Store>,
+    channel_id: &str,
+    window: PageWindow<'_>,
+    limit: u32,
+) -> Result<Option<CachedPage>, StoreError> {
+    let channel = channel_id.to_owned();
+    let cursor = match window {
+        PageWindow::Newest => None,
+        PageWindow::Before(id) | PageWindow::After(id) => Some(id.to_owned()),
+    };
+    let forward = matches!(window, PageWindow::After(_));
+    cache_task::run(store, INTERACTIVE_BUDGET, move |store| {
+        let window = match (cursor.as_deref(), forward) {
+            (None, _) => PageWindow::Newest,
+            (Some(id), false) => PageWindow::Before(id),
+            (Some(id), true) => PageWindow::After(id),
+        };
+        read_page(store, &channel, window, limit)
+    })
+    .await
+}
+
+fn read_page(
     store: &Store,
     channel_id: &str,
     window: PageWindow<'_>,
@@ -208,8 +235,36 @@ pub(crate) fn coverage_json(ranges: &[CoverageRange]) -> Value {
     json!({"ranges": ranges, "has_gaps": !gaps.is_empty(), "gaps": gaps, "complete": false})
 }
 
+/// A cached message with its time of retrieval and, when `context` asks for
+/// `(before, after)` neighbours, the cached conversation around it.
+pub(crate) type CachedLookup = (
+    (MessageView, Option<String>),
+    Option<(Vec<MessageView>, Vec<MessageView>)>,
+);
+
+/// A cached message of exactly `channel_id` plus the requested context, or
+/// `None` when it is not cached; runs within the interactive cache budget.
+pub(crate) async fn cached_lookup(
+    store: &Arc<Store>,
+    channel_id: &str,
+    message_id: &str,
+    context: Option<(u32, u32)>,
+) -> Result<Option<CachedLookup>, StoreError> {
+    let (channel, message) = (channel_id.to_owned(), message_id.to_owned());
+    cache_task::run(store, INTERACTIVE_BUDGET, move |store| {
+        let Some(found) = cached_message(store, &channel, &message)? else {
+            return Ok(None);
+        };
+        let around = context
+            .map(|(before, after)| cached_context(store, &channel, &message, before, after))
+            .transpose()?;
+        Ok(Some((found, around)))
+    })
+    .await
+}
+
 /// A cached message of exactly `channel_id`, with the time it was fetched.
-pub(crate) fn cached_message(
+fn cached_message(
     store: &Store,
     channel_id: &str,
     message_id: &str,
@@ -221,7 +276,7 @@ pub(crate) fn cached_message(
 }
 
 /// Cached conversation around a cached message, both sides oldest first.
-pub(crate) fn cached_context(
+fn cached_context(
     store: &Store,
     channel_id: &str,
     message_id: &str,
@@ -251,8 +306,17 @@ pub(crate) struct CachedDms {
     participants_known: bool,
 }
 
-/// The last complete `list_dms` answer, else the Gateway READY private channels.
-pub(crate) fn cached_dms(store: &Store, user: &str) -> Result<CachedDms, StoreError> {
+/// The last complete `list_dms` answer, else the Gateway READY private channels;
+/// runs within the interactive cache budget.
+pub(crate) async fn cached_dms(store: &Arc<Store>, user: &str) -> Result<CachedDms, StoreError> {
+    let user = user.to_owned();
+    cache_task::run(store, INTERACTIVE_BUDGET, move |store| {
+        read_dms(store, &user)
+    })
+    .await
+}
+
+fn read_dms(store: &Store, user: &str) -> Result<CachedDms, StoreError> {
     if let Some(snapshot) = store.dm_list_snapshot(user)? {
         return Ok(CachedDms {
             dms: snapshot.dms,
@@ -362,10 +426,11 @@ mod tests {
         assert_eq!(response["retry_after_ms"], 1500);
     }
 
-    #[test]
-    fn unknown_channels_have_no_cached_page() {
-        let store = Store::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn unknown_channels_have_no_cached_page() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
         assert!(cached_page(&store, "200", PageWindow::Newest, 50)
+            .await
             .unwrap()
             .is_none());
     }

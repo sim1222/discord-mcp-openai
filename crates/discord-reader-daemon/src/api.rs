@@ -17,6 +17,7 @@ use discord_api::{ApiError, DiscordRequest, ErrorSource, SharedDiscordClient};
 use discord_store::{SearchQuery, Store};
 use serde_json::{json, Value};
 
+use crate::cache_task;
 use crate::cached_reads::{
     self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
 };
@@ -31,6 +32,7 @@ use crate::scoped_sync::{
     run_scoped_sync, select_targets, CancelOutcome, ScopedSyncJobs, ScopedSyncPlan, SyncScope,
     TargetRequest,
 };
+use crate::status_query::{METADATA_CHECK_BUDGET, STATUS_BUDGET};
 
 /// Reads Discord on demand and caches the results.
 pub struct DaemonApi {
@@ -145,49 +147,53 @@ fn rpc_error_from_api(api: ApiError, context: Option<Value>) -> RpcError {
 
 impl DaemonApi {
     async fn ensure_target_execution(&self, channel: &str) -> Result<(), RpcError> {
-        if !self
-            .store
-            .has_execution_restrictions()
-            .map_err(store_error)?
-        {
+        if !self.has_execution_restrictions().await? {
             return Ok(());
         }
         let user = self.me_user_id().await?;
-        self.target_execution_verdict(&user, channel)
+        self.target_execution_verdict(&user, channel).await
+    }
+
+    async fn has_execution_restrictions(&self) -> Result<bool, RpcError> {
+        cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, |store| {
+            store.has_execution_restrictions()
+        })
+        .await
+        .map_err(store_error)
     }
 
     /// Execution policy decided from local state only; `Ok(false)` when the
     /// account identity needed to evaluate retained restrictions is unknown.
-    fn cached_target_execution(&self, channel: &str) -> Result<bool, RpcError> {
-        if !self
-            .store
-            .has_execution_restrictions()
-            .map_err(store_error)?
-        {
+    async fn cached_target_execution(&self, channel: &str) -> Result<bool, RpcError> {
+        if !self.has_execution_restrictions().await? {
             return Ok(true);
         }
         let Some(user) = self.me_id.lock().expect("me_id lock").clone() else {
             return Ok(false);
         };
-        self.target_execution_verdict(&user, channel).map(|()| true)
+        self.target_execution_verdict(&user, channel)
+            .await
+            .map(|()| true)
     }
 
-    fn target_execution_verdict(&self, user: &str, channel: &str) -> Result<(), RpcError> {
-        if self
-            .store
-            .target_sync_withheld(user, channel)
-            .map_err(store_error)?
-        {
+    async fn target_execution_verdict(&self, user: &str, channel: &str) -> Result<(), RpcError> {
+        let (owner, target) = (user.to_owned(), channel.to_owned());
+        let (withheld, scope_known) =
+            cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
+                if store.target_sync_withheld(&owner, &target)? {
+                    return Ok((true, true));
+                }
+                Ok((false, store.target_execution_scope_known(&owner, &target)?))
+            })
+            .await
+            .map_err(store_error)?;
+        if withheld {
             return Err(RpcError::structured(
                 -32006,
                 json!({"error":{"code":"ACQUISITION_WITHHELD","error_source":"orchestration","layer":"unknown","operation":"read_messages","channel_id":channel,"http_status":null,"discord_code":null,"retryable":false,"requires_user_action":true,"reason":"retained_restriction_requires_explicit_resolution","message":"target acquisition is withheld; inspect account gaps and exclusions"}}),
             ));
         }
-        if !self
-            .store
-            .target_execution_scope_known(user, channel)
-            .map_err(store_error)?
-        {
+        if !scope_known {
             return Err(RpcError::structured(
                 -32006,
                 json!({"error":{"code":"ACQUISITION_SCOPE_UNKNOWN","error_source":"orchestration","layer":"unknown","operation":"read_messages","channel_id":channel,"http_status":null,"discord_code":null,"retryable":false,"requires_user_action":true,"reason":"target_guild_or_parent_scope_not_proven","message":"target scope is unknown under retained restrictions; obtain metadata evidence before body access"}}),
@@ -257,9 +263,15 @@ impl DaemonApi {
     ) -> Result<Vec<Message>, RpcError> {
         self.ensure_target_execution(channel_id).await?;
         let now = discord_store::sqlite::now_iso();
-        self.store
-            .record_body_fetch_attempt(channel_id, &now)
-            .map_err(store_error)?;
+        let channel = channel_id.to_owned();
+        let attempt = cache_task::run(&self.store, cache_task::BOOKKEEPING_BUDGET, move |store| {
+            store.record_body_fetch_attempt(&channel, &now)
+        })
+        .await;
+        if let Err(error) = attempt {
+            // Only bookkeeping: a busy cache must not keep the read from Discord.
+            tracing::warn!(%error, code = error.code(), "body fetch attempt not recorded");
+        }
         let value = self
             .client
             .execute(DiscordRequest::GetMessages {
@@ -299,23 +311,43 @@ impl DaemonApi {
             (from, to)
         });
         let history_end = before.is_some() && messages.len() < limit.min(100) as usize;
-        self.store
-            .save_body_page(
-                channel_id,
-                &messages,
-                interval
-                    .as_ref()
-                    .map(|(low, high)| (low.as_str(), high.as_str())),
-                &discord_store::sqlite::now_iso(),
-                history_end,
-            )
-            .map_err(store_error)?;
-        Ok(messages)
+        let channel = channel_id.to_owned();
+        cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            store
+                .save_body_page(
+                    &channel,
+                    &messages,
+                    interval
+                        .as_ref()
+                        .map(|(low, high)| (low.as_str(), high.as_str())),
+                    &discord_store::sqlite::now_iso(),
+                    history_end,
+                )
+                .map(|()| messages)
+        })
+        .await
+        .map_err(store_error)
     }
 
-    fn cache_message(&self, message: &Message) {
-        if let Err(error) = self.store.insert_message(message) {
+    async fn cache_message(&self, message: &Message) {
+        let message = message.clone();
+        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            store.insert_message(&message)
+        })
+        .await;
+        if let Err(error) = cached {
             tracing::warn!(%error, "failed to cache message");
+        }
+    }
+
+    async fn cache_user(&self, user: &User) {
+        let user = user.clone();
+        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            store.upsert_user(&user)
+        })
+        .await;
+        if let Err(error) = cached {
+            tracing::warn!(%error, "failed to cache current user");
         }
     }
 
@@ -331,9 +363,7 @@ impl DaemonApi {
             .map_err(|api| rpc_error_from_api(api, None))?;
         let user: User = serde_json::from_value(value)
             .map_err(|e| RpcError::internal(format!("unexpected user payload: {e}")))?;
-        if let Err(error) = self.store.upsert_user(&user) {
-            tracing::warn!(%error, "failed to cache current user");
-        }
+        self.cache_user(&user).await;
         let id = user.id.clone();
         *self.me_id.lock().expect("me_id lock") = Some(id.clone());
         Ok(id)
@@ -348,9 +378,7 @@ impl DaemonApi {
             .map_err(|api| rpc_error_from_api(api, None))?;
         let user: User = serde_json::from_value(value.clone())
             .map_err(|e| RpcError::internal(format!("unexpected user payload: {e}")))?;
-        if let Err(error) = self.store.upsert_user(&user) {
-            tracing::warn!(%error, "failed to cache current user");
-        }
+        self.cache_user(&user).await;
         *self.me_id.lock().expect("me_id lock") = Some(user.id.clone());
         let me = json!({
             "id": user.id,
@@ -378,10 +406,11 @@ impl DaemonApi {
         limit: u32,
         fallback: Fallback,
     ) -> Result<Value, RpcError> {
-        if !self.cached_target_execution(channel_id)? {
+        if !self.cached_target_execution(channel_id).await? {
             return Err(fallback.into_error());
         }
-        let mut page = match cached_reads::cached_page(&self.store, channel_id, window, limit) {
+        let mut page = match cached_reads::cached_page(&self.store, channel_id, window, limit).await
+        {
             Ok(Some(page)) => page,
             Ok(None) => return Err(fallback.into_error()),
             Err(error) => {
@@ -408,7 +437,7 @@ impl DaemonApi {
             .await
             .map_err(lookup_error)?
             .message;
-        self.cache_message(&message);
+        self.cache_message(&message).await;
         Ok(MessageView::from(&message))
     }
 
@@ -422,22 +451,11 @@ impl DaemonApi {
         context: Option<(u32, u32)>,
         fallback: Fallback,
     ) -> Result<Value, RpcError> {
-        if !self.cached_target_execution(channel_id)? {
+        if !self.cached_target_execution(channel_id).await? {
             return Err(fallback.into_error());
         }
-        let read = || -> Result<_, discord_store::StoreError> {
-            let Some(found) = cached_reads::cached_message(&self.store, channel_id, message_id)?
-            else {
-                return Ok(None);
-            };
-            let around = context
-                .map(|(before, after)| {
-                    cached_reads::cached_context(&self.store, channel_id, message_id, before, after)
-                })
-                .transpose()?;
-            Ok(Some((found, around)))
-        };
-        let ((mut message, cached_at), around) = match read() {
+        let read = cached_reads::cached_lookup(&self.store, channel_id, message_id, context).await;
+        let ((mut message, cached_at), around) = match read {
             Ok(Some(found)) => found,
             Ok(None) => return Err(fallback.into_error()),
             Err(error) => {
@@ -465,10 +483,18 @@ impl DaemonApi {
 
     /// Persist a complete live DM list so later transient failures can answer from it.
     async fn retain_dm_list(&self, channels: &[Channel], dms: &[DmView]) {
-        for channel in channels {
-            if let Err(error) = self.store.upsert_channel(channel) {
-                tracing::warn!(%error, "failed to cache dm channel");
+        let channels = channels.to_vec();
+        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            for channel in &channels {
+                if let Err(error) = store.upsert_channel(channel) {
+                    tracing::warn!(%error, "failed to cache dm channel");
+                }
             }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = cached {
+            tracing::warn!(%error, "failed to cache dm channels");
         }
         let identity =
             tokio::time::timeout(cached_reads::IDENTITY_DEADLINE, self.me_user_id()).await;
@@ -477,17 +503,22 @@ impl DaemonApi {
             return;
         };
         let observed_at = discord_store::sqlite::now_iso();
-        if let Err(error) = self.store.save_dm_list_snapshot(&user, dms, &observed_at) {
+        let dms = dms.to_vec();
+        let saved = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            store.save_dm_list_snapshot(&user, &dms, &observed_at)
+        })
+        .await;
+        if let Err(error) = saved {
             tracing::warn!(%error, "failed to retain dm list snapshot");
         }
     }
 
     /// Answer a failed `list_dms` from the last observed list of this account.
-    fn cached_dms_fallback(&self, fallback: Fallback) -> Result<Value, RpcError> {
+    async fn cached_dms_fallback(&self, fallback: Fallback) -> Result<Value, RpcError> {
         let Some(user) = self.me_id.lock().expect("me_id lock").clone() else {
             return Err(fallback.into_error());
         };
-        let dms = match cached_reads::cached_dms(&self.store, &user) {
+        let dms = match cached_reads::cached_dms(&self.store, &user).await {
             Ok(dms) => dms,
             Err(error) => {
                 tracing::warn!(%error, "cached fallback read failed");
@@ -611,12 +642,20 @@ struct ApiReplyTargets<'a>(&'a DaemonApi);
 
 #[async_trait::async_trait]
 impl ReplyTargets for ApiReplyTargets<'_> {
-    fn permitted(&self, channel_id: &str) -> bool {
-        matches!(self.0.cached_target_execution(channel_id), Ok(true))
+    async fn permitted(&self, channel_id: &str) -> bool {
+        matches!(self.0.cached_target_execution(channel_id).await, Ok(true))
     }
 
-    fn cached(&self, channel_id: &str, message_id: &str) -> Option<MessageView> {
-        let row = self.0.store.get_message(message_id).ok().flatten()?;
+    async fn cached(&self, channel_id: &str, message_id: &str) -> Option<MessageView> {
+        let id = message_id.to_owned();
+        let row = cache_task::run(
+            &self.0.store,
+            cache_task::INTERACTIVE_BUDGET,
+            move |store| store.get_message(&id),
+        )
+        .await
+        .ok()
+        .flatten()?;
         (row.channel_id == channel_id)
             .then(|| row.known_view())
             .flatten()
@@ -628,7 +667,7 @@ impl ReplyTargets for ApiReplyTargets<'_> {
             .await
         {
             Ok(found) => {
-                self.0.cache_message(&found.message);
+                self.0.cache_message(&found.message).await;
                 Ok(MessageView::from(&found.message))
             }
             Err(error) => {
@@ -1026,7 +1065,7 @@ impl ReaderApi for DaemonApi {
         };
         let channels = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(channels) => channels,
-            LiveRead::Unavailable(fallback) => return self.cached_dms_fallback(fallback),
+            LiveRead::Unavailable(fallback) => return self.cached_dms_fallback(fallback).await,
         };
         let channels: Vec<Channel> = channels
             .into_iter()
@@ -1059,10 +1098,12 @@ impl ReaderApi for DaemonApi {
         let has_more = messages.len() == limit as usize;
         let covered_from = messages.last().map(|message| message.id.clone());
         let covered_to = messages.first().map(|message| message.id.clone());
-        let ranges = self
-            .store
-            .coverage(&params.channel_id)
-            .map_err(store_error)?;
+        let channel = params.channel_id.clone();
+        let ranges = cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
+            store.coverage(&channel)
+        })
+        .await
+        .map_err(store_error)?;
         let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
         self.resolve_reply_previews(&mut views).await;
         Ok(json!({"channel_id": params.channel_id, "messages": views,
@@ -1457,7 +1498,7 @@ impl ReaderApi for DaemonApi {
             .map_err(lookup_error)?;
         let raw = found.raw;
         let message = found.message;
-        self.cache_message(&message);
+        self.cache_message(&message).await;
         let normalized = MessageView::from(&message);
         let fields_present: Vec<String> = raw
             .as_object()
@@ -1675,29 +1716,29 @@ impl ReaderApi for DaemonApi {
             "get_sync_status",
             user.as_deref().unwrap_or("unobserved"),
         )?;
-        let store = Arc::clone(&self.store);
         let metrics = self.client.metrics().snapshot();
-        tokio::task::spawn_blocking(move || {
+        let status = cache_task::run(&self.store, STATUS_BUDGET, move |store| {
             let guild=query.params.guild_id.as_deref();
             let channel=query.params.channel_id.as_deref();
-            let counts=store.sync_status_summary(guild,channel).map_err(store_error)?;
+            let (counts,metadata)=store.sync_status_snapshot(guild,channel,METADATA_CHECK_BUDGET)?;
             let mut coverage=Vec::new();
             let mut next_cursor=None;
             let mut has_more=false;
             if query.details {
-                let mut page=store.sync_status_page(guild,channel,query.after.as_deref(),query.limit).map_err(store_error)?;
+                let mut page=store.sync_status_page(guild,channel,query.after.as_deref(),query.limit)?;
                 has_more=page.len()>query.limit as usize;
                 page.truncate(query.limit as usize);
                 if has_more { next_cursor=page.last().map(|row|query.next_cursor(&row.channel_id)); }
                 for row in page {
-                    let envelope=store.coverage_envelope(&row.channel_id).map_err(store_error)?;
+                    let envelope=store.coverage_envelope(&row.channel_id)?;
                     let (from,to,gaps)=envelope.map_or((None,None,false),|(from,to,gaps)|(Some(from),Some(to),gaps));
                     coverage.push(json!({"channel_id":row.channel_id,"covered_from":from,"covered_to":to,"has_gaps":gaps,"backfill":row.backfill,"last_synced_message_id":row.last_synced_message_id,"oldest_synced_message_id":row.oldest_synced_message_id,"last_message_id":row.last_message_id,"last_activity_at":row.last_activity_at,"last_fetched_at":row.last_fetched_at,"metadata_fetched_at":row.metadata_fetched_at,"body_fetch_attempted_at":row.body_fetch_attempted_at,"body_last_success_at":row.body_last_success_at,"body_synced":row.body_last_success_at.is_some()}));
                 }
             }
-            let account=user.as_deref().map(|user|crate::account_sync::account_coverage_scoped(&store,user,guild,channel).map_err(store_error)).transpose()?;
-            Ok(json!({"db_id":format!("discord-cache-{}",std::process::id()),"generated_at":discord_store::sqlite::now_iso(),"cached_messages":counts.message_count,"schema_version":store.schema_version().map_err(store_error)?,"messages_requiring_refetch":counts.metadata_pending,"channels_tracked":counts.known_channels,"synced":counts.synced,"body_synced":counts.synced,"metadata_fetched":counts.metadata_fetched,"history_complete_targets":counts.history_complete,"unfetched":counts.unfetched,"scope":"cached_targets","target_scope":{"guild_id":guild,"channel_id":channel},"complete":false,"account_coverage":account,"coverage":coverage,"details_included":query.details,"limit":query.limit,"has_more":if query.details {Some(has_more)} else {None},"next_cursor":next_cursor,"deletions_observed":counts.deletion_count,"metrics":metrics}))
-        }).await.map_err(|_|RpcError::internal("status inspection task failed"))?
+            let account=user.as_deref().map(|user|crate::account_sync::account_coverage_scoped(store,user,guild,channel)).transpose()?;
+            Ok(json!({"db_id":format!("discord-cache-{}",std::process::id()),"generated_at":discord_store::sqlite::now_iso(),"cached_messages":counts.message_count,"schema_version":store.schema_version()?,"messages_requiring_refetch":metadata.pending,"checks_truncated":metadata.truncated,"metadata_check":metadata,"channels_tracked":counts.known_channels,"synced":counts.synced,"body_synced":counts.synced,"metadata_fetched":counts.metadata_fetched,"history_complete_targets":counts.history_complete,"unfetched":counts.unfetched,"scope":"cached_targets","target_scope":{"guild_id":guild,"channel_id":channel},"complete":false,"account_coverage":account,"coverage":coverage,"details_included":query.details,"limit":query.limit,"has_more":if query.details {Some(has_more)} else {None},"next_cursor":next_cursor,"deletions_observed":counts.deletion_count,"metrics":metrics}))
+        }).await;
+        status.map_err(store_error)
     }
 
     async fn start_sync(&self, params: SyncStartParams) -> Result<Value, RpcError> {
@@ -1928,7 +1969,7 @@ impl ReaderApi for DaemonApi {
             .await
             .map_err(lookup_error)?
             .message;
-        self.cache_message(&message);
+        self.cache_message(&message).await;
         let attachments: Vec<AttachmentView> = message
             .attachments
             .iter()
@@ -1952,6 +1993,8 @@ fn snowflake_key(id: &str) -> u64 {
     id.parse::<u64>().unwrap_or(0)
 }
 
+#[cfg(test)]
+mod contention_tests;
 #[cfg(test)]
 mod fallback_tests;
 
@@ -2830,6 +2873,11 @@ mod tests {
     }
 
     pub(super) fn api_for(base: &str) -> (DaemonApi, Arc<discord_store::Store>) {
+        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+        (api_with_store(base, Arc::clone(&store)), store)
+    }
+
+    pub(super) fn api_with_store(base: &str, store: Arc<discord_store::Store>) -> DaemonApi {
         let client = DiscordClient::with_options(
             Token::new(SECRET).unwrap(),
             TokenKind::User,
@@ -2837,9 +2885,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
-        let api = DaemonApi::new(Arc::new(client), Arc::clone(&store));
-        (api, store)
+        DaemonApi::new(Arc::new(client), store)
     }
 
     #[tokio::test]

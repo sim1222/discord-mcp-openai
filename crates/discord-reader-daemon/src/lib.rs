@@ -4,6 +4,7 @@
 pub(crate) mod account_sync;
 pub mod api;
 pub(crate) mod attention;
+pub(crate) mod cache_task;
 pub(crate) mod cached_reads;
 pub(crate) mod cancellation;
 pub(crate) mod inbox_coverage;

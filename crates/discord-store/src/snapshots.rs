@@ -35,7 +35,7 @@ impl Store {
         &self,
         snapshot_id: &str,
     ) -> Result<Option<InboxSnapshot>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        let conn = self.reader()?;
         Ok(conn.query_row(
             "SELECT account_user_id,query_json,created_at,response_json FROM inbox_snapshots WHERE snapshot_id=?1",
             params![snapshot_id],

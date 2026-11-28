@@ -12,9 +12,9 @@ pub(crate) const BUDGET_EXHAUSTED: &str = "resolution_budget_exhausted";
 #[async_trait::async_trait]
 pub(crate) trait ReplyTargets: Send + Sync {
     /// Whether the referenced channel may be read at all (decided without network access).
-    fn permitted(&self, channel_id: &str) -> bool;
+    async fn permitted(&self, channel_id: &str) -> bool;
     /// A cached, fully described message of exactly this channel.
-    fn cached(&self, channel_id: &str, message_id: &str) -> Option<MessageView>;
+    async fn cached(&self, channel_id: &str, message_id: &str) -> Option<MessageView>;
     /// Live lookup; failures carry the `reply_to.status` to report.
     async fn fetch(&self, channel_id: &str, message_id: &str) -> Result<MessageView, String>;
 }
@@ -68,10 +68,10 @@ async fn resolve(
             continue;
         }
         let channel = reply.channel_id.clone().unwrap_or(own_channel);
-        if !targets.permitted(&channel) {
+        if !targets.permitted(&channel).await {
             continue;
         }
-        if let Some(target) = targets.cached(&channel, &reply.message_id) {
+        if let Some(target) = targets.cached(&channel, &reply.message_id).await {
             reply.status = "resolved".into();
             reply.referenced = Some(Box::new(target));
             stats.from_cache += 1;
@@ -141,10 +141,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReplyTargets for Fake {
-        fn permitted(&self, _channel_id: &str) -> bool {
+        async fn permitted(&self, _channel_id: &str) -> bool {
             !self.withheld
         }
-        fn cached(&self, _channel_id: &str, message_id: &str) -> Option<MessageView> {
+        async fn cached(&self, _channel_id: &str, message_id: &str) -> Option<MessageView> {
             self.cached.get(message_id).cloned()
         }
         async fn fetch(&self, _channel_id: &str, message_id: &str) -> Result<MessageView, String> {

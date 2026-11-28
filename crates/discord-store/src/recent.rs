@@ -1,6 +1,6 @@
 //! Bounded indexed reads of recent cached message candidates.
 
-use std::{sync::TryLockError, time::Duration};
+use std::time::Duration;
 
 use super::{row_to_message, MessageRow, Store, StoreError};
 
@@ -97,10 +97,7 @@ impl RecentMessageReader for Store {
         query: &RecentMessageQuery,
     ) -> Result<Vec<RecentMessageCandidate>, StoreError> {
         query.validate()?;
-        let conn = self.conn.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => StoreError::Busy,
-            TryLockError::Poisoned(_) => StoreError::Data("cache lock poisoned".into()),
-        })?;
+        let conn = self.try_reader()?;
         let timeout_ms: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         conn.busy_timeout(Duration::ZERO)?;
         let result = (|| {
@@ -433,20 +430,23 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_lock_contention_returns_busy_and_restores_the_connection_timeout() {
+    fn wal_reads_ignore_other_writers_but_fail_fast_when_every_reader_is_leased() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("busy.sqlite3");
         let store = Store::open(&path).unwrap();
         insert(&store, "10", "20", "30", None);
         let conn = Connection::open(path).unwrap();
-        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE; DELETE FROM messages;")
+            .unwrap();
+        assert_eq!(ids(store.recent_candidates(&query()).unwrap()), ["10"]);
+        conn.execute_batch("ROLLBACK").unwrap();
+        let leases = (store.reader().unwrap(), store.reader().unwrap());
         let error = store.recent_candidates(&query()).unwrap_err();
         assert_eq!(error.code(), "CACHE_BUSY");
         assert!(error.retryable());
-        conn.execute_batch("ROLLBACK").unwrap();
+        drop(leases);
         let timeout: u32 = store
-            .conn
-            .lock()
+            .reader()
             .unwrap()
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();

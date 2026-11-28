@@ -41,7 +41,7 @@ impl Store {
         user: &str,
         guild: &str,
     ) -> Result<Option<MemberObservation>, StoreError> {
-        let value:Option<(String,String)>=self.conn.lock().expect("store lock").query_row("SELECT roles_json,observed_at FROM member_observations WHERE account_user_id=?1 AND guild_id=?2",params![user,guild],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+        let value:Option<(String,String)>=self.reader()?.query_row("SELECT roles_json,observed_at FROM member_observations WHERE account_user_id=?1 AND guild_id=?2",params![user,guild],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
         value
             .map(|(json, observed_at)| {
                 Ok(MemberObservation {
