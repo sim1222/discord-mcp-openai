@@ -10,7 +10,7 @@
 //! and lives only in memory. It is never logged, never written to SQLite, and
 //! never returned over RPC.
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use discord_api::{DiscordClient, Token, TokenKind};
@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_SOCKET: &str = "/run/discord-reader/reader.sock";
 const DEFAULT_DATABASE: &str = "/data/discord.sqlite3";
+const RPC_DEADLINE_ENV: &str = "DISCORD_READER_RPC_DEADLINE_SECS";
 
 #[derive(Debug)]
 struct Options {
@@ -99,13 +100,13 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Option
 /// 2. `$CREDENTIALS_DIRECTORY/discord-token` — systemd `LoadCredential=`,
 /// 3. `DISCORD_TOKEN` — environment variable, development only.
 ///
-/// The returned string is the only copy of the credential kept in the process.
-fn load_credential() -> anyhow::Result<String> {
+/// The returned string is the only copy of the credential kept in the process;
+/// the second value names where it came from and is safe to log.
+fn load_credential() -> anyhow::Result<(String, &'static str)> {
     if let Ok(path) = std::env::var("DISCORD_TOKEN_FILE") {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read DISCORD_TOKEN_FILE ({path})"))?;
-        info!(source = "token-file", "loaded discord credential");
-        return Ok(raw);
+        return Ok((raw, "token-file"));
     }
 
     if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
@@ -113,8 +114,7 @@ fn load_credential() -> anyhow::Result<String> {
         if path.exists() {
             let raw = std::fs::read_to_string(&path)
                 .context("failed to read systemd credential discord-token")?;
-            info!(source = "systemd-credential", "loaded discord credential");
-            return Ok(raw);
+            return Ok((raw, "systemd-credential"));
         }
     }
 
@@ -123,7 +123,7 @@ fn load_credential() -> anyhow::Result<String> {
             "loaded discord credential from the DISCORD_TOKEN environment variable; \
              prefer DISCORD_TOKEN_FILE or systemd credentials in production"
         );
-        return Ok(raw);
+        return Ok((raw, "environment"));
     }
 
     anyhow::bail!(
@@ -137,7 +137,46 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
+}
+
+/// Daemon-side budget per RPC; invalid values fall back to the default.
+fn rpc_deadline(raw: Option<&str>) -> Duration {
+    let default = rpc::ServerConfig::DEFAULT_RPC_DEADLINE;
+    let Some(raw) = raw else { return default };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs),
+        _ => {
+            warn!(
+                variable = RPC_DEADLINE_ENV,
+                default_secs = default.as_secs(),
+                "ignoring invalid rpc deadline; expected a positive number of seconds"
+            );
+            default
+        }
+    }
+}
+
+/// Everything the daemon runs with, except the credential itself.
+struct RuntimeConfig {
+    token_kind: TokenKind,
+    credential_source: &'static str,
+    max_concurrent_requests: usize,
+    server: rpc::ServerConfig,
+}
+
+fn log_startup(options: &Options, config: &RuntimeConfig) {
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        token_kind = ?config.token_kind,
+        credential_source = config.credential_source,
+        max_concurrent_requests = config.max_concurrent_requests,
+        database = %options.database.display(),
+        socket = %options.socket.display(),
+        rpc_deadline_secs = config.server.rpc_deadline.as_secs_f64(),
+        "starting discord-reader-daemon"
+    );
 }
 
 async fn run_healthcheck(socket: &std::path::Path) -> ExitCode {
@@ -197,33 +236,42 @@ async fn main() -> ExitCode {
     match run(options).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(error = %error, "daemon failed");
-            eprintln!("error: {error:#}");
+            tracing::error!(error = %format_args!("{error:#}"), "daemon failed");
             ExitCode::FAILURE
         }
     }
 }
 
 async fn run(options: Options) -> anyhow::Result<()> {
-    let raw_token = load_credential()?;
+    let (raw_token, credential_source) = load_credential()?;
     let token = Token::new(raw_token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let token_kind = match std::env::var("DISCORD_TOKEN_KIND")
-        .unwrap_or_else(|_| "user".to_string())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "bot" => TokenKind::Bot,
-        _ => TokenKind::User,
+    let config = RuntimeConfig {
+        token_kind: match std::env::var("DISCORD_TOKEN_KIND")
+            .unwrap_or_else(|_| "user".to_string())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "bot" => TokenKind::Bot,
+            _ => TokenKind::User,
+        },
+        credential_source,
+        // The rate limiter admits at least one request at a time.
+        max_concurrent_requests: std::env::var("DISCORD_MAX_CONCURRENT_REQUESTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4usize)
+            .max(1),
+        server: rpc::ServerConfig {
+            rpc_deadline: rpc_deadline(std::env::var(RPC_DEADLINE_ENV).ok().as_deref()),
+        },
     };
+    log_startup(&options, &config);
 
     let client = DiscordClient::with_options(
         token,
-        token_kind,
+        config.token_kind,
         discord_api::endpoints::API_BASE.to_string(),
-        std::env::var("DISCORD_MAX_CONCURRENT_REQUESTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4),
+        config.max_concurrent_requests,
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let client: Arc<DiscordClient> = Arc::new(client);
@@ -244,28 +292,43 @@ async fn run(options: Options) -> anyhow::Result<()> {
     let api = Arc::new(DaemonApi::new(client, Arc::new(store)));
     info!(socket = %options.socket.display(), "read-only rpc listening");
 
-    let server = tokio::spawn(rpc::serve(listener, api));
+    let mut server = tokio::spawn(rpc::serve(listener, api, config.server));
 
-    wait_for_shutdown().await;
-    info!("shutting down");
-    server.abort();
+    let outcome = tokio::select! {
+        signal = wait_for_shutdown() => {
+            info!(reason = signal, "shutting down");
+            server.abort();
+            Ok(())
+        }
+        stopped = &mut server => {
+            let error = match stopped {
+                Ok(Ok(())) => anyhow::anyhow!("rpc server stopped unexpectedly"),
+                Ok(Err(error)) => error.context("rpc server failed"),
+                Err(error) => anyhow::anyhow!(error).context("rpc server task failed"),
+            };
+            info!(reason = "rpc server stopped", "shutting down");
+            Err(error)
+        }
+    };
     let _ = tokio::fs::remove_file(&options.socket).await;
-    Ok(())
+    outcome
 }
 
+/// Waits for a termination signal and names it.
 #[cfg(unix)]
-async fn wait_for_shutdown() {
+async fn wait_for_shutdown() -> &'static str {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("install SIGTERM handler");
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        _ = sigterm.recv() => {},
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown() {
+async fn wait_for_shutdown() -> &'static str {
     let _ = tokio::signal::ctrl_c().await;
+    "ctrl-c"
 }
 
 #[cfg(test)]
@@ -316,8 +379,77 @@ mod tests {
         let path = dir.path().join("token");
         std::fs::write(&path, "SECRET-VALUE-123456\n").unwrap();
         std::env::set_var("DISCORD_TOKEN_FILE", &path);
-        let raw = load_credential().expect("credential loads from file");
+        let (raw, source) = load_credential().expect("credential loads from file");
         std::env::remove_var("DISCORD_TOKEN_FILE");
         assert_eq!(raw.trim(), "SECRET-VALUE-123456");
+        assert_eq!(source, "token-file");
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn capture(action: impl FnOnce()) -> String {
+            let logs = Self::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            tracing::subscriber::with_default(subscriber, action);
+            let bytes = logs.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        }
+    }
+
+    #[test]
+    fn startup_logs_summarise_config_without_the_token() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let secret = "MTIzNDU2Nzg5MDEyMzQ1Njc4.SENTINEL.token-value-never-logged";
+        let logs = CapturedLogs::capture(|| {
+            std::env::remove_var("DISCORD_TOKEN_FILE");
+            std::env::remove_var("CREDENTIALS_DIRECTORY");
+            std::env::set_var("DISCORD_TOKEN", secret);
+            let (raw, credential_source) = load_credential().unwrap();
+            std::env::remove_var("DISCORD_TOKEN");
+            assert_eq!(raw, secret);
+            let options = parse_args_from(std::iter::empty()).unwrap();
+            log_startup(
+                &options,
+                &RuntimeConfig {
+                    token_kind: TokenKind::User,
+                    credential_source,
+                    max_concurrent_requests: 4,
+                    server: rpc::ServerConfig::default(),
+                },
+            );
+        });
+        assert!(!logs.contains("SENTINEL"), "{logs}");
+        assert!(!logs.contains("MTIzNDU2"), "{logs}");
+        assert!(logs.contains("starting discord-reader-daemon"), "{logs}");
+        assert!(logs.contains("token_kind=User"), "{logs}");
+        assert!(logs.contains("credential_source=\"environment\""), "{logs}");
+        assert!(logs.contains("rpc_deadline_secs=80"), "{logs}");
+        assert!(logs.contains("max_concurrent_requests=4"), "{logs}");
+    }
+
+    #[test]
+    fn rpc_deadline_accepts_positive_seconds_only() {
+        assert_eq!(rpc_deadline(None), Duration::from_secs(80));
+        assert_eq!(rpc_deadline(Some("30")), Duration::from_secs(30));
+        for invalid in ["0", "-5", "abc", "1.5", ""] {
+            assert_eq!(rpc_deadline(Some(invalid)), Duration::from_secs(80));
+        }
     }
 }

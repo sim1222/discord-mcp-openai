@@ -631,7 +631,62 @@ MCPでは `isError=true` の結果内に、`error_source` / `code` / `operation`
 - HTTP リクエストヘッダ一式
 - DM 本文の不必要に多いダンプ (取得したメッセージをログに流さない)
 
-`RUST_LOG` でレベル調整できます (例: `RUST_LOG=debug`)。
+`RUST_LOG` でレベル調整できます (例: `RUST_LOG=debug`)。既定は `info` です。
+MCP では `RUST_LOG` に関係なく `rmcp` クレートを `warn` 以上に固定します
+(debug/info イベントにツール引数・結果が含まれるため)。
+ANSI カラーは標準出力が端末のときだけ有効になり、`docker compose logs` や
+journald には制御文字が混ざりません。
+
+### 起動・停止
+
+- 起動時に設定の要約を 1 行出します。daemon は version / token 種別 (`User`/`Bot`) /
+  credential の取得元 (`token-file` / `systemd-credential` / `environment`) /
+  Discord 同時リクエスト数 / DB パス / socket パス / RPC deadline、
+  MCP は version / listen / socket / allowed hosts 数 / daemon 呼び出しタイムアウトです。
+  token の値は出しません (テストで担保)。
+- 停止時は理由 (`SIGTERM` / `SIGINT` / `rpc server stopped`) を出します。MCP は
+  シグナル受信後 5 秒の猶予を置いてから残りの MCP セッションを閉じます。
+
+### RPC ごとのログ
+
+daemon は RPC が終わるたびに 1 行 (`rpc completed`) を出します。
+
+| フィールド | 内容 |
+|---|---|
+| `method` | 既知のメソッド名。未知のメソッドは `unknown`、`id` なし通知は `notification`、解釈できない行は `invalid_request` |
+| `elapsed_ms` | dispatch にかかった時間 |
+| `outcome` | `ok` / `error` (通知は `completed`) |
+| `rpc_code` / `error_code` | JSON-RPC の `error.code` と `error.data.error.code` |
+
+レベルは通常 `INFO`、10 秒超またはタイムアウト系エラー (`DAEMON_DEADLINE_EXCEEDED`、
+`*TIMEOUT*`) は `WARN`、`ping` (healthcheck) は `DEBUG` です。
+パラメータ・エラーメッセージ・応答本文は出しません。
+
+MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出します。`outcome` は
+`ok` / `remote_error` / `timeout` / `unavailable` / `protocol_error` で、呼び出し側が
+待つのをやめた場合 (例: `list_recent_mentions` の 3 秒上限) は `abandoned` (`WARN`) です。
+
+### タイムアウトとキャンセル
+
+時間上限は内側ほど短くしてあり、上流が諦める前に構造化エラーが返ります。
+
+| 層 | 上限 |
+|---|---|
+| daemon の RPC deadline | 80 秒 (`DISCORD_READER_RPC_DEADLINE_SECS` で変更可) |
+| MCP → daemon 呼び出し (接続リトライ込み) | 85 秒 (`list_recent_mentions` は 3 秒) |
+| 上流 MCP コネクタ | 90 秒 |
+
+- deadline を超えた RPC は打ち切られ、`error.code = -32008`、
+  `error.data.error.code = "DAEMON_DEADLINE_EXCEEDED"`、`stage: "rpc"`、
+  `elapsed_ms` / `deadline_ms` を返します。`retryable` は副作用のない
+  メソッドで `true`、`start_sync` などジョブ起動・ローカル状態更新では `false` です。
+  起動済みのバックグラウンドジョブは別タスクなので打ち切られません。
+- deadline を 85 秒以上にすると MCP 側が先に `DAEMON_TIMEOUT` を返します。
+- クライアントが接続を閉じた RPC は、結果を待たずにその場で打ち切ります
+  (`client disconnected; rpc cancelled` を `WARN`)。書き込み側だけを閉じた
+  (`shutdown(SHUT_WR)`) クライアントには、送信済みの全リクエストへの応答を返します。
+- 1 接続上のリクエストは順に処理します。処理中に届いた次の行は失われず、
+  現在の応答の後に処理されます。
 
 ---
 
