@@ -18,34 +18,16 @@ use discord_store::{SearchQuery, Store};
 use serde_json::{json, Value};
 
 use crate::message_lookup::{parse_message, DiscordMessageLookup, LookupError, MessageLookup};
-use crate::metadata_refetch::{run_refetch, RefetchProgress, RefetchReport, SqliteRefetchCache};
 use crate::rpc::{
     AccountSyncParams, AfterParams, BeforeParams, ChangedChannelsParams, ChannelParams,
     ContextParams, GuildIdParams, InboxFilter, InboxStateParams, MemberParams, MessageEventsParams,
     MessageParams, ReadStateParams, ReaderApi, RpcError, SearchParams, StatusParams,
     SyncProgressParams, SyncStartParams, ThreadParams, ThreadsParams,
 };
-
-struct SyncJobProgress {
-    jobs: Arc<Mutex<HashMap<String, Value>>>,
-    job_id: String,
-}
-
-impl RefetchProgress for SyncJobProgress {
-    fn record(&self, report: &RefetchReport) {
-        let mut registry = self.jobs.lock().expect("jobs lock");
-        if let Some(entry) = registry.get_mut(&self.job_id) {
-            let snapshot = serde_json::to_value(report).expect("serializable refetch report");
-            for (key, value) in snapshot.as_object().expect("report object") {
-                entry[key] = value.clone();
-            }
-            entry["channels_failed"] = json!(report.failures);
-            if report.status != "running" {
-                entry["finished_at"] = json!(discord_store::sqlite::now_iso());
-            }
-        }
-    }
-}
+use crate::scoped_sync::{
+    run_scoped_sync, select_targets, CancelOutcome, ScopedSyncJobs, ScopedSyncPlan, SyncScope,
+    TargetRequest,
+};
 
 /// Reads Discord on demand and caches the results.
 pub struct DaemonApi {
@@ -53,8 +35,10 @@ pub struct DaemonApi {
     store: Arc<Store>,
     /// Memoized current user id (`GetCurrentUser`), fetched once per process.
     me_id: Mutex<Option<String>>,
-    /// In-memory job registry for `start_sync` / `get_sync_progress`.
+    /// Markers for durable account jobs started by this process.
     jobs: Arc<Mutex<HashMap<String, Value>>>,
+    /// In-memory registry of scoped `start_sync` jobs.
+    scoped_jobs: Arc<ScopedSyncJobs>,
     account_sync_lock: Arc<tokio::sync::Mutex<()>>,
     observation_lock: tokio::sync::Mutex<()>,
 }
@@ -100,6 +84,13 @@ fn store_error(error: discord_store::StoreError) -> RpcError {
 
 fn lookup_error(error: LookupError) -> RpcError {
     RpcError::structured(-32005, json!({"error": error.error_payload()}))
+}
+
+fn sync_job_running(running_job_id: &str) -> RpcError {
+    RpcError::structured(
+        -32007,
+        json!({"error":{"code":"SYNC_JOB_RUNNING","error_source":"orchestration","operation":"start_sync","retryable":true,"running_job_id":running_job_id,"http_status":null,"discord_code":null,"message":"a scoped sync job is already running; cancel it or wait for it to finish"}}),
+    )
 }
 
 fn recent_mentions_timeout() -> RpcError {
@@ -259,6 +250,7 @@ impl DaemonApi {
             store,
             me_id: Mutex::new(None),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            scoped_jobs: ScopedSyncJobs::new(),
             account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             observation_lock: tokio::sync::Mutex::new(()),
         }
@@ -1662,12 +1654,25 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn cancel_sync(&self, params: SyncProgressParams) -> Result<Value, RpcError> {
+        match self.scoped_jobs.cancel(&params.job_id) {
+            CancelOutcome::Requested => {
+                return Ok(
+                    json!({"job_id":params.job_id,"cancel_requested":true,"status":"cancelling","reason":Value::Null}),
+                )
+            }
+            CancelOutcome::AlreadyFinished(status) => {
+                return Ok(
+                    json!({"job_id":params.job_id,"cancel_requested":false,"status":status.as_str(),"reason":"job_already_finished"}),
+                )
+            }
+            CancelOutcome::Unknown => {}
+        }
         let requested = self
             .store
             .request_account_cancel(&params.job_id, &discord_store::sqlite::now_iso())
             .map_err(store_error)?;
         Ok(
-            json!({"job_id":params.job_id,"cancel_requested":requested,"reason":if requested {Value::Null}else{json!("unknown_or_terminal_account_job")}}),
+            json!({"job_id":params.job_id,"cancel_requested":requested,"reason":if requested {Value::Null}else{json!("unknown_or_terminal_sync_job")}}),
         )
     }
 
@@ -1689,7 +1694,7 @@ impl ReaderApi for DaemonApi {
                 "get_read_state":{"supported":user_auth,"source":"discord_gateway_ready","missing_counts":null},
                 "get_account_coverage":{"supported":true,"complete":false,"default":"summary","details_page_limit_max":100},
                 "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false},
-                "cancel_sync":{"supported":true,"scope":"local_account_sync_job"},
+                "cancel_sync":{"supported":true,"scope":"local_account_sync_job","scoped_sync_jobs":true},
                 "record_inbox_state":{"supported":true,"scope":"explicit_local_confirmation","discord_modified":false},
                 "get_inbox_state":{"supported":true,"source":"local_workflow"},
                 "patch_inbox_state":{"supported":true,"expected_version_required":true,"discord_modified":false},
@@ -1716,7 +1721,8 @@ impl ReaderApi for DaemonApi {
                 "get_sync_status": {"supported": true,"default":"summary","details_page_limit_max":100},
                 "start_sync": {"supported": true,"scopes":["changed_channels","all","mentions","replies","refetch"],"period_filter_supported":false,
                     "refetch":{"attempt_limit":{"argument":"max_messages","default":100,"min":1,"max":1000},"resume_field":"next_refetch_before","resume_argument":"refetch_before","restart":"successful rows persist; retain cursor client-side and start a new job"},
-                    "recent_scopes":{"page_size":50,"history_complete":false,"notes":"one newest page per cached target; not full backfill or edit/deletion monitoring"}},
+                    "recent_scopes":{"page_size":50,"history_complete":false,"notes":"one newest page per cached target; not full backfill or edit/deletion monitoring"},
+                    "target_limit":{"argument":"max_channels","default":crate::scoped_sync::DEFAULT_MAX_CHANNELS,"min":1,"max":crate::rpc::MAX_SYNC_CHANNELS},"concurrent_jobs":1,"cancellable":true},
                 "get_sync_progress": {"supported": true},
                 "get_member": {"supported": "partial", "notes": "only self member is fetchable with a user account + GET-only"},
                 "get_message_events": {"supported": true},
@@ -1986,220 +1992,92 @@ impl ReaderApi for DaemonApi {
 
     async fn start_sync(&self, params: SyncStartParams) -> Result<Value, RpcError> {
         crate::rpc::validate_sync_start(&params)?;
-        let scope = params.scope.as_deref().unwrap_or("changed_channels");
-        if !matches!(
-            scope,
-            "changed_channels" | "all" | "mentions" | "replies" | "refetch"
-        ) {
-            return Err(RpcError::invalid_params("unknown sync scope"));
-        }
-        let max_messages = params.max_messages.unwrap_or(100);
-        if !(1..=1000).contains(&max_messages) {
-            return Err(RpcError::invalid_params(
-                "max_messages must be between 1 and 1000",
-            ));
-        }
-        let scope = scope.to_owned();
-        if params.refetch_before.is_some() && scope != "refetch" {
-            return Err(RpcError::invalid_params(
-                "refetch_before is only valid for scope refetch",
-            ));
-        }
-        let refetch_before = params.refetch_before.unwrap_or_default();
-        if refetch_before.iter().any(|(channel, id)| {
-            channel.parse::<u64>().ok().filter(|id| *id > 0).is_none()
-                || id.parse::<u64>().ok().filter(|id| *id > 0).is_none()
-        }) {
-            return Err(RpcError::invalid_params(
-                "refetch_before must contain numeric channel and message IDs",
-            ));
-        }
-        let started_at = discord_store::sqlite::now_iso();
+        let scope = SyncScope::parse(params.scope.as_deref().unwrap_or("changed_channels"))
+            .ok_or_else(|| RpcError::invalid_params("unknown sync scope"))?;
         let job_id = format!(
             "sync-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         );
-        let cached_targets = self
-            .store
-            .cached_channel_ids(params.guild_id.as_deref())
-            .map_err(store_error)?;
-        let mut targets: Vec<String> = if let Some(ids) = params.channel_ids {
-            ids
-        } else if scope == "changed_channels" {
-            self.store
-                .changed_channels(u32::MAX)
-                .map_err(store_error)?
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect()
-        } else {
-            cached_targets.clone()
-        };
-        if params.guild_id.is_some() {
-            targets.retain(|id| cached_targets.contains(id));
-        }
-        targets.sort();
-        targets.dedup();
-        let original_targets = targets.len();
-        let mut execution_user = self.me_id.lock().expect("me_id lock").clone();
-        if self
+        let max_channels = params
+            .max_channels
+            .unwrap_or(crate::scoped_sync::DEFAULT_MAX_CHANNELS);
+        let started_at = discord_store::sqlite::now_iso();
+        // Reserved before any await; an early return drops the unstarted reservation.
+        let job = self
+            .scoped_jobs
+            .admit(
+                &job_id,
+                json!({"job_id":job_id,"scope":scope.as_str(),"max_channels":max_channels,"complete":false,"started_at":started_at,"finished_at":null}),
+            )
+            .map_err(|running| sync_job_running(&running))?;
+        let restricted = self
             .store
             .has_execution_restrictions()
-            .map_err(store_error)?
-        {
-            let user = self.me_user_id().await?;
-            execution_user = Some(user.clone());
-            let mut allowed = Vec::new();
-            for target in targets {
-                if !self
-                    .store
-                    .target_sync_withheld(&user, &target)
-                    .map_err(store_error)?
-                    && self
-                        .store
-                        .target_execution_scope_known(&user, &target)
-                        .map_err(store_error)?
-                {
-                    allowed.push(target);
-                }
-            }
-            targets = allowed;
-        }
-        let channels_total = targets.len();
-        let state = json!({
-            "job_id": job_id,
-            "scope": scope,
-            "status": "running",
-            "channels_total": channels_total,
-            "channels_withheld": original_targets-channels_total,
-            "complete":false,
-            "channels_done": 0,
-            "channels_failed": [],
-            "started_at": started_at,
-            "finished_at": Value::Null,
-            "next_cursor": Value::Null,
-        });
-        self.jobs
-            .lock()
-            .expect("jobs lock")
-            .insert(job_id.clone(), state);
-        let client = Arc::clone(&self.client);
+            .map_err(store_error)?;
+        let execution_user =
+            if restricted || (params.channel_ids.is_none() && scope.needs_identity()) {
+                Some(self.me_user_id().await?)
+            } else {
+                self.me_id.lock().expect("me_id lock").clone()
+            };
+        let request = TargetRequest {
+            scope,
+            channel_ids: params.channel_ids,
+            guild_id: params.guild_id,
+            max_channels,
+            account_user_id: execution_user.clone(),
+        };
         let store = Arc::clone(&self.store);
-        let jobs = Arc::clone(&self.jobs);
-        let job_id_task = job_id.clone();
-        tokio::spawn(async move {
-            if scope == "refetch" {
-                let cache = SqliteRefetchCache::with_execution_policy(store, execution_user);
-                let lookup = DiscordMessageLookup::new(client);
-                let progress = SyncJobProgress {
-                    jobs,
-                    job_id: job_id_task,
-                };
-                run_refetch(
-                    &cache,
-                    &lookup,
-                    &progress,
-                    &targets,
-                    max_messages,
-                    &refetch_before,
-                )
-                .await;
-                return;
+        let selected = tokio::task::spawn_blocking(move || select_targets(&store, &request))
+            .await
+            .map_err(|_| RpcError::internal("sync target selection task failed"))?
+            .map_err(store_error)?;
+        let summary = json!({
+            "job_id": job_id,
+            "scope": scope.as_str(),
+            "channels_total": selected.channel_ids.len(),
+            "channels_withheld": selected.withheld,
+            "channels_truncated": selected.truncated,
+            "max_channels": max_channels,
+        });
+        job.update(|progress| {
+            for (key, value) in summary.as_object().expect("summary object") {
+                progress[key] = value.clone();
             }
-            let mut done = 0u64;
-            let mut failed: Vec<Value> = Vec::new();
-            for channel_id in &targets {
-                let policy = match execution_user.as_deref() {
-                    Some(user) => {
-                        store
-                            .target_sync_withheld(user, channel_id)
-                            .and_then(|withheld| {
-                                Ok(withheld
-                                    || (store.has_execution_restrictions()?
-                                        && !store
-                                            .target_execution_scope_known(user, channel_id)?))
-                            })
-                    }
-                    None => store.has_execution_restrictions(),
-                };
-                match policy {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        failed.push(json!({"channel_id":channel_id,"error":{"code":"execution_withheld","retryable":false,"http_status":null,"discord_code":null}}));
-                        continue;
-                    }
-                    Err(error) => {
-                        failed.push(json!({"channel_id":channel_id,"error":{"code":error.code(),"error_source":"cache","retryable":error.retryable()}}));
-                        continue;
-                    }
-                }
-
-                let req = DiscordRequest::GetMessages {
-                    channel_id: channel_id.clone(),
-                    limit: 50,
-                    before: None,
-                    after: None,
-                    around: None,
-                };
-                match client.execute_for(&req).await {
-                    Ok(value) => {
-                        let result = (|| -> Result<(), Value> {
-                            let messages = serde_json::from_value::<Vec<Message>>(value).map_err(|_| json!({"error_source": "daemon", "code": "INVALID_PAYLOAD", "operation": "start_sync", "retryable": false}))?;
-                            let min = messages
-                                .iter()
-                                .map(|m| m.id.clone())
-                                .min_by_key(|id| snowflake_num(id));
-                            let max = messages
-                                .iter()
-                                .map(|m| m.id.clone())
-                                .max_by_key(|id| snowflake_num(id));
-                            store.save_body_page(channel_id,&messages,min.as_deref().zip(max.as_deref()),&discord_store::sqlite::now_iso(),false)
-                                .map_err(|error|json!({"error_source":"cache","code":error.code(),"operation":"start_sync","retryable":error.retryable()}))?;
-                            Ok(())
-                        })();
-                        match result {
-                            Ok(()) => done += 1,
-                            Err(error) => {
-                                failed.push(json!({"channel_id": channel_id, "error": error}))
-                            }
-                        }
-                    }
-                    Err(api) => {
-                        failed.push(json!({"channel_id": channel_id, "error": api}));
-                    }
-                }
-                let mut reg = jobs.lock().expect("jobs lock");
-                if let Some(entry) = reg.get_mut(&job_id_task) {
-                    entry["channels_done"] = json!(done);
-                    entry["channels_failed"] = json!(failed);
-                }
-            }
-            let mut reg = jobs.lock().expect("jobs lock");
-            if let Some(entry) = reg.get_mut(&job_id_task) {
-                entry["channels_done"] = json!(done);
-                entry["channels_failed"] = json!(failed);
-                entry["status"] = json!(if failed.is_empty() {
-                    "done"
-                } else {
-                    "done_with_gaps"
-                });
-                entry["finished_at"] = json!(discord_store::sqlite::now_iso());
+            progress["channels_done"] = json!(0);
+            progress["channels_failed"] = json!([]);
+            progress["next_cursor"] = Value::Null;
+            if scope != SyncScope::Refetch {
+                progress["channels_remaining"] = json!(selected.channel_ids.len());
             }
         });
-        Ok(json!({"job_id": job_id}))
+        let plan = ScopedSyncPlan {
+            scope,
+            targets: selected.channel_ids,
+            execution_user,
+            max_messages: params.max_messages.unwrap_or(100),
+            refetch_before: params.refetch_before.unwrap_or_default(),
+        };
+        tokio::spawn(run_scoped_sync(
+            Arc::clone(&self.client),
+            Arc::clone(&self.store),
+            plan,
+            job,
+        ));
+        Ok(summary)
     }
 
     async fn get_sync_progress(&self, params: SyncProgressParams) -> Result<Value, RpcError> {
-        let jobs = self.jobs.lock().expect("jobs lock");
-        let progress = jobs.get(&params.job_id).cloned();
-        drop(jobs);
-        let local_account_job = progress
-            .as_ref()
-            .is_some_and(|p| p["durable_account_job"] == true);
-        if progress.is_some() && !local_account_job {
-            return Ok(json!({"progress":progress}));
+        if let Some(progress) = self.scoped_jobs.progress(&params.job_id) {
+            return Ok(json!({"progress": progress}));
         }
+        let local_account_job = self
+            .jobs
+            .lock()
+            .expect("jobs lock")
+            .get(&params.job_id)
+            .is_some_and(|p| p["durable_account_job"] == true);
         let saved = self
             .store
             .account_job(&params.job_id)
@@ -2813,7 +2691,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                if value["progress"]["status"] != "running" {
+                if !matches!(
+                    value["progress"]["status"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ) {
                     break value;
                 }
                 tokio::task::yield_now().await;
@@ -2849,6 +2730,7 @@ mod tests {
                 channel_ids: None,
                 max_messages: Some(1),
                 refetch_before: None,
+                max_channels: None,
             })
             .await
             .unwrap();
@@ -2860,7 +2742,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                if value["progress"]["status"] != "running" {
+                if !matches!(
+                    value["progress"]["status"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ) {
                     break value["progress"].clone();
                 }
                 tokio::task::yield_now().await;
@@ -2955,7 +2840,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                if value["progress"]["status"] != "running" {
+                if !matches!(
+                    value["progress"]["status"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ) {
                     break value["progress"].clone();
                 }
                 tokio::task::yield_now().await;
@@ -2969,6 +2857,207 @@ mod tests {
             progress["channels_failed"][0]["error"]["code"],
             "INVALID_PAYLOAD"
         );
+    }
+
+    async fn wait_for_terminal_sync(api: &DaemonApi, job_id: &str) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let value = api
+                    .get_sync_progress(SyncProgressParams {
+                        job_id: job_id.into(),
+                    })
+                    .await
+                    .unwrap();
+                if !matches!(
+                    value["progress"]["status"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ) {
+                    break value["progress"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Accepts requests and records their request line but never answers.
+    async fn spawn_unresponsive_mock() -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stream).lines();
+                    if let Ok(Some(line)) = lines.next_line().await {
+                        recorded.lock().unwrap().push(line);
+                    }
+                    std::future::pending::<()>().await;
+                    drop(lines);
+                });
+            }
+        });
+        MockServer { base, requests }
+    }
+
+    #[tokio::test]
+    async fn cancel_sync_stops_scoped_job_during_slow_request_and_rejects_concurrent_start() {
+        let mock = spawn_unresponsive_mock().await;
+        let (api, store) = api_for(&mock.base);
+        let started = api
+            .start_sync(SyncStartParams {
+                channel_ids: Some(vec!["10".into(), "20".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let job_id = started["job_id"].as_str().unwrap().to_owned();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mock.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let busy = api
+            .start_sync(SyncStartParams {
+                channel_ids: Some(vec!["30".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .data
+            .unwrap();
+        assert_eq!(busy["error"]["code"], "SYNC_JOB_RUNNING");
+        assert_eq!(busy["error"]["retryable"], true);
+        assert_eq!(busy["error"]["running_job_id"], job_id);
+        let cancel = api
+            .cancel_sync(SyncProgressParams {
+                job_id: job_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cancel["cancel_requested"], true);
+        let progress = wait_for_terminal_sync(&api, &job_id).await;
+        assert_eq!(progress["status"], "cancelled");
+        assert_eq!(progress["cancel_requested"], true);
+        assert_eq!(progress["channels_total"], 2);
+        assert_eq!(progress["channels_done"], 0);
+        assert!(!progress["finished_at"].is_null());
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        assert!(store.channel_sync("10").unwrap().is_none());
+        let repeated = api
+            .cancel_sync(SyncProgressParams {
+                job_id: job_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(repeated["cancel_requested"], false);
+        assert_eq!(repeated["status"], "cancelled");
+        assert!(api
+            .start_sync(SyncStartParams {
+                channel_ids: Some(vec!["30".into()]),
+                ..Default::default()
+            })
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn mentions_scope_selects_only_recent_inbox_channels() {
+        let mock = spawn_mock(VecDeque::from([(200, "[]".into())])).await;
+        let (api, store) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let recent = crate::scoped_sync::snowflake_at(Utc::now() - chrono::Duration::hours(1));
+        for (offset, channel, mentioned) in [(1, "300", "7"), (2, "301", "6"), (3, "302", "6")] {
+            store
+                .insert_message(
+                    &serde_json::from_value(json!({
+                        "id": (recent + offset).to_string(), "channel_id": channel,
+                        "guild_id": "42", "author": {"id": "8"}, "content": "x",
+                        "timestamp": "2026-11-28T00:00:00Z", "mentions": [{"id": mentioned}]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let started = api
+            .start_sync(SyncStartParams {
+                scope: Some("mentions".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(started["channels_total"], 1);
+        assert_eq!(started["channels_truncated"], false);
+        let progress = wait_for_terminal_sync(&api, started["job_id"].as_str().unwrap()).await;
+        assert_eq!(progress["status"], "done");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /channels/300/messages"));
+    }
+
+    #[tokio::test]
+    async fn max_channels_truncation_is_reported_and_bounds_requests() {
+        let mock = spawn_mock(VecDeque::from([(200, "[]".into()), (200, "[]".into())])).await;
+        let (api, store) = api_for(&mock.base);
+        for (id, last) in [("1", "10"), ("2", "30"), ("3", "20")] {
+            store
+                .upsert_channel(&Channel {
+                    id: id.into(),
+                    guild_id: Some("42".into()),
+                    last_message_id: Some(last.into()),
+                    ..Channel::default()
+                })
+                .unwrap();
+        }
+        let started = api
+            .start_sync(SyncStartParams {
+                scope: Some("all".into()),
+                max_channels: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(started["channels_total"], 2);
+        assert_eq!(started["channels_truncated"], true);
+        assert_eq!(started["max_channels"], 2);
+        let progress = wait_for_terminal_sync(&api, started["job_id"].as_str().unwrap()).await;
+        assert_eq!(progress["status"], "done");
+        assert_eq!(progress["channels_truncated"], true);
+        assert_eq!(progress["channels_done"], 2);
+        assert_eq!(progress["channels_remaining"], 0);
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /channels/2/messages"));
+        assert!(requests[1].starts_with("GET /channels/3/messages"));
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_out_of_range_target_bounds() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        for params in [
+            SyncStartParams {
+                max_channels: Some(0),
+                ..Default::default()
+            },
+            SyncStartParams {
+                max_channels: Some(2001),
+                ..Default::default()
+            },
+            SyncStartParams {
+                channel_ids: Some((1..=2001).map(|id| id.to_string()).collect()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(api.start_sync(params).await.unwrap_err().code, -32602);
+        }
+        assert!(api.scoped_jobs.active_job().is_none());
+        assert!(mock.requests.lock().unwrap().is_empty());
     }
 
     const SECRET: &str = "SECRET-USER-TOKEN-DO-NOT-LEAK";

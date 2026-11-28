@@ -50,6 +50,9 @@ pub struct StartSyncArgs {
     /// Exclusive per-channel boundaries from `progress.next_refetch_before`.
     /// Only valid with `scope: "refetch"`; omit to retry every pending row.
     pub refetch_before: Option<std::collections::HashMap<String, String>>,
+    /// Maximum channels selected for this job, 1-2000, defaults to 200.
+    /// Applied before policy checks; `channels_truncated` reports whether more matched.
+    pub max_channels: Option<u32>,
 }
 
 /// Arguments for `get_sync_progress`.
@@ -122,10 +125,17 @@ impl DiscordReaderTools {
     /// omit it to retry all pending rows. Updated rows persist across restarts.
     /// Lookup failures remain pending
     /// and appear as `done_with_gaps`; historical coverage is not inferred.
-    /// Other scopes fetch latest messages from known channels, with
-    /// `changed_channels` restricted to cached unsynced activity. Refresh
+    /// Other scopes fetch the latest page of each selected channel:
+    /// `changed_channels` uses cached unsynced activity, `mentions` uses channels
+    /// whose cached messages from the last 7 days are DMs, mention the account
+    /// or reply to it, `replies` uses only replies, and `all` uses every cached
+    /// channel, most recently active first. At most `max_channels` channels are
+    /// selected (default 200) and persisted exclusions are skipped. Refresh
     /// channel listings first. This is a recent snapshot, not a history crawl.
-    /// Returns `{"job_id": ...}`.
+    /// Only one scoped job runs at a time; a second start fails with retryable
+    /// `SYNC_JOB_RUNNING` and `running_job_id`. Stop a job with `cancel_sync`.
+    /// Returns `{"job_id", "scope", "channels_total", "channels_withheld",
+    /// "channels_truncated", "max_channels"}`.
     /// Job IDs expire when the daemon restarts.
     #[tool(name = "start_sync")]
     pub async fn start_sync(
@@ -140,6 +150,7 @@ impl DiscordReaderTools {
                 "channel_ids": args.channel_ids,
                 "max_messages": args.max_messages,
                 "refetch_before": args.refetch_before,
+                "max_channels": args.max_channels,
             }),
         )
         .await
@@ -147,8 +158,10 @@ impl DiscordReaderTools {
 
     /// Read the progress of a sync job started with `start_sync`.
     ///
-    /// Returns JSON: `{"progress": {"job_id", "status": "running"|"done"|
-    /// "paused"|"done_with_gaps"|"failed", "channels_total", "channels_done", "channels_failed":
+    /// Returns JSON: `{"progress": {"job_id", "status": "queued"|"running"|
+    /// "cancelling"|"cancelled"|"done"|"paused"|"done_with_gaps"|"failed",
+    /// "cancel_requested", "channels_total", "channels_truncated", "channels_done",
+    /// "channels_remaining", "channels_failed":
     /// [{"channel_id", "error": {...}}], "started_at", "finished_at",
     /// "next_cursor", "attempted", "refetched", "remaining", "remaining_channels",
     /// "next_refetch_before"}}`.
@@ -165,5 +178,24 @@ impl DiscordReaderTools {
     ) -> Result<CallToolResult, ErrorData> {
         self.call_tool("get_sync_progress", json!({"job_id": args.job_id}))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_sync_schema_advertises_target_cap() {
+        let tool = DiscordReaderTools::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "start_sync")
+            .unwrap();
+        let properties = tool.input_schema["properties"].as_object().unwrap();
+        assert!(properties.contains_key("max_channels"));
+        let parsed: StartSyncArgs =
+            serde_json::from_value(json!({"scope":"mentions","max_channels":50})).unwrap();
+        assert_eq!(parsed.max_channels, Some(50));
     }
 }

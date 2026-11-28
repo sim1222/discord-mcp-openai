@@ -137,8 +137,10 @@ impl DiscordReaderTools {
         .await
     }
 
-    /// Cancel a local account sync job at the next page boundary without changing Discord.
-    /// Cancellation persists across restart and never triggers an alternate acquisition route.
+    /// Cancel a local account sync job at the next page boundary, or a scoped `start_sync`
+    /// job immediately (its in-flight request is abandoned), without changing Discord.
+    /// Account-job cancellation persists across restart and never triggers an alternate
+    /// acquisition route; a cancelled scoped job keeps its progress with status `cancelled`.
     #[tool(name = "cancel_sync")]
     pub async fn cancel_sync(
         &self,

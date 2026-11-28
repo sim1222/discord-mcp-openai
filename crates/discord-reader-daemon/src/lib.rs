@@ -4,6 +4,7 @@
 pub(crate) mod account_sync;
 pub mod api;
 pub(crate) mod attention;
+pub(crate) mod cancellation;
 pub(crate) mod inbox_coverage;
 pub mod local_state;
 pub(crate) mod message_lookup;
@@ -12,6 +13,7 @@ pub(crate) mod read_snapshot;
 pub(crate) mod read_state;
 pub mod recent_mentions;
 pub mod rpc;
+pub(crate) mod scoped_sync;
 pub(crate) mod status_query;
 pub(crate) mod thread_listing;
 
