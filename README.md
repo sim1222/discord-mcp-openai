@@ -635,8 +635,20 @@ MCPでは `isError=true` の結果内に、`error_source` / `code` / `operation`
 - DM 本文の不必要に多いダンプ (取得したメッセージをログに流さない)
 
 `RUST_LOG` でレベル調整できます (例: `RUST_LOG=debug`)。既定は `info` です。
-MCP では `RUST_LOG` に関係なく `rmcp` クレートを `warn` 以上に固定します
-(debug/info イベントにツール引数・結果が含まれるため)。
+ただし次のクレートは `RUST_LOG` に関係なく `warn` 以上に固定します。
+`RUST_LOG` とは別のフィルタで上限をかけているため、`RUST_LOG=trace` や
+`tungstenite::protocol=trace` のようなモジュール単位の指定、span フィルタでも
+解除できません。
+
+| プロセス | 固定するクレート | 理由 |
+|---|---|---|
+| daemon | `tungstenite` / `tokio_tungstenite` | trace で Gateway フレームを出力し、Identify には token が含まれる |
+| daemon | `hyper` / `hyper_util` / `h2` / `reqwest` | debug/trace でヘッダや本文を出しうる |
+| MCP | `rmcp` | debug/info イベントにツール引数・結果が含まれる |
+| MCP | `hyper` / `hyper_util` / `h2` | debug/trace で受信ヘッダを出しうる |
+
+加えて、Discord への `Authorization` ヘッダ値は sensitive 指定にしてあり、HTTP 層の
+Debug 出力でも伏せられます。
 ANSI カラーは標準出力が端末のときだけ有効になり、`docker compose logs` や
 journald には制御文字が混ざりません。
 
@@ -668,6 +680,21 @@ daemon は RPC が終わるたびに 1 行 (`rpc completed`) を出します。
 MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出します。`outcome` は
 `ok` / `remote_error` / `timeout` / `unavailable` / `protocol_error` で、呼び出し側が
 待つのをやめた場合 (例: `list_recent_mentions` の 3 秒上限) は `abandoned` (`WARN`) です。
+
+### account sync のログ
+
+`start_account_sync` のジョブは scoped sync と同様に経過をログに出します。
+出すのは job ID・件数・状態・経過時間だけで、channel / guild / user ID や名前、
+本文は出しません。
+
+| メッセージ | レベル | 主なフィールド |
+|---|---|---|
+| `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` |
+| `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` / `cycle_complete` |
+| `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
+| `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
+| `account sync finished` / `paused` / `cancelled` | `INFO` | `status` / `elapsed_ms` / `attempted` / `synced` / `failed`。時間予算切れ (`code=budget_timeout`) は `paused` |
+| `account sync failed` | `WARN` | `status=failed` / `elapsed_ms` / `code` |
 
 ### タイムアウトとキャンセル
 
