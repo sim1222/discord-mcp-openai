@@ -569,8 +569,14 @@ payload and runtime revision before assigning the cause.
 and `message_context` answer within the connector's call deadline even while
 Discord rate limits or fails. The live part of each call (policy check, main
 request, and for `message_context` both context pages) runs under a 24 s local
-deadline; reply previews then share a 5 s / 5-lookup budget, so a call finishes
-in about 30 s in the worst case.
+deadline. Reply previews then share one 5 s deadline that starts with the first
+reply needing resolution and covers its policy checks, cache reads and at most 5
+live lookups, so a live answer finishes within about 30 s. A cached fallback
+adds its policy re-check (two cache reads of at most 5 s each), the cached read
+(at most 5 s) and cache-only reply resolution (one shared 5 s deadline): at most
+about 45 s, well inside the 80 s RPC deadline. Every bounded cache read gives up
+with a retryable `CACHE_BUSY` or `CACHE_DEADLINE_EXCEEDED` instead of waiting
+longer.
 
 A live failure falls back to the cache only when it is transient: the structured
 error has `retryable:true` and `error_source` `rate_limit`, `transport` or
@@ -609,8 +615,14 @@ reported one. Live responses carry `source:"discord"`.
   It requires the account identity to be resolved in this process.
 
 Reply previews (`reply_to`) are resolved from the cache first (a fully described
-row of the referenced channel) without HTTP. Remaining live lookups of one call
-share the reply budget; references left unresolved by it report
-`status:"resolution_budget_exhausted"`. Cached fallbacks resolve replies from the
-cache only. Each served fallback is logged at `info` with the method,
-`fallback_reason` and row count, without identifiers or content.
+row of the referenced channel) without HTTP. Policy checks (once per referenced
+channel per call), cache reads and the remaining live lookups of one call share
+the reply deadline; references not reached before it, or whose check or lookup
+it cut short, report `status:"resolution_budget_exhausted"`. Cached fallbacks
+resolve replies from the cache only, under the same kind of shared deadline;
+references the cache cannot resolve stay `unknown`. The page body is always
+returned whatever happens to its reply previews. Each call that resolves reply
+previews logs one `info` event (`reply previews resolved`) with the route,
+`cache_hits`, `live_lookups`, `budget_exhausted` and `elapsed_ms`. Each served
+fallback is logged at `info` with the method, `fallback_reason` and row count.
+Neither event carries identifiers or content.

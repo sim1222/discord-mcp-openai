@@ -71,17 +71,42 @@ did when all access was serialized on one connection. In-memory
 databases (tests) have a single connection; reads then share the writer with
 `PRAGMA query_only` enforced for the duration of the read.
 
-Interactive daemon paths run cache work on the blocking thread pool under a
-budget (`cache_task`): 5 s for cached fallbacks and policy checks, 10 s for
-persisting a fetched page or message, 1 s for the best-effort body-attempt
-marker, 20 s for `get_sync_status`. The request's own deadline and the client
-disconnect watcher therefore stay responsive. A request that ends — deadline,
-timeout or disconnect — cancels its cache work: the bounded store handle
-interrupts the running query through a SQLite progress handler and makes
-pending connection, writer-lock and SQLite file-lock waits give up, so
-abandoned work neither runs on nor commits writes later. An interrupted write
-is rolled back as a whole; a write that committed before the cancellation was
-observed stays committed.
+RPC handlers never call the store on an async worker thread: their cache work
+runs on the blocking thread pool under a budget (`cache_task`), so the
+request's own deadline and the client disconnect watcher stay responsive while
+another job holds the writer or every read connection is leased. Budgets:
+
+- 5 s for cached fallbacks, policy checks and small lookups (`get_inbox_state`,
+  `get_account_gaps`, `list_changed_channels`, `get_sync_progress`,
+  `get_capabilities`, `get_member` observation and role-name reads, cached
+  read-state observation, reply-preview cache reads);
+- 10 s for persisting what a request fetched or changed (pages, messages,
+  `list_guilds`/`list_channels`/`list_threads`/`read_thread` metadata, search
+  hits, `get_member` observation, read-state Gateway observation,
+  `record_inbox_state`, `patch_inbox_state`, `record_account_gap`,
+  `notification_outbox`, `start_account_sync` exclusions and job creation,
+  `cancel_sync`);
+- 20 s for caller-driven queries over larger parts of the cache
+  (`search_messages`, `get_account_coverage`, `get_read_state` inspection and
+  snapshot pages, `start_sync` target selection, `start_account_sync` dry runs)
+  and for `get_sync_status`;
+- 1 s for the best-effort body-attempt marker.
+
+Best-effort metadata writes (`list_guilds`, `read_thread`, search hits) only log
+an expired budget; every other handler returns it as an error. A background
+account sync ranks its due targets on the blocking pool within the remaining
+round time. The inbox handlers (`list_mentions`, `list_replies`,
+`list_recent_mentions`) have their own budgets, described in the inbox query
+contract.
+
+Bounded cache work is cancellable: when a request ends — deadline, timeout or
+disconnect — the bounded store handle interrupts its running query through a
+SQLite progress handler and makes pending connection, writer-lock and SQLite
+file-lock waits give up, so abandoned work neither runs on nor commits writes
+later. An interrupted write is rolled back as a whole; a write that committed
+before the cancellation was observed stays committed. Work outside these
+bounded paths — background sync rounds other than target ranking, startup
+migration — is not cancelled this way.
 
 - `CACHE_BUSY` (retryable): no read connection or writer lock became free
   within the budget, or SQLite lock contention outlasted it (bounded leases cap
@@ -95,9 +120,9 @@ metadata count runs in 5,000-message keyset chunks per channel within a 3 s
 share of the status budget, in the same read snapshot as the other counts. `messages_requiring_refetch` is exact when
 `checks_truncated` is false; otherwise it is a lower bound over
 `metadata_check.messages_checked` messages (`metadata_check` also reports
-`channels_checked` and `channels_total`, null if the budget ended before the
-scope was listed). Exceeding the overall status budget is an error, not a
-truncated result.
+`channels_checked` and `channels_total`, the number of scoped channels, which is
+always listed before the first chunk). Exceeding the overall status budget is an
+error, not a truncated result.
 
 ## Retained data and unknown metadata
 

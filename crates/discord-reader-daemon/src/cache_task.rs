@@ -16,6 +16,9 @@ use discord_store::{Store, StoreError};
 pub(crate) const INTERACTIVE_BUDGET: Duration = Duration::from_secs(5);
 /// Budget for persisting what an interactive request fetched from Discord.
 pub(crate) const PERSIST_BUDGET: Duration = Duration::from_secs(10);
+/// Budget for caller-driven queries that may read large parts of the cache:
+/// local search, coverage and read-state inspection, sync target selection.
+pub(crate) const QUERY_BUDGET: Duration = Duration::from_secs(20);
 /// Budget for best-effort bookkeeping that must not delay the request itself.
 pub(crate) const BOOKKEEPING_BUDGET: Duration = Duration::from_secs(1);
 
