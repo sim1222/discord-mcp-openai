@@ -293,6 +293,7 @@ impl DiscordThreadListing {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn get(&self, request: &DiscordRequest) -> Result<Value, ApiError> {
         match self.priority {
             RequestPriority::Interactive => self.client.execute_for(request).await,
@@ -400,6 +401,9 @@ mod tests {
             4,
         )
         .unwrap();
+        // A permanent level-less global dispatcher keeps tracing's cached max level and
+        // callsite interest from being lowered by other tests' short-lived subscribers.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         let logs = Logs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::registry().with(

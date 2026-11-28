@@ -426,6 +426,17 @@ pub(crate) async fn run_account_sync(
     user: String,
     mut options: AccountSyncOptions,
 ) -> Result<Value, AccountSyncError> {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        job_id = id.as_str(),
+        max_targets = options.max_targets,
+        max_discovery_http_requests = options.max_discovery_http_requests,
+        max_body_http_requests = options.max_body_http_requests,
+        max_messages = options.max_messages,
+        max_duration_seconds = options.max_duration_seconds,
+        refresh_inventory = options.refresh_inventory,
+        "account sync started"
+    );
     let budget = options
         .execution_timeout
         .unwrap_or_else(|| std::time::Duration::from_secs(options.max_duration_seconds.into()));
@@ -442,6 +453,7 @@ pub(crate) async fn run_account_sync(
             data: json!({"error_source":"transport","code":"budget_timeout","retryable":true,"complete":false}),
         }),
     };
+    log_account_sync_outcome(&id, &result, started.elapsed());
     if let Err(error) = &result {
         let reason = error.data["code"].as_str().unwrap_or("failed");
         store.interrupt_account_inventory(&inventory_generation(&id), &now_iso(), reason)?;
@@ -470,6 +482,72 @@ pub(crate) async fn run_account_sync(
         }
     }
     result
+}
+
+/// Counts and status only: no target IDs, names or content.
+fn log_account_sync_outcome(
+    job_id: &str,
+    result: &Result<Value, AccountSyncError>,
+    elapsed: std::time::Duration,
+) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(report) => {
+            let status = report["status"].as_str().unwrap_or("unknown");
+            let attempted = report["attempted"].as_u64();
+            let synced = report["synced"].as_u64();
+            let failed = report["failures_total"].as_u64();
+            match status {
+                "paused" => tracing::info!(
+                    job_id,
+                    status,
+                    elapsed_ms,
+                    attempted,
+                    synced,
+                    failed,
+                    "account sync paused"
+                ),
+                "cancelled" => tracing::info!(
+                    job_id,
+                    status,
+                    elapsed_ms,
+                    attempted,
+                    synced,
+                    failed,
+                    "account sync cancelled"
+                ),
+                _ => tracing::info!(
+                    job_id,
+                    status,
+                    elapsed_ms,
+                    attempted,
+                    synced,
+                    failed,
+                    "account sync finished"
+                ),
+            }
+        }
+        Err(error) => {
+            let code = error.data["code"].as_str().unwrap_or("unknown");
+            if code == "budget_timeout" {
+                tracing::info!(
+                    job_id,
+                    status = "paused",
+                    elapsed_ms,
+                    code,
+                    "account sync paused"
+                );
+            } else {
+                tracing::warn!(
+                    job_id,
+                    status = "failed",
+                    elapsed_ms,
+                    code,
+                    "account sync failed"
+                );
+            }
+        }
+    }
 }
 
 async fn run_account_sync_inner(
@@ -512,6 +590,9 @@ async fn run_account_sync_inner(
     }
     Ok(report)
 }
+
+/// Round progress is logged after this many attempted targets.
+const PROGRESS_LOG_TARGETS: u32 = 10;
 
 async fn run_round(
     state: &dyn AccountSyncState,
@@ -697,6 +778,18 @@ async fn run_round(
         job.updated_at = now_iso();
         job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":targets.len(),"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
         state.progress(&job)?;
+        if attempted % PROGRESS_LOG_TARGETS == 0 {
+            tracing::info!(
+                job_id = job.job_id.as_str(),
+                attempted,
+                succeeded = saved,
+                failed = failures.len(),
+                remaining_due = targets
+                    .len()
+                    .saturating_sub(attempted as usize + withheld_targets.len()),
+                "account sync progress"
+            );
+        }
         if job.status == "paused" {
             break;
         }
@@ -732,6 +825,20 @@ async fn run_round(
     job.progress["budget_accounting"] = json!("conservative_maximum_client_retry_reservation");
     job.progress["cancel_actor"] = json!("unknown");
     state.progress(&job)?;
+    tracing::info!(
+        job_id = job.job_id.as_str(),
+        status = job.status.as_str(),
+        candidates = targets.len(),
+        attempted,
+        succeeded = saved,
+        failed = failures.len(),
+        withheld = withheld_targets.len(),
+        remaining_due = targets
+            .len()
+            .saturating_sub(attempted as usize + withheld_targets.len()),
+        messages_saved,
+        "account sync round finished"
+    );
     Ok(job.progress)
 }
 
@@ -1006,6 +1113,9 @@ async fn discover_inventory(
     let mut budget_blocked = Vec::new();
     let retained_blocks = store.account_discovery_blocked_operations(user)?;
     let (excluded_guilds, excluded_channels) = store.account_exclusions(user)?;
+    let mut tasks = 0_usize;
+    let mut failed = 0_usize;
+    let mut withheld_tasks = 0_usize;
     while let Some(task) = checkpoint.pending.pop_front() {
         let task_key = serde_json::to_string(&task)
             .map_err(|_| StoreError::Data("invalid discovery task".into()))?;
@@ -1030,6 +1140,7 @@ async fn discover_inventory(
             _ => false,
         };
         if withheld {
+            withheld_tasks += 1;
             checkpoint.failures.push(json!({"source":"discovery","code":"execution_withheld","retryable":false,"resource":resource_key}));
             checkpoint.blocked.push(resource_key);
             continue;
@@ -1054,6 +1165,7 @@ async fn discover_inventory(
                 continue;
             }
         }
+        tasks += 1;
         let result: Result<Vec<Channel>, Value> = match &task {
             DiscoveryTask::GuildPage { after } => match source.guilds(after.clone()).await {
                 Ok(guilds) => {
@@ -1155,6 +1267,7 @@ async fn discover_inventory(
                 store.observe_account_targets(user, &generation, &channels, &now_iso())?;
             }
             Err(error) => {
+                failed += 1;
                 let (guild_id, channel_id, parent_id) = match &task {
                     DiscoveryTask::GuildChannels { guild_id } => {
                         (Some(guild_id.as_str()), None, None)
@@ -1182,6 +1295,17 @@ async fn discover_inventory(
         checkpoint.completed_at = Some(now_iso());
     }
     store.save_account_discovery_checkpoint(user, &key, &json!(checkpoint), &now_iso())?;
+    tracing::info!(
+        job_id = job,
+        tasks,
+        http_attempt_upper_bound = budget.reserved,
+        failures = failed,
+        withheld = withheld_tasks,
+        pending = checkpoint.pending.len(),
+        budget_blocked = budget_blocked.len(),
+        cycle_complete = checkpoint.completed_at.is_some(),
+        "account discovery finished"
+    );
     store.finish_account_inventory(&generation,&now_iso(),&json!({"scope":"account","complete":false,"cancelled":store.account_cancel_requested(job)?,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"blocked_discovery_resources":store.account_discovery_blocked_operations(user)?,"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]}))?;
     Ok(generation)
 }
@@ -2261,6 +2385,115 @@ mod tests {
         assert_eq!(report["status"], "cancelled");
     }
 
+    /// Captures this thread's tracing output while the guard is alive.
+    struct LogCapture {
+        logs: Arc<Mutex<Vec<u8>>>,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+    impl LogCapture {
+        fn start() -> Self {
+            use tracing_subscriber::layer::SubscriberExt;
+            #[derive(Clone)]
+            struct Writer(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Writer {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            // A permanent level-less global dispatcher keeps tracing's cached max level and
+            // callsite interest from being lowered by other tests' short-lived subscribers.
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let writer = Writer(Arc::clone(&logs));
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone()),
+            );
+            Self {
+                logs,
+                _guard: tracing::subscriber::set_default(subscriber),
+            }
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.logs.lock().unwrap().clone()).unwrap()
+        }
+        fn line(&self, message: &str) -> String {
+            self.text()
+                .lines()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("no {message:?} log in {}", self.text()))
+                .to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn round_logs_counts_without_target_ids() {
+        let mut state = state(false);
+        state.target.channel_id = "555000111".into();
+        let logs = LogCapture::start();
+        run_round(
+            &state,
+            &Source { messages: vec![] },
+            job(),
+            &AccountSyncOptions {
+                max_targets: 10,
+                page_size: 50,
+                refresh_inventory: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let line = logs.line("account sync round finished");
+        for field in [
+            "job_id=\"j\"",
+            "status=\"finished\"",
+            "attempted=1",
+            "succeeded=1",
+            "failed=0",
+            "remaining_due=0",
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+        assert!(!logs.text().contains("555000111"), "{}", logs.text());
+        assert!(!logs.text().contains("\"me\""), "{}", logs.text());
+    }
+
+    #[tokio::test]
+    async fn discovery_logs_task_budget_and_failure_counts() {
+        let store = Store::open_in_memory().unwrap();
+        let source = DiscoveryFixture {
+            calls: Mutex::new(vec![]),
+        };
+        let mut options = AccountSyncOptions {
+            max_discovery_http_requests: 3,
+            ..Default::default()
+        };
+        options.scope.include_dms = false;
+        options.scope.exclude_guild_ids = (1..200).map(|id| id.to_string()).collect();
+        create_account_job(&store, "disc", "424242").unwrap();
+        let logs = LogCapture::start();
+        discover_inventory(&source, &store, "disc", "424242", &options)
+            .await
+            .unwrap();
+        let line = logs.line("account discovery finished");
+        for field in [
+            "job_id=\"disc\"",
+            "tasks=",
+            "http_attempt_upper_bound=",
+            "failures=0",
+            "pending=",
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+        assert!(!logs.text().contains("424242"), "{}", logs.text());
+    }
+
     struct DiscoveryFixture {
         calls: Mutex<Vec<String>>,
     }
@@ -2745,6 +2978,7 @@ mod tests {
             execution_timeout: Some(std::time::Duration::from_millis(200)),
             ..Default::default()
         };
+        let logs = LogCapture::start();
         let error = run_account_sync(
             Arc::new(client),
             Arc::clone(&store),
@@ -2760,5 +2994,49 @@ mod tests {
         assert_eq!(inventory.status, "interrupted");
         assert_eq!(inventory.discovery["interruption"], "budget_timeout");
         assert_eq!(store.account_job("slow").unwrap().unwrap().status, "paused");
+        let started = logs.line("account sync started");
+        for field in [
+            "job_id=\"slow\"",
+            "max_targets=50",
+            "max_discovery_http_requests=3000",
+            "max_body_http_requests=3000",
+            "max_messages=100000",
+        ] {
+            assert!(started.contains(field), "{field}: {started}");
+        }
+        let paused = logs.line("account sync paused");
+        assert!(paused.contains("status=\"paused\""), "{paused}");
+        assert!(paused.contains("elapsed_ms="), "{paused}");
+        assert!(paused.contains("code=\"budget_timeout\""), "{paused}");
+        assert!(!logs.text().contains("SECRET-TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn failed_account_sync_warns_with_status_and_elapsed() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        create_account_job(&store, "mismatch", "9").unwrap();
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            "http://127.0.0.1:9".into(),
+            1,
+        )
+        .unwrap();
+        let logs = LogCapture::start();
+        let error = run_account_sync(
+            Arc::new(client),
+            Arc::clone(&store),
+            "mismatch".into(),
+            "8".into(),
+            AccountSyncOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data["code"], "account_mismatch");
+        let failed = logs.line("account sync failed");
+        assert!(failed.contains("WARN"), "{failed}");
+        assert!(failed.contains("status=\"failed\""), "{failed}");
+        assert!(failed.contains("elapsed_ms="), "{failed}");
+        assert!(failed.contains("code=\"account_mismatch\""), "{failed}");
     }
 }

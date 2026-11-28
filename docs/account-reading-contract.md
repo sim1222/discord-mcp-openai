@@ -442,8 +442,9 @@ thread or that whole-account body backfill has completed.
 
 ### Scoped-round candidate selection and time budget
 
-Account rounds list fair candidates with the store's inherited withholding filter,
-then apply the requested scope before individual execution checks. Unknown-scope
+Account rounds list due candidates with the store's inherited withholding filter
+and the requested scope (see round ordering below), then run individual execution
+checks. Unknown-scope
 candidates remain visible but are checked before any attempt or HTTP request.
 They do not consume `max_targets`, so they cannot starve a later allowed target.
 `candidate_targets` counts retained candidates in scope; `selected_targets` counts
@@ -520,12 +521,23 @@ startup every still-`running` generation is marked `interrupted` with
 interrupted generation are retained. Exclusions and retained discovery blocks are
 loaded once per discovery run; per-target withholding checks still run live.
 
-Due account targets are ordered DMs and group DMs first, then by most recent
-listed activity (`last_message_id`, descending; unknown activity last), then by the
-existing fair order (untouched first, then oldest attempt sequence). Targets attempted
-within the last 15 minutes yield to every other due target, and retry delays
-(`next_check_at`) still gate eligibility, so priority targets with full pages cannot
-monopolize consecutive rounds. Account coverage's inventory summary exposes
+Due account targets are scheduled from two lanes that alternate slot by slot:
+
+- **Priority lane**: DMs and group DMs first, then most recent listed activity
+  (`last_message_id`, descending; unknown activity last), then the fair order as a
+  tie-break. Targets attempted within the last 15 minutes yield to every other due
+  target in this lane.
+- **Fair lane**: untouched targets first, then the oldest attempt sequence.
+
+A target taken by one lane is skipped by the other. The leading lane flips with the
+parity of the account's attempt counter (the highest `attempt_sequence`, which grows
+by one per recorded attempt): an even count leads with priority, an odd count with
+fair. A one-target round (`max_targets=1`) therefore alternates between a priority
+pick and a fair pick, even when rounds are more than 15 minutes apart and the same
+DM is due again every round. In larger rounds the priority lane takes at most every
+other slot. The requested account scope is applied before the lanes are
+interleaved, so a narrow scope cannot skew the alternation. Retry delays
+(`next_check_at`) still gate eligibility. Account coverage's inventory summary exposes
 `discovery.interruption` and `discovery.interrupted_at`.
 
 ### Nullable role labels and error aliases
