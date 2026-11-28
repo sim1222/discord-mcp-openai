@@ -17,6 +17,9 @@ use discord_api::{ApiError, DiscordRequest, ErrorSource, SharedDiscordClient};
 use discord_store::{SearchQuery, Store};
 use serde_json::{json, Value};
 
+use crate::cached_reads::{
+    self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
+};
 use crate::message_lookup::{parse_message, DiscordMessageLookup, LookupError, MessageLookup};
 use crate::rpc::{
     AccountSyncParams, AfterParams, BeforeParams, ChangedChannelsParams, ChannelParams,
@@ -222,9 +225,29 @@ impl DaemonApi {
             return Ok(());
         }
         let user = self.me_user_id().await?;
+        self.target_execution_verdict(&user, channel)
+    }
+
+    /// Execution policy decided from local state only; `Ok(false)` when the
+    /// account identity needed to evaluate retained restrictions is unknown.
+    fn cached_target_execution(&self, channel: &str) -> Result<bool, RpcError> {
+        if !self
+            .store
+            .has_execution_restrictions()
+            .map_err(store_error)?
+        {
+            return Ok(true);
+        }
+        let Some(user) = self.me_id.lock().expect("me_id lock").clone() else {
+            return Ok(false);
+        };
+        self.target_execution_verdict(&user, channel).map(|()| true)
+    }
+
+    fn target_execution_verdict(&self, user: &str, channel: &str) -> Result<(), RpcError> {
         if self
             .store
-            .target_sync_withheld(&user, channel)
+            .target_sync_withheld(user, channel)
             .map_err(store_error)?
         {
             return Err(RpcError::structured(
@@ -234,7 +257,7 @@ impl DaemonApi {
         }
         if !self
             .store
-            .target_execution_scope_known(&user, channel)
+            .target_execution_scope_known(user, channel)
             .map_err(store_error)?
         {
             return Err(RpcError::structured(
@@ -441,69 +464,141 @@ impl DaemonApi {
         Some(roles)
     }
 
-    /// Resolve one reply reference. On 404/403 the reference is annotated;
-    /// on success the fetched target is attached.
-    async fn resolve_reply(&self, message: &mut Message) {
-        let (ref_id, ref_channel) = match (
-            message
-                .message_reference
-                .as_ref()
-                .and_then(|r| r.message_id.clone()),
-            message
-                .message_reference
-                .as_ref()
-                .and_then(|r| r.channel_id.clone())
-                .unwrap_or_else(|| message.channel_id.clone()),
-        ) {
-            (Some(id), channel) => (id, channel),
-            (None, _) => return,
-        };
-        if message.referenced_message.is_some()
-            || message.referenced_message_status.as_deref() == Some("deleted")
-        {
-            return;
+    /// Resolve reply previews: cache first, then live lookups within the call's budget.
+    async fn resolve_reply_previews(&self, views: &mut [MessageView]) {
+        cached_reads::resolve_replies(views, &ApiReplyTargets(self), cached_reads::REPLY_BUDGET)
+            .await;
+    }
+
+    /// Answer a failed page read from the cache, or return the live error.
+    async fn cached_page_fallback(
+        &self,
+        method: &str,
+        channel_id: &str,
+        window: PageWindow<'_>,
+        limit: u32,
+        fallback: Fallback,
+    ) -> Result<Value, RpcError> {
+        if !self.cached_target_execution(channel_id)? {
+            return Err(fallback.into_error());
         }
-        if self.ensure_target_execution(&ref_channel).await.is_err() {
-            message.referenced_message_status = Some("acquisition_withheld".into());
-            return;
-        }
-        match DiscordMessageLookup::new(Arc::clone(&self.client))
-            .lookup(&ref_channel, &ref_id)
-            .await
-        {
-            Ok(found) => {
-                let target = found.message;
-                self.cache_message(&target);
-                message.referenced_message = Some(Box::new(target));
-            }
+        let mut page = match cached_reads::cached_page(&self.store, channel_id, window, limit) {
+            Ok(Some(page)) => page,
+            Ok(None) => return Err(fallback.into_error()),
             Err(error) => {
-                let payload = error.error_payload();
-                let status = match payload["code"].as_str() {
-                    Some("bot_only") => "bot_only",
-                    Some("forbidden") => "forbidden",
-                    Some("message_not_observed" | "not_found") => "not_observed",
-                    _ => "unavailable",
-                };
-                message.referenced_message_status = Some(status.to_string());
+                tracing::warn!(%error, method, "cached fallback read failed");
+                return Err(fallback.into_error());
             }
+        };
+        cached_reads::resolve_replies_from_cache(&mut page.views, &ApiReplyTargets(self)).await;
+        let rows = page.views.len();
+        let mut response = page.into_response(channel_id, window, limit);
+        fallback.mark(method, &mut response, rows);
+        Ok(response)
+    }
+
+    /// Live single-message lookup; the result is cached.
+    async fn lookup_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<MessageView, RpcError> {
+        self.ensure_target_execution(channel_id).await?;
+        let message = DiscordMessageLookup::new(Arc::clone(&self.client))
+            .lookup(channel_id, message_id)
+            .await
+            .map_err(lookup_error)?
+            .message;
+        self.cache_message(&message);
+        Ok(MessageView::from(&message))
+    }
+
+    /// Answer a failed `get_message` / `message_context` from the cache, or
+    /// return the live error. `context` is the requested `(before, after)` size.
+    async fn cached_message_fallback(
+        &self,
+        method: &str,
+        channel_id: &str,
+        message_id: &str,
+        context: Option<(u32, u32)>,
+        fallback: Fallback,
+    ) -> Result<Value, RpcError> {
+        if !self.cached_target_execution(channel_id)? {
+            return Err(fallback.into_error());
+        }
+        let read = || -> Result<_, discord_store::StoreError> {
+            let Some(found) = cached_reads::cached_message(&self.store, channel_id, message_id)?
+            else {
+                return Ok(None);
+            };
+            let around = context
+                .map(|(before, after)| {
+                    cached_reads::cached_context(&self.store, channel_id, message_id, before, after)
+                })
+                .transpose()?;
+            Ok(Some((found, around)))
+        };
+        let ((mut message, cached_at), around) = match read() {
+            Ok(Some(found)) => found,
+            Ok(None) => return Err(fallback.into_error()),
+            Err(error) => {
+                tracing::warn!(%error, method, "cached fallback read failed");
+                return Err(fallback.into_error());
+            }
+        };
+        cached_reads::resolve_replies_from_cache(
+            std::slice::from_mut(&mut message),
+            &ApiReplyTargets(self),
+        )
+        .await;
+        let mut response = json!({"message": message, "cached_at": cached_at});
+        let mut rows = 1;
+        if let Some((before, after)) = around {
+            rows += before.len() + after.len();
+            response["channel_id"] = json!(channel_id);
+            response["message_id"] = json!(message_id);
+            response["before"] = json!(before);
+            response["after"] = json!(after);
+        }
+        fallback.mark(method, &mut response, rows);
+        Ok(response)
+    }
+
+    /// Persist a complete live DM list so later transient failures can answer from it.
+    async fn retain_dm_list(&self, channels: &[Channel], dms: &[DmView]) {
+        for channel in channels {
+            if let Err(error) = self.store.upsert_channel(channel) {
+                tracing::warn!(%error, "failed to cache dm channel");
+            }
+        }
+        let identity =
+            tokio::time::timeout(cached_reads::IDENTITY_DEADLINE, self.me_user_id()).await;
+        let Ok(Ok(user)) = identity else {
+            tracing::warn!("dm list snapshot skipped: account identity unavailable");
+            return;
+        };
+        let observed_at = discord_store::sqlite::now_iso();
+        if let Err(error) = self.store.save_dm_list_snapshot(&user, dms, &observed_at) {
+            tracing::warn!(%error, "failed to retain dm list snapshot");
         }
     }
 
-    /// Resolve reply references for a batch, capped at `budget` network calls.
-    async fn resolve_replies_capped(&self, messages: &mut [Message], budget: usize) {
-        let mut attempts = 0;
-        for message in messages.iter_mut() {
-            if attempts >= budget {
-                break;
+    /// Answer a failed `list_dms` from the last observed list of this account.
+    fn cached_dms_fallback(&self, fallback: Fallback) -> Result<Value, RpcError> {
+        let Some(user) = self.me_id.lock().expect("me_id lock").clone() else {
+            return Err(fallback.into_error());
+        };
+        let dms = match cached_reads::cached_dms(&self.store, &user) {
+            Ok(dms) => dms,
+            Err(error) => {
+                tracing::warn!(%error, "cached fallback read failed");
+                return Err(fallback.into_error());
             }
-            let unresolved = message.message_reference.is_some()
-                && message.referenced_message.is_none()
-                && message.referenced_message_status.is_none();
-            if unresolved {
-                attempts += 1;
-                self.resolve_reply(message).await;
-            }
-        }
+        };
+        let rows = dms.len();
+        let mut response = dms.into_response();
+        fallback.mark("list_dms", &mut response, rows);
+        Ok(response)
     }
 
     /// Enumerate the candidate channel ids for an inbox scan.
@@ -892,6 +987,44 @@ impl DaemonApi {
     }
 }
 
+/// Reply targets read through this daemon's cache, policy and Discord client.
+struct ApiReplyTargets<'a>(&'a DaemonApi);
+
+#[async_trait::async_trait]
+impl ReplyTargets for ApiReplyTargets<'_> {
+    fn permitted(&self, channel_id: &str) -> bool {
+        matches!(self.0.cached_target_execution(channel_id), Ok(true))
+    }
+
+    fn cached(&self, channel_id: &str, message_id: &str) -> Option<MessageView> {
+        let row = self.0.store.get_message(message_id).ok().flatten()?;
+        (row.channel_id == channel_id)
+            .then(|| row.known_view())
+            .flatten()
+    }
+
+    async fn fetch(&self, channel_id: &str, message_id: &str) -> Result<MessageView, String> {
+        match DiscordMessageLookup::new(Arc::clone(&self.0.client))
+            .lookup(channel_id, message_id)
+            .await
+        {
+            Ok(found) => {
+                self.0.cache_message(&found.message);
+                Ok(MessageView::from(&found.message))
+            }
+            Err(error) => {
+                let status = match error.error_payload()["code"].as_str() {
+                    Some("bot_only") => "bot_only",
+                    Some("forbidden") => "forbidden",
+                    Some("message_not_observed" | "not_found") => "not_observed",
+                    _ => "unavailable",
+                };
+                Err(status.to_owned())
+            }
+        }
+    }
+}
+
 /// Rebuild a minimal `Message` from a normalized `MessageView` (used to run
 /// inbox classification over cached rows without re-fetching).
 fn message_from_view(view: MessageView) -> Message {
@@ -1082,77 +1215,95 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn recent_messages(&self, params: ChannelParams) -> Result<Value, RpcError> {
-        let mut messages = self
-            .fetch_messages(&params.channel_id, params.limit, None, None, None)
-            .await?;
-        self.resolve_replies_capped(&mut messages, 5).await;
-        let views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
-        Ok(json!({"channel_id": params.channel_id, "messages": views}))
+        let channel = &params.channel_id;
+        let live = self.fetch_messages(channel, params.limit, None, None, None);
+        let messages = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(messages) => messages,
+            LiveRead::Unavailable(fallback) => {
+                return self
+                    .cached_page_fallback(
+                        "recent_messages",
+                        channel,
+                        PageWindow::Newest,
+                        params.limit,
+                        fallback,
+                    )
+                    .await
+            }
+        };
+        let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        self.resolve_reply_previews(&mut views).await;
+        Ok(json!({"channel_id": channel, "messages": views, "source": "discord"}))
     }
 
     async fn messages_before(&self, params: BeforeParams) -> Result<Value, RpcError> {
-        let mut messages = self
-            .fetch_messages(
-                &params.channel_id,
-                params.limit,
-                Some(&params.before_message_id),
-                None,
-                None,
-            )
-            .await?;
-        self.resolve_replies_capped(&mut messages, 5).await;
-        let views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
-        Ok(json!({"channel_id": params.channel_id, "messages": views}))
+        let (channel, before) = (&params.channel_id, params.before_message_id.as_str());
+        let live = self.fetch_messages(channel, params.limit, Some(before), None, None);
+        let messages = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(messages) => messages,
+            LiveRead::Unavailable(fallback) => {
+                let window = PageWindow::Before(before);
+                return self
+                    .cached_page_fallback(
+                        "messages_before",
+                        channel,
+                        window,
+                        params.limit,
+                        fallback,
+                    )
+                    .await;
+            }
+        };
+        let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        self.resolve_reply_previews(&mut views).await;
+        Ok(json!({"channel_id": channel, "messages": views, "source": "discord"}))
     }
 
     async fn get_message(&self, params: MessageParams) -> Result<Value, RpcError> {
-        self.ensure_target_execution(&params.channel_id).await?;
-        let mut message = DiscordMessageLookup::new(Arc::clone(&self.client))
-            .lookup(&params.channel_id, &params.message_id)
-            .await
-            .map_err(lookup_error)?
-            .message;
-        self.resolve_reply(&mut message).await;
-        self.cache_message(&message);
-        let view = MessageView::from(&message);
-        Ok(json!({"message": view}))
+        let (channel, id) = (&params.channel_id, &params.message_id);
+        let mut view = match live_read(LIVE_READ_DEADLINE, self.lookup_message(channel, id)).await?
+        {
+            LiveRead::Fresh(view) => view,
+            LiveRead::Unavailable(fallback) => {
+                return self
+                    .cached_message_fallback("get_message", channel, id, None, fallback)
+                    .await
+            }
+        };
+        self.resolve_reply_previews(std::slice::from_mut(&mut view))
+            .await;
+        Ok(json!({"message": view, "source": "discord"}))
     }
 
     async fn message_context(&self, params: ContextParams) -> Result<Value, RpcError> {
-        self.ensure_target_execution(&params.channel_id).await?;
-        // The message itself, then the surrounding conversation.
-        let mut message = DiscordMessageLookup::new(Arc::clone(&self.client))
-            .lookup(&params.channel_id, &params.message_id)
-            .await
-            .map_err(lookup_error)?
-            .message;
-        self.resolve_reply(&mut message).await;
-        self.cache_message(&message);
-
-        let before = if params.before == 0 {
-            Vec::new()
-        } else {
-            self.fetch_messages(
-                &params.channel_id,
-                params.before,
-                Some(&params.message_id),
-                None,
-                None,
-            )
-            .await?
+        let (channel, id) = (&params.channel_id, &params.message_id);
+        let live = async {
+            let message = self.lookup_message(channel, id).await?;
+            let before = if params.before == 0 {
+                Vec::new()
+            } else {
+                self.fetch_messages(channel, params.before, Some(id), None, None)
+                    .await?
+            };
+            let after = if params.after == 0 {
+                Vec::new()
+            } else {
+                self.fetch_messages(channel, params.after, None, Some(id), None)
+                    .await?
+            };
+            Ok((message, before, after))
         };
-        let after = if params.after == 0 {
-            Vec::new()
-        } else {
-            self.fetch_messages(
-                &params.channel_id,
-                params.after,
-                None,
-                Some(&params.message_id),
-                None,
-            )
-            .await?
+        let (mut message, before, after) = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(parts) => parts,
+            LiveRead::Unavailable(fallback) => {
+                let context = Some((params.before, params.after));
+                return self
+                    .cached_message_fallback("message_context", channel, id, context, fallback)
+                    .await;
+            }
         };
+        self.resolve_reply_previews(std::slice::from_mut(&mut message))
+            .await;
 
         // Normalize to chronological order so that
         // `before ++ [message] ++ after` reads naturally.
@@ -1162,11 +1313,12 @@ impl ReaderApi for DaemonApi {
         after_views.sort_by_key(|m| snowflake_key(&m.id));
 
         Ok(json!({
-            "channel_id": params.channel_id,
-            "message_id": params.message_id,
+            "channel_id": channel,
+            "message_id": id,
             "before": before_views,
-            "message": MessageView::from(&message),
+            "message": message,
             "after": after_views,
+            "source": "discord",
         }))
     }
 
@@ -1305,34 +1457,42 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn list_dms(&self) -> Result<Value, RpcError> {
-        let value = self
-            .client
-            .execute(DiscordRequest::ListUserDmChannels)
-            .await
-            .map_err(api_error)?;
-        let channels: Vec<Channel> = serde_json::from_value(value)
-            .map_err(|e| RpcError::internal(format!("unexpected dm payload: {e}")))?;
-        let dms: Vec<_> = channels
-            .iter()
+        let live = async {
+            let value = self
+                .client
+                .execute(DiscordRequest::ListUserDmChannels)
+                .await
+                .map_err(api_error)?;
+            serde_json::from_value::<Vec<Channel>>(value)
+                .map_err(|e| RpcError::internal(format!("unexpected dm payload: {e}")))
+        };
+        let channels = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(channels) => channels,
+            LiveRead::Unavailable(fallback) => return self.cached_dms_fallback(fallback),
+        };
+        let channels: Vec<Channel> = channels
+            .into_iter()
             .filter(|c| c.kind == 1 || c.kind == 3)
-            .map(DmView::from)
             .collect();
-        Ok(json!({"dms": dms}))
+        let dms: Vec<DmView> = channels.iter().map(DmView::from).collect();
+        self.retain_dm_list(&channels, &dms).await;
+        Ok(json!({"dms": dms, "source": "discord"}))
     }
 
     async fn messages_after(&self, params: AfterParams) -> Result<Value, RpcError> {
         let limit = params.limit.clamp(1, 100);
-        let mut messages = self
-            .fetch_messages(
-                &params.channel_id,
-                limit,
-                None,
-                Some(&params.after_message_id),
-                None,
-            )
-            .await?;
+        let (channel, after) = (&params.channel_id, params.after_message_id.as_str());
+        let live = self.fetch_messages(channel, limit, None, Some(after), None);
+        let mut messages = match live_read(LIVE_READ_DEADLINE, live).await? {
+            LiveRead::Fresh(messages) => messages,
+            LiveRead::Unavailable(fallback) => {
+                let window = PageWindow::After(after);
+                return self
+                    .cached_page_fallback("messages_after", channel, window, limit, fallback)
+                    .await;
+            }
+        };
         // Discord returns `after` pages oldest-first; normalize to newest-first.
-        self.resolve_replies_capped(&mut messages, 5).await;
         messages.sort_by_key(|m| std::cmp::Reverse(snowflake_num(&m.id)));
         let next_after_message_id = messages
             .first()
@@ -1345,20 +1505,12 @@ impl ReaderApi for DaemonApi {
             .store
             .coverage(&params.channel_id)
             .map_err(store_error)?;
-        let gaps: Vec<Value> = ranges
-            .windows(2)
-            .map(|pair| {
-                json!({
-                    "after_message_id": pair[0].to_id, "before_message_id": pair[1].from_id
-                })
-            })
-            .collect();
-        let views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        let mut views: Vec<MessageView> = messages.iter().map(MessageView::from).collect();
+        self.resolve_reply_previews(&mut views).await;
         Ok(json!({"channel_id": params.channel_id, "messages": views,
             "next_after_message_id": next_after_message_id, "has_more": has_more,
             "covered_from": covered_from, "covered_to": covered_to,
-            "coverage": {"ranges": ranges, "has_gaps": !gaps.is_empty(), "gaps": gaps,
-                "complete": false}}))
+            "coverage": cached_reads::coverage_json(&ranges), "source": "discord"}))
     }
 
     async fn get_me(&self) -> Result<Value, RpcError> {
@@ -2243,6 +2395,9 @@ fn snowflake_key(id: &str) -> u64 {
 }
 
 #[cfg(test)]
+mod fallback_tests;
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn recent_mentions_requires_cached_identity_without_discord_requests() {
@@ -3064,12 +3219,12 @@ mod tests {
 
     /// Minimal HTTP/1.1 test server: records request lines and replays canned
     /// responses. Used to prove that only GET requests ever leave the client.
-    struct MockServer {
-        base: String,
-        requests: Arc<Mutex<Vec<String>>>,
+    pub(super) struct MockServer {
+        pub(super) base: String,
+        pub(super) requests: Arc<Mutex<Vec<String>>>,
     }
 
-    async fn spawn_mock(responses: VecDeque<(u16, String)>) -> MockServer {
+    pub(super) async fn spawn_mock(responses: VecDeque<(u16, String)>) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3114,7 +3269,7 @@ mod tests {
         MockServer { base, requests }
     }
 
-    fn api_for(base: &str) -> (DaemonApi, Arc<discord_store::Store>) {
+    pub(super) fn api_for(base: &str) -> (DaemonApi, Arc<discord_store::Store>) {
         let client = DiscordClient::with_options(
             Token::new(SECRET).unwrap(),
             TokenKind::User,
