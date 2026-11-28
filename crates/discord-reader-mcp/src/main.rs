@@ -15,8 +15,13 @@ use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde_json::json;
-use tracing::info;
-use tracing_subscriber::EnvFilter;
+use tracing::{info, Level};
+use tracing_subscriber::{
+    filter::{FilterExt, Targets},
+    layer::Filter,
+    registry::LookupSpan,
+    EnvFilter,
+};
 
 mod protocol;
 mod tools;
@@ -106,21 +111,43 @@ fn parse_args() -> anyhow::Result<Options> {
     })
 }
 
-/// `RUST_LOG` filter, except that `rmcp` never logs below `WARN`: its
-/// debug/info events carry tool arguments, results and client-supplied text.
-fn log_filter(rust_log: Option<&str>) -> EnvFilter {
-    let filter = rust_log
+/// Crates whose verbose output carries payloads: `rmcp` logs tool arguments,
+/// results and client-supplied text; the HTTP stack logs request headers.
+const PAYLOAD_LOG_CAPS: [(&str, Level); 4] = [
+    ("rmcp", Level::WARN),
+    ("hyper", Level::WARN),
+    ("hyper_util", Level::WARN),
+    ("h2", Level::WARN),
+];
+
+/// `RUST_LOG` filter (default `info`), capped by [`PAYLOAD_LOG_CAPS`].
+///
+/// The cap is a separate filter rather than extra `EnvFilter` directives, so
+/// no `RUST_LOG` directive (a more specific module path or a span filter)
+/// can re-enable those targets.
+fn log_filter<S>(rust_log: Option<&str>) -> impl Filter<S>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    let requested = rust_log
         .and_then(|value| EnvFilter::try_new(value).ok())
         .unwrap_or_else(|| EnvFilter::new("info"));
-    filter.add_directive("rmcp=warn".parse().expect("static directive"))
+    let cap = Targets::new()
+        .with_default(Level::TRACE)
+        .with_targets(PAYLOAD_LOG_CAPS);
+    requested.and(cap)
 }
 
 fn init_tracing() {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
     let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref());
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(std::io::stdout().is_terminal())
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(std::io::stdout().is_terminal())
+                .with_filter(filter),
+        )
         .init();
 }
 
@@ -297,8 +324,8 @@ mod tests {
     }
 
     #[test]
-    fn rmcp_payload_logs_stay_off_even_with_debug_rust_log() {
-        use tracing_subscriber::layer::SubscriberExt;
+    fn payload_and_header_logs_stay_off_even_with_trace_rust_log() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
         #[derive(Clone, Default)]
         struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Logs {
@@ -310,15 +337,25 @@ mod tests {
                 Ok(())
             }
         }
-        for rust_log in [None, Some("debug"), Some("rmcp=trace,debug")] {
+        for rust_log in [
+            None,
+            Some("debug"),
+            Some("rmcp=trace,debug"),
+            Some("rmcp::service=trace,hyper::proto=trace,h2::codec=trace,trace"),
+        ] {
             let logs = Logs::default();
             let writer = logs.clone();
-            let subscriber = tracing_subscriber::registry()
-                .with(log_filter(rust_log))
-                .with(tracing_subscriber::fmt::layer().with_writer(move || writer.clone()));
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(move || writer.clone())
+                    .with_filter(log_filter(rust_log)),
+            );
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(target: "rmcp::service", "SENTINEL payload");
                 tracing::debug!(target: "rmcp::service", "SENTINEL payload");
+                tracing::trace!(target: "hyper::proto::h1::role", "SENTINEL authorization");
+                tracing::trace!(target: "hyper_util::server", "SENTINEL headers");
+                tracing::debug!(target: "h2::codec", "SENTINEL frame");
                 tracing::warn!(target: "rmcp::service", "rmcp warning");
                 tracing::info!(target: "discord_reader_mcp", "own event");
             });

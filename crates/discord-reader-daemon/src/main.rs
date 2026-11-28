@@ -16,8 +16,13 @@ use anyhow::Context;
 use discord_api::{DiscordClient, Token, TokenKind};
 use discord_reader_daemon::{rpc, DaemonApi};
 use discord_store::Store;
-use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing::{info, warn, Level};
+use tracing_subscriber::{
+    filter::{FilterExt, Targets},
+    layer::Filter,
+    registry::LookupSpan,
+    EnvFilter,
+};
 
 const DEFAULT_SOCKET: &str = "/run/discord-reader/reader.sock";
 const DEFAULT_DATABASE: &str = "/data/discord.sqlite3";
@@ -132,12 +137,45 @@ fn load_credential() -> anyhow::Result<(String, &'static str)> {
     )
 }
 
+/// Transport crates whose debug/trace output can carry Gateway frames (the
+/// Identify payload holds the token), request headers or response bodies.
+const TRANSPORT_LOG_CAPS: [(&str, Level); 6] = [
+    ("tungstenite", Level::WARN),
+    ("tokio_tungstenite", Level::WARN),
+    ("hyper", Level::WARN),
+    ("hyper_util", Level::WARN),
+    ("h2", Level::WARN),
+    ("reqwest", Level::WARN),
+];
+
+/// `RUST_LOG` filter (default `info`), capped by [`TRANSPORT_LOG_CAPS`].
+///
+/// The cap is a separate filter rather than extra `EnvFilter` directives, so
+/// no `RUST_LOG` directive (a more specific module path or a span filter)
+/// can re-enable those targets.
+fn log_filter<S>(rust_log: Option<&str>) -> impl Filter<S>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    let requested = rust_log
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let cap = Targets::new()
+        .with_default(Level::TRACE)
+        .with_targets(TRANSPORT_LOG_CAPS);
+    requested.and(cap)
+}
+
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(std::io::stdout().is_terminal())
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref());
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(std::io::stdout().is_terminal())
+                .with_filter(filter),
+        )
         .init();
 }
 
@@ -334,6 +372,92 @@ async fn wait_for_shutdown() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Logs {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The only test in this binary that installs a global subscriber: the
+    /// `log` bridge (used by tungstenite) can be installed once per process.
+    #[tokio::test]
+    async fn gateway_frames_never_reach_logs_even_with_trace_rust_log() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            tungstenite::protocol::Role, tungstenite::Message, WebSocketStream,
+        };
+        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+
+        const FAKE_TOKEN: &str = "FAKE-TOKEN-must-not-appear-0123456789";
+        let variants = [
+            "trace",
+            "tungstenite=trace,tokio_tungstenite=trace",
+            "tungstenite::protocol=trace,tungstenite::protocol::frame=trace,trace",
+            "hyper=trace,h2=trace,reqwest=trace,hyper_util=trace",
+        ];
+        let capped: Vec<Logs> = variants.iter().map(|_| Logs::default()).collect();
+        let control = Logs::default();
+        let mut layers = Vec::new();
+        for (variant, logs) in variants.iter().zip(&capped) {
+            let writer = logs.clone();
+            layers.push(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(move || writer.clone())
+                    .with_filter(log_filter(Some(variant)))
+                    .boxed(),
+            );
+        }
+        let writer = control.clone();
+        layers.push(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_filter(EnvFilter::new("trace"))
+                .boxed(),
+        );
+        tracing_subscriber::registry()
+            .with(layers)
+            .try_init()
+            .unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let identify = format!(r#"{{"op":2,"d":{{"token":"{FAKE_TOKEN}"}}}}"#);
+        client.send(Message::Text(identify.into())).await.unwrap();
+        server.next().await.unwrap().unwrap();
+        for target_event in ["hyper", "h2", "reqwest", "hyper_util::client"] {
+            tracing::trace!(target: "discord_reader_daemon", target_event, "own trace event");
+        }
+        tracing::trace!(target: "hyper::proto::h1", "authorization: {FAKE_TOKEN}");
+        tracing::trace!(target: "h2::frame", "authorization: {FAKE_TOKEN}");
+        tracing::trace!(target: "reqwest::connect", "authorization: {FAKE_TOKEN}");
+
+        assert!(
+            control.text().contains(FAKE_TOKEN),
+            "control layer must observe the leak this test guards against"
+        );
+        for (variant, logs) in variants.iter().zip(&capped) {
+            let text = logs.text();
+            assert!(!text.contains(FAKE_TOKEN), "{variant}: {text}");
+            if variant.split(',').any(|directive| directive == "trace") {
+                assert!(text.contains("own trace event"), "{variant}: {text}");
+            }
+        }
+    }
 
     #[test]
     fn args_are_parsed() {

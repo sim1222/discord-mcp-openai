@@ -214,13 +214,18 @@ impl DiscordClient {
         &self.metrics
     }
 
-    /// Value of the `Authorization` header. Kept private so the credential
-    /// cannot escape through accidental formatting.
-    fn authorization(&self) -> String {
-        match self.token_kind {
+    /// Value of the `Authorization` header, marked sensitive so HTTP layers
+    /// redact it from their own debug/trace output. Kept private so the
+    /// credential cannot escape through accidental formatting.
+    fn authorization_header(&self) -> Result<reqwest::header::HeaderValue, DiscordError> {
+        let raw = match self.token_kind {
             TokenKind::User => self.token.expose().to_string(),
             TokenKind::Bot => format!("Bot {}", self.token.expose()),
-        }
+        };
+        let mut value = reqwest::header::HeaderValue::from_str(&raw)
+            .map_err(|_| DiscordError::MalformedToken)?;
+        value.set_sensitive(true);
+        Ok(value)
     }
 
     /// Maximum HTTP attempts for one logical request, including rate-limit retries.
@@ -323,7 +328,7 @@ impl DiscordClient {
                 .http
                 .get(&url)
                 .query(&query)
-                .header(reqwest::header::AUTHORIZATION, self.authorization())
+                .header(reqwest::header::AUTHORIZATION, self.authorization_header()?)
                 .send()
                 .await
                 .map_err(transport_error)?;
@@ -576,6 +581,22 @@ mod tests {
             DiscordClient::with_options(token, TokenKind::User, API_BASE.to_string(), 4).unwrap();
         let debug = format!("{client:?}");
         assert!(!debug.contains(SECRET), "Debug output leaked the token");
+    }
+
+    #[test]
+    fn authorization_header_is_marked_sensitive() {
+        for kind in [TokenKind::User, TokenKind::Bot] {
+            let client = DiscordClient::with_options(
+                Token::new(SECRET).unwrap(),
+                kind,
+                API_BASE.to_string(),
+                4,
+            )
+            .unwrap();
+            let header = client.authorization_header().unwrap();
+            assert!(header.is_sensitive());
+            assert!(!format!("{header:?}").contains(SECRET));
+        }
     }
 
     #[test]
