@@ -12,7 +12,8 @@ impl DiscordReaderTools {
     /// Returns JSON: `{"me": {"id", "username", "global_name", "bot",
     /// "discriminator", "avatar"}}`. Use the `id` to interpret `mentions`,
     /// `matched_by` and `author.id` fields instead of inferring identity from
-    /// DM authors.
+    /// DM authors. Discord is asked once per daemon process; later calls
+    /// answer from memory.
     #[tool(name = "get_me")]
     pub async fn get_me(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("get_me", json!({})).await
@@ -40,6 +41,11 @@ impl DiscordReaderTools {
     /// switch: when `"disabled"`, `get_read_state` never opens a Gateway
     /// session and answers refresh requests from retained observations with
     /// `refresh_skipped`.
+    /// `traffic_policy` is the operator's limit on traffic the daemon starts
+    /// by itself: `thread_discovery` ("off" or "on", DISCORD_THREAD_DISCOVERY)
+    /// and `inventory_refresh_interval_seconds`
+    /// (DISCORD_INVENTORY_REFRESH_INTERVAL), the time inventory answers from
+    /// the cache before Discord is asked again.
     #[tool(name = "get_capabilities")]
     pub async fn get_capabilities(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("get_capabilities", json!({})).await

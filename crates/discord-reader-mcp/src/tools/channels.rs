@@ -48,6 +48,12 @@ impl DiscordReaderTools {
     /// Returns JSON: `{"dms": [{"channel_id", "kind", "name", "participants":
     /// [{"id", "name"}], "last_message_id"}]}`. `kind` is 1 for a 1:1 DM and 3
     /// for a group DM. Use `channel_id` with `recent_messages` to read one.
+    /// While the last DM list read from Discord is younger than the inventory
+    /// refresh interval (default 24h), the answer comes from the cache with
+    /// `source: "cache"` and sends no Discord request; `last_message_id` then
+    /// also reflects newer activity seen since. A DM channel opened since may be
+    /// missing until the list is read again; a later Gateway observation that
+    /// knows it sends the call to Discord.
     #[tool(name = "list_dms")]
     pub async fn list_dms(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("list_dms", json!({})).await

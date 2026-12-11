@@ -514,6 +514,51 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_advertise_the_traffic_policy() {
+        let tools = DiscordReaderTools::tool_router().list_all();
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("tool {name} must exist"))
+                .clone()
+        };
+        let sync = tool("start_account_sync");
+        let description = sync.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("DISCORD_THREAD_DISCOVERY=on"),
+            "{description}"
+        );
+        let properties = &sync.input_schema["properties"];
+        let max_targets = properties["max_targets"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(max_targets.contains("default 10"), "{max_targets}");
+        assert!(max_targets.contains("budgets.clamped"), "{max_targets}");
+        let discovery = properties["max_discovery_http_requests"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            discovery.contains("inventory_refresh_in_progress"),
+            "{discovery}"
+        );
+        let refresh = properties["refresh_inventory"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(refresh.contains("inventory_refresh_skipped"), "{refresh}");
+        let capabilities = tool("get_capabilities");
+        let description = capabilities.description.as_deref().unwrap_or_default();
+        assert!(description.contains("traffic_policy"), "{description}");
+        for name in ["list_dms", "get_member"] {
+            let description = tool(name).description.unwrap_or_default();
+            assert!(
+                description.contains("source: \"cache\""),
+                "{name}: {description}"
+            );
+        }
+    }
+
+    #[test]
     fn current_start_sync_discovery_advertises_refetch_arguments() {
         let tool = DiscordReaderTools::tool_router()
             .list_all()

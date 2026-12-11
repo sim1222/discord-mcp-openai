@@ -36,6 +36,10 @@ pub struct AccountTarget {
     pub history_status: String,
     pub next_direction: String,
     pub last_error: Option<Value>,
+    /// The channel's last message id known when the schedule was built; set
+    /// only on scheduled targets.
+    #[serde(skip)]
+    pub known_activity_id: Option<String>,
 }
 
 /// Retrieval progress committed only after saving every message in a page.
@@ -48,6 +52,11 @@ pub struct TargetCheckpoint {
     pub next_direction: String,
     /// Inclusive interval established by a nonempty successful request and its cursor.
     pub page_interval: Option<(String, String)>,
+    /// Known activity this page proves was looked for: the target's
+    /// [`AccountTarget::known_activity_id`] when the page reached the newest
+    /// message. Activity at or below it no longer counts as unseen, even when
+    /// the message it names no longer exists.
+    pub activity_checked_through: Option<String>,
 }
 
 /// Durable progress and cancellation for a bounded synchronization job.
@@ -263,7 +272,60 @@ fn target(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountTarget> {
         history_status: row.get(13)?,
         last_error: row.get::<_, Option<String>>(14)?.map(decode).transpose()?,
         next_direction: row.get(15)?,
+        known_activity_id: None,
     })
+}
+
+/// Keep the activity a page looked for above the target's held cursor; an
+/// entry the held cursor has passed is dropped, so the map stays small.
+fn settle_checked_activity(
+    conn: &rusqlite::Connection,
+    user: &str,
+    channel: &str,
+    checkpoint: &TargetCheckpoint,
+) -> Result<(), StoreError> {
+    let id = |value: Option<&str>| value.and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+    let held = id(checkpoint.increment_after.as_deref());
+    let through = id(checkpoint.activity_checked_through.as_deref());
+    let retained: Option<String> = conn
+        .query_row(
+            "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key=?2",
+            params![user, CHECKED_ACTIVITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Unreadable checks are rebuilt: losing them only lets known activity look unseen again.
+    let rebuilt = || {
+        tracing::warn!("retained activity checks were unreadable and are rebuilt");
+        serde_json::Map::new()
+    };
+    let mut checked = match retained {
+        Some(encoded) => match serde_json::from_str::<Value>(&encoded) {
+            Ok(Value::Object(mut state)) => match state.remove("checked") {
+                Some(Value::Object(checked)) => checked,
+                _ => rebuilt(),
+            },
+            _ => rebuilt(),
+        },
+        None if through > held => serde_json::Map::new(),
+        None => return Ok(()),
+    };
+    let previous = id(checked.get(channel).and_then(Value::as_str));
+    let settled = previous.max(through);
+    let entry = (settled > held).then(|| settled.to_string());
+    if entry.as_deref() == checked.get(channel).and_then(Value::as_str) {
+        return Ok(());
+    }
+    match entry {
+        Some(entry) => checked.insert(channel.to_owned(), Value::String(entry)),
+        None => checked.remove(channel),
+    };
+    let state = serde_json::json!({ "checked": checked });
+    conn.execute(
+        "INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,scope_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at",
+        params![user, CHECKED_ACTIVITY_KEY, state.to_string(), checkpoint.checked_at],
+    )?;
+    Ok(())
 }
 
 /// Due account targets drawn alternately from a priority lane and a fair lane.
@@ -274,16 +336,21 @@ fn target(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountTarget> {
 #[derive(Debug)]
 pub struct AccountSchedule {
     slots: Vec<Option<AccountTarget>>,
-    priority: std::ops::Range<usize>,
+    priority: std::vec::IntoIter<usize>,
     fair: std::vec::IntoIter<usize>,
     priority_turn: bool,
 }
 
 impl AccountSchedule {
-    fn new(priority: Vec<AccountTarget>, fair: Vec<usize>, priority_first: bool) -> Self {
+    fn new(
+        targets: Vec<AccountTarget>,
+        priority: Vec<usize>,
+        fair: Vec<usize>,
+        priority_first: bool,
+    ) -> Self {
         Self {
-            priority: 0..priority.len(),
-            slots: priority.into_iter().map(Some).collect(),
+            slots: targets.into_iter().map(Some).collect(),
+            priority: priority.into_iter(),
             fair: fair.into_iter(),
             priority_turn: priority_first,
         }
@@ -302,12 +369,14 @@ impl AccountSchedule {
     /// Next undrawn target from the lane whose turn it is; the turn stays put.
     pub fn next_in_turn(&mut self) -> Option<AccountTarget> {
         let slots = &mut self.slots;
-        // Both lanes order every target, so the current lane holds every undrawn one.
         if self.priority_turn {
-            self.priority.find_map(|index| slots[index].take())
-        } else {
-            self.fair.find_map(|index| slots[index].take())
+            if let Some(target) = self.priority.find_map(|index| slots[index].take()) {
+                return Some(target);
+            }
         }
+        // The fair lane orders every target; once the priority lane, which leaves
+        // some to the fair lane, has none left, its turns draw from the fair lane.
+        self.fair.find_map(|index| slots[index].take())
     }
 
     /// Give the next draw to the other lane.
@@ -319,8 +388,8 @@ impl AccountSchedule {
 /// One order for both lanes, for callers that already hold a schedule order.
 impl From<Vec<AccountTarget>> for AccountSchedule {
     fn from(targets: Vec<AccountTarget>) -> Self {
-        let fair = (0..targets.len()).collect();
-        Self::new(targets, fair, true)
+        let order: Vec<usize> = (0..targets.len()).collect();
+        Self::new(targets, order.clone(), order, true)
     }
 }
 
@@ -334,8 +403,80 @@ impl Iterator for AccountSchedule {
     }
 }
 
+/// Where a due target stands in the priority lane; see [`Store::due_account_schedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityStanding {
+    /// A direct message with unseen activity, or activity within the window.
+    Dm,
+    /// Another target with unseen activity.
+    Unseen,
+    /// Any other target, most recently active first.
+    Rest,
+    /// Attempted within the last 15 minutes: after every other target.
+    Recent,
+    /// A direct message without activity within the window: fair lane only.
+    FairOnly,
+}
+
+impl PriorityStanding {
+    fn from_code(code: i64) -> Self {
+        match code {
+            0 => Self::Dm,
+            1 => Self::Unseen,
+            2 => Self::Rest,
+            3 => Self::Recent,
+            _ => Self::FairOnly,
+        }
+    }
+}
+
+/// One due target as the ranking query places it.
+struct RankedTarget {
+    target: AccountTarget,
+    fair_rank: i64,
+    standing: PriorityStanding,
+}
+
+/// The priority lane over `ranked`, which is in priority order within each
+/// standing: direct messages and other unseen activity take turns, so direct
+/// messages hold at most half of any prefix, rounded up, while other unseen
+/// activity waits. Whichever runs out first leaves its turns to the other;
+/// the rest and then recent attempts follow. Fair-only targets are left out.
+fn priority_order(ranked: &[RankedTarget]) -> Vec<usize> {
+    let of = |standing: PriorityStanding| {
+        ranked
+            .iter()
+            .enumerate()
+            .filter(move |(_, item)| item.standing == standing)
+            .map(|(index, _)| index)
+    };
+    let (mut dms, mut unseen) = (of(PriorityStanding::Dm), of(PriorityStanding::Unseen));
+    let mut order = Vec::with_capacity(ranked.len());
+    loop {
+        let pair = [dms.next(), unseen.next()];
+        if pair.iter().all(Option::is_none) {
+            break;
+        }
+        order.extend(pair.into_iter().flatten());
+    }
+    order.extend(of(PriorityStanding::Rest));
+    order.extend(of(PriorityStanding::Recent));
+    order
+}
+
 const TARGET_COLUMN_COUNT: usize = 16;
 const TARGET_COLUMNS: &str = "account_user_id,channel_id,guild_id,parent_id,kind,generation,first_discovered_at,last_seen_at,last_attempt_at,last_checked_at,next_check_at,backfill_before,increment_after,history_status,last_error_json,next_direction";
+
+/// Retained per-account key of [`CHECKED_ACTIVITY`] in the generic
+/// account-scoped JSON store; it never collides with inventory scopes.
+const CHECKED_ACTIVITY_KEY: &str = "activity-checked-v1";
+
+/// `checked(channel_id,through)`: per target, the known activity a page that
+/// reached the newest message has already looked for; `?1` binds the account.
+const CHECKED_ACTIVITY: &str = "checked(channel_id,through) AS (
+    SELECT j.key,CAST(j.value AS INTEGER) FROM account_discovery_checkpoints d,
+        json_each(CASE WHEN json_valid(d.state_json) THEN d.state_json ELSE '{}' END,'$.checked') j
+    WHERE d.account_user_id=?1 AND d.scope_key='activity-checked-v1')";
 
 const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
     SELECT t.channel_id,t.channel_id,COALESCE(t.guild_id,c.guild_id),COALESCE(t.parent_id,c.parent_id) FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id WHERE t.account_user_id=?1
@@ -413,11 +554,14 @@ impl Store {
         user: &str,
     ) -> Result<Vec<String>, StoreError> {
         let conn = self.reader()?;
+        // The retained activity checks hold no blocks, and may be rebuilt when corrupt.
         let mut stmt = conn.prepare(
-            "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1",
+            "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key!=?2",
         )?;
         let mut blocked = std::collections::BTreeSet::new();
-        for encoded in stmt.query_map([user], |row| row.get::<_, String>(0))? {
+        for encoded in stmt.query_map(params![user, CHECKED_ACTIVITY_KEY], |row| {
+            row.get::<_, String>(0)
+        })? {
             let state: Value = serde_json::from_str(&encoded?)
                 .map_err(|_| StoreError::Data("invalid retained discovery checkpoint".into()))?;
             let state = state.as_object().ok_or_else(|| {
@@ -720,18 +864,31 @@ impl Store {
         &self,
         user: &str,
         at: &str,
+        dm_active_window: std::time::Duration,
         limit: u32,
     ) -> Result<Vec<AccountTarget>, StoreError> {
         Ok(self
-            .due_account_schedule(user, at, |_| true)?
+            .due_account_schedule(user, at, dm_active_window, |_| true)?
             .take(limit as usize)
             .collect())
     }
 
     /// Due targets accepted by `include`, scheduled from two alternating lanes.
     ///
-    /// * Priority lane: direct messages first, then the most recently active targets.
-    ///   Targets attempted within the last 15 minutes yield to all others.
+    /// * Priority lane: direct messages and targets with unseen activity take
+    ///   turns, so direct messages hold at most half of the lane's leading turns,
+    ///   rounded up, while unseen activity elsewhere waits; whichever runs out
+    ///   leaves its turns to the other. Then the most recently active targets.
+    ///   - Unseen activity: a target already read whose known last message is
+    ///     newer than both the newest message held and the activity a page
+    ///     reaching the newest message looked for. Targets never read are left to
+    ///     the fair lane's never-attempted-first order rather than counted as unseen.
+    ///   - Direct messages: unseen ones lead, then those whose newest held message
+    ///     (known last message, if none is held yet) is within `dm_active_window`
+    ///     of `at`, by oldest attempt, because their known activity may not change
+    ///     between inventory listings. Other direct messages get no priority turn
+    ///     and wait for the fair lane.
+    ///   - Targets attempted within the last 15 minutes yield to all others.
     /// * Fair lane: never-attempted targets first, then the oldest attempts.
     ///
     /// The leading lane flips with every recorded attempt, so even one-target rounds
@@ -742,35 +899,79 @@ impl Store {
         &self,
         user: &str,
         at: &str,
+        dm_active_window: std::time::Duration,
         include: impl Fn(&AccountTarget) -> bool,
     ) -> Result<AccountSchedule, StoreError> {
-        let (attempts, ranked) = self.ranked_due_account_targets(user, at)?;
-        let (priority, fair_ranks): (Vec<_>, Vec<_>) = ranked
+        let (attempts, ranked) = self.ranked_due_account_targets(user, at, dm_active_window)?;
+        let ranked: Vec<_> = ranked
             .into_iter()
-            .filter(|(target, _)| include(target))
-            .unzip();
-        let mut fair: Vec<usize> = (0..priority.len()).collect();
-        fair.sort_by_key(|&index| fair_ranks[index]);
-        Ok(AccountSchedule::new(priority, fair, attempts % 2 == 0))
+            .filter(|item| include(&item.target))
+            .collect();
+        let priority = priority_order(&ranked);
+        let mut fair: Vec<usize> = (0..ranked.len()).collect();
+        fair.sort_by_key(|&index| ranked[index].fair_rank);
+        let targets = ranked.into_iter().map(|item| item.target).collect();
+        Ok(AccountSchedule::new(
+            targets,
+            priority,
+            fair,
+            attempts % 2 == 0,
+        ))
     }
 
-    /// The account's attempt counter and its due targets in priority order, each with
-    /// its fair-lane rank.
+    /// The account's attempt counter and its due targets, in priority order within
+    /// each priority standing, each with its fair-lane rank.
     fn ranked_due_account_targets(
         &self,
         user: &str,
         at: &str,
-    ) -> Result<(i64, Vec<(AccountTarget, i64)>), StoreError> {
+        dm_active_window: std::time::Duration,
+    ) -> Result<(i64, Vec<RankedTarget>), StoreError> {
         let conn = self.reader()?;
         let attempts: i64 = conn.query_row(
             "SELECT COALESCE(MAX(attempt_sequence),0) FROM account_targets WHERE account_user_id=?1",
             params![user],
             |row| row.get(0),
         )?;
-        let mut stmt=conn.prepare(&format!("{WITHHELD_ACCOUNT_TARGETS} SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id) FROM account_targets WHERE account_user_id=?1 AND history_status!='blocked' AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=account_targets.channel_id) AND (next_check_at IS NULL OR next_check_at<=?2) ORDER BY COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0),kind NOT IN (1,3),(SELECT CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER) FROM (SELECT 1) LEFT JOIN channels c ON c.id=account_targets.channel_id LEFT JOIN channel_sync s ON s.channel_id=account_targets.channel_id) DESC NULLS LAST,last_attempt_at IS NOT NULL,attempt_sequence,channel_id"))?;
+        let window = i64::try_from(dm_active_window.as_secs()).unwrap_or(i64::MAX);
+        // A snowflake's top bits are milliseconds since the Discord epoch (2015). A
+        // direct message's activity is its newest held message, or its known one if
+        // none is held yet.
+        let mut stmt = conn.prepare(&format!(
+            "{WITHHELD_ACCOUNT_TARGETS}, {CHECKED_ACTIVITY}, due AS (
+                SELECT t.*,COALESCE(c.last_message_id,s.last_message_id) AS known_id,
+                    COALESCE(CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER),0) AS known,
+                    MAX(COALESCE(CAST(t.increment_after AS INTEGER),0),COALESCE(CAST(s.last_synced_message_id AS INTEGER),0)) AS held,
+                    COALESCE(k.through,0) AS checked_through
+                FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id
+                LEFT JOIN channel_sync s ON s.channel_id=t.channel_id
+                LEFT JOIN checked k ON k.channel_id=t.channel_id
+                WHERE t.account_user_id=?1 AND t.history_status!='blocked'
+                    AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=t.channel_id)
+                    AND (t.next_check_at IS NULL OR t.next_check_at<=?2)),
+             classified AS (SELECT *,held>0 AND known>MAX(held,checked_through) AS unseen,
+                    kind IN (1,3) AS dm,
+                    COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0) AS recent,
+                    COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active
+                FROM (SELECT *,CASE WHEN held>0 THEN held ELSE known END AS activity FROM due))
+             SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id),known_id,
+                CASE WHEN dm AND NOT (unseen OR active) THEN 4 WHEN recent THEN 3 WHEN dm THEN 0 WHEN unseen THEN 1 ELSE 2 END
+             FROM classified
+             ORDER BY recent,NOT dm,unseen DESC,
+                CASE WHEN dm AND NOT unseen THEN last_attempt_at IS NOT NULL END,
+                CASE WHEN dm AND NOT unseen THEN attempt_sequence END,
+                known_id IS NULL,known DESC,
+                last_attempt_at IS NOT NULL,attempt_sequence,channel_id"
+        ))?;
         let ranked = stmt
-            .query_map(params![user, at], |row| {
-                Ok((target(row)?, row.get::<_, i64>(TARGET_COLUMN_COUNT)?))
+            .query_map(params![user, at, window], |row| {
+                let mut target = target(row)?;
+                target.known_activity_id = row.get(TARGET_COLUMN_COUNT + 1)?;
+                Ok(RankedTarget {
+                    target,
+                    fair_rank: row.get(TARGET_COLUMN_COUNT)?,
+                    standing: PriorityStanding::from_code(row.get(TARGET_COLUMN_COUNT + 2)?),
+                })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok((attempts, ranked))
@@ -854,6 +1055,7 @@ impl Store {
         if changed != 1 {
             return Err(StoreError::Data("account page target missing".into()));
         }
+        settle_checked_activity(&tx, user, channel, checkpoint)?;
         tx.execute("UPDATE account_gaps SET resolved_at=?3 WHERE account_user_id=?1 AND channel_id=?2 AND resolved_at IS NULL AND layer!='orchestration_approval' AND status!='excluded'", params![user,channel,checkpoint.checked_at])?;
         tx.commit()?;
         Ok(())
@@ -1223,7 +1425,7 @@ mod tests {
             })
             .unwrap();
         assert!(store
-            .due_account_targets("7", "2026-01-03", 10)
+            .due_account_targets("7", "2026-01-03", DM_ACTIVE_WINDOW, 10)
             .unwrap()
             .is_empty());
         assert_eq!(
@@ -1288,7 +1490,7 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert!(store
-            .due_account_targets("me", "2026-01-03", 10)
+            .due_account_targets("me", "2026-01-03", DM_ACTIVE_WINDOW, 10)
             .unwrap()
             .is_empty());
         assert_eq!(
@@ -1385,6 +1587,7 @@ mod tests {
             history_status: "history_access_unknown".into(),
             next_direction: "incremental".into(),
             page_interval: None,
+            activity_checked_through: None,
         };
         store
             .save_account_page("me", "1", &[], &checkpoint)
@@ -1457,6 +1660,7 @@ mod tests {
             history_status: "history_access_unknown".into(),
             next_direction: "incremental".into(),
             page_interval: None,
+            activity_checked_through: None,
         };
         store
             .save_account_page("me", "1", &[], &checkpoint)
@@ -1498,7 +1702,10 @@ mod tests {
             .record_account_attempt("me", "1", "2026-01-02")
             .unwrap();
         assert_eq!(
-            store.due_account_targets("me", "2026-01-03", 1).unwrap()[0].channel_id,
+            store
+                .due_account_targets("me", "2026-01-03", DM_ACTIVE_WINDOW, 1)
+                .unwrap()[0]
+                .channel_id,
             "2"
         );
         store
@@ -1514,7 +1721,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .due_account_targets("me", "2026-01-05", 10)
+                .due_account_targets("me", "2026-01-05", DM_ACTIVE_WINDOW, 10)
                 .unwrap()
                 .len(),
             1
@@ -1536,7 +1743,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            store.due_account_targets("me", "2026-01-03", 1).unwrap()[0].channel_id,
+            store
+                .due_account_targets("me", "2026-01-03", DM_ACTIVE_WINDOW, 1)
+                .unwrap()[0]
+                .channel_id,
             "2"
         );
     }
@@ -1559,7 +1769,7 @@ mod tests {
             Some("2026-01-01T00:20:00Z")
         );
         assert!(store
-            .due_account_targets("me", "2026-01-01T00:19:00Z", 10)
+            .due_account_targets("me", "2026-01-01T00:19:00Z", DM_ACTIVE_WINDOW, 10)
             .unwrap()
             .is_empty());
     }
@@ -1581,6 +1791,7 @@ mod tests {
             history_status: "partial".into(),
             next_direction: "backfill".into(),
             page_interval: None,
+            activity_checked_through: None,
         };
         let message = |id: &str| {
             serde_json::from_value(serde_json::json!({"id":id,"channel_id":"1","timestamp":"2026-01-01T00:00:00Z","content":"test"})).unwrap()
@@ -1674,6 +1885,7 @@ mod tests {
             history_status: "partial".into(),
             next_direction: "backfill".into(),
             page_interval: None,
+            activity_checked_through: None,
         };
         assert!(store
             .save_account_page("me", "1", &[message], &checkpoint)
@@ -1708,6 +1920,7 @@ mod tests {
                         history_status: "partial".into(),
                         next_direction: "incremental".into(),
                         page_interval: None,
+                        activity_checked_through: None,
                     },
                 )
                 .unwrap();
@@ -1933,6 +2146,19 @@ mod tests {
         assert!(unscoped.truncated);
     }
 
+    /// Mark `channel` read through `message`.
+    fn hold_through(store: &Store, channel: &str, message: &str) {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE account_targets SET increment_after=?2 WHERE channel_id=?1",
+                params![channel, message],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn due_targets_prefer_direct_messages_then_recent_activity() {
         let store = Store::open_in_memory().unwrap();
@@ -1956,7 +2182,7 @@ mod tests {
             .record_account_attempt("me", "1", "2026-01-02")
             .unwrap();
         let due: Vec<_> = store
-            .due_account_targets("me", "2026-01-03", 10)
+            .due_account_targets("me", "2026-01-03", ANY_TIME, 10)
             .unwrap()
             .into_iter()
             .map(|target| target.channel_id)
@@ -1967,7 +2193,7 @@ mod tests {
             .record_account_attempt("me", "4", "2026-01-03T00:00:00Z")
             .unwrap();
         let rotated = store
-            .due_account_targets("me", "2026-01-03T00:05:00Z", 10)
+            .due_account_targets("me", "2026-01-03T00:05:00Z", ANY_TIME, 10)
             .unwrap();
         assert_eq!(rotated.last().unwrap().channel_id, "4");
         assert_eq!(rotated[0].channel_id, "3");
@@ -1999,12 +2225,468 @@ mod tests {
                 round * 20 / 60 + 1,
                 round * 20 % 60
             );
-            let due = store.due_account_targets("me", &at, 1).unwrap();
+            let due = store.due_account_targets("me", &at, ANY_TIME, 1).unwrap();
             let channel = due[0].channel_id.clone();
             store.record_account_attempt("me", &channel, &at).unwrap();
             picked.push(channel);
         }
         assert_eq!(picked, vec!["10", "20", "10", "30", "10", "40"]);
+    }
+
+    /// Wide enough that every direct message with a held message counts as active.
+    const ANY_TIME: std::time::Duration = std::time::Duration::from_secs(20 * 365 * 24 * 60 * 60);
+
+    /// The priority lane at `at`: channel ids with their known activity.
+    fn priority_lane(
+        store: &Store,
+        at: &str,
+        dm_active_window: std::time::Duration,
+    ) -> Vec<(String, Option<String>)> {
+        let (_, ranked) = store
+            .ranked_due_account_targets("me", at, dm_active_window)
+            .unwrap();
+        priority_order(&ranked)
+            .into_iter()
+            .map(|index| {
+                let target = &ranked[index].target;
+                (target.channel_id.clone(), target.known_activity_id.clone())
+            })
+            .collect()
+    }
+
+    fn priority_ids(store: &Store, at: &str, dm_active_window: std::time::Duration) -> Vec<String> {
+        priority_lane(store, at, dm_active_window)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn priority_lane_alternates_dms_with_unseen_activity_of_channels_already_read() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let targets = [
+            listed("10", None, 1, Some("900")),
+            listed("11", None, 1, Some("950")),
+            listed("20", Some("42"), 0, Some("800")),
+            listed("30", Some("42"), 0, Some("500")),
+            listed("40", Some("42"), 0, Some("300")),
+            listed("50", Some("42"), 0, Some("700")),
+            listed("60", Some("42"), 0, None),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01T00:00:00Z")
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            // Held: the DM 10 and 20 up to their newest activity, the DM 11 and 30
+            // only up to 100, and 50 through another sync path. 40 was never read.
+            for (channel, held) in [("10", "900"), ("11", "100"), ("20", "800"), ("30", "100")] {
+                conn.execute(
+                    "UPDATE account_targets SET increment_after=?2 WHERE channel_id=?1",
+                    params![channel, held],
+                )
+                .unwrap();
+            }
+            conn.execute("INSERT INTO channel_sync(channel_id,last_synced_message_id) VALUES('50','700') ON CONFLICT(channel_id) DO UPDATE SET last_synced_message_id='700'", []).unwrap();
+        }
+        let lane = priority_lane(&store, "2026-01-02T00:00:00Z", ANY_TIME);
+        let expected = [
+            ("11", Some("950")),
+            ("30", Some("500")),
+            ("10", Some("900")),
+            ("20", Some("800")),
+            ("50", Some("700")),
+            ("40", Some("300")),
+            ("60", None),
+        ];
+        assert_eq!(
+            lane,
+            expected
+                .map(|(id, known)| (id.to_owned(), known.map(str::to_owned)))
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn dms_without_unseen_activity_take_turns_in_the_priority_lane() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        // All held through their known activity, so none looks unseen; without
+        // a Gateway their known activity does not change between inventories.
+        let targets = [
+            listed("10", None, 1, Some("900")),
+            listed("20", None, 1, Some("800")),
+            listed("30", None, 1, Some("700")),
+            listed("40", None, 1, Some("600")),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01T00:00:00Z")
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (channel, held) in [("10", "900"), ("20", "800"), ("30", "700"), ("40", "500")] {
+                conn.execute(
+                    "UPDATE account_targets SET increment_after=?2 WHERE channel_id=?1",
+                    params![channel, held],
+                )
+                .unwrap();
+            }
+        }
+        for channel in ["20", "10"] {
+            store
+                .record_account_attempt("me", channel, "2026-01-01T00:00:00Z")
+                .unwrap();
+        }
+        // The unseen DM, then the rest by turn: never attempted, then oldest attempt.
+        assert_eq!(
+            priority_ids(&store, "2026-01-02T00:00:00Z", ANY_TIME),
+            ["40", "30", "20", "10"]
+        );
+    }
+
+    const DM_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+    /// A message id created `minutes` before `at`.
+    fn id_before(at: &str, minutes: i64) -> String {
+        let at =
+            chrono::DateTime::parse_from_rfc3339(at).unwrap() - chrono::Duration::minutes(minutes);
+        ((at.timestamp_millis() - 1_420_070_400_000) as u64)
+            .checked_shl(22)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn active_dms_share_the_priority_lane_with_unseen_activity_and_quiet_dms_wait_for_the_fair_lane(
+    ) {
+        const DAY: i64 = 24 * 60;
+        let store = Store::open_in_memory().unwrap();
+        let start = "2026-03-01T00:00:00Z";
+        store.begin_account_inventory("me", "g", start).unwrap();
+        // Production's shape: 151 DM channels, 19 active within the week and
+        // 132 quiet, one of which has a message beyond what is held.
+        let mut channels = Vec::new();
+        let mut held = Vec::new();
+        for n in 0..132_i64 {
+            let id = format!("1{n:03}");
+            let last = id_before(start, (30 + n) * DAY);
+            let known = if n == 0 {
+                id_before(start, 60)
+            } else {
+                last.clone()
+            };
+            channels.push(listed(
+                &id,
+                None,
+                if n % 4 == 0 { 3 } else { 1 },
+                Some(&known),
+            ));
+            held.push((id, last));
+        }
+        for n in 0..19_i64 {
+            let id = format!("2{n:03}");
+            let last = id_before(start, (1 + n) * 6 * 60);
+            channels.push(listed(&id, None, 1, Some(&last)));
+            held.push((id, last));
+        }
+        for n in 0..4_i64 {
+            let id = format!("9{n:03}");
+            channels.push(listed(&id, Some("42"), 0, Some(&id_before(start, 60 + n))));
+            held.push((id, id_before(start, 10 * DAY)));
+        }
+        for n in 0..20_i64 {
+            let id = format!("5{n:03}");
+            let last = id_before(start, (2 + n) * DAY);
+            channels.push(listed(&id, Some("42"), 0, Some(&last)));
+            held.push((id, last));
+        }
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &channels, start)
+            .unwrap();
+        let hold = |store: &Store, channel: &str, through: &str| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE account_targets SET increment_after=?2 WHERE channel_id=?1",
+                    params![channel, through],
+                )
+                .unwrap();
+        };
+        for (channel, through) in &held {
+            hold(&store, channel, through);
+        }
+
+        let quiet = |id: &str| id.starts_with('1') && id != "1000";
+        let is_dm = |id: &str| id.starts_with('1') || id.starts_with('2');
+        // Ten targets a round, every half hour; each read reaches the newest message.
+        let mut rounds = Vec::new();
+        for round in 0..6_i64 {
+            let at = (chrono::DateTime::parse_from_rfc3339(start).unwrap()
+                + chrono::Duration::minutes(30 * round))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut schedule = store
+                .due_account_schedule("me", &at, DM_ACTIVE_WINDOW, |_| true)
+                .unwrap();
+            let mut draws = Vec::new();
+            for _ in 0..10 {
+                let from_priority = schedule.priority_turn;
+                let target = schedule.next_in_turn().unwrap();
+                store
+                    .record_account_attempt("me", &target.channel_id, &at)
+                    .unwrap();
+                schedule.pass_turn();
+                let known = store.cached_channel(&target.channel_id).unwrap().unwrap();
+                hold(
+                    &store,
+                    &target.channel_id,
+                    known.last_message_id.as_deref().unwrap(),
+                );
+                draws.push((from_priority, target.channel_id));
+            }
+            rounds.push(draws);
+        }
+        let priority = |round: &[(bool, String)]| -> Vec<String> {
+            round
+                .iter()
+                .filter(|(from_priority, _)| *from_priority)
+                .map(|(_, id)| id.clone())
+                .collect()
+        };
+
+        // The unseen DM leads; unseen guild activity takes every other priority turn.
+        assert_eq!(
+            priority(&rounds[0]),
+            ["1000", "9000", "2000", "9001", "2001"]
+        );
+        assert_eq!(
+            priority(&rounds[1]),
+            ["2002", "9002", "2003", "9003", "2004"]
+        );
+        // Without unseen activity elsewhere, active DMs use the free turns.
+        assert!(
+            priority(&rounds[2]).iter().all(|id| is_dm(id)),
+            "{rounds:?}"
+        );
+
+        // Active DMs take turns: all 20 before any comes again.
+        let dm_turns: Vec<String> = rounds
+            .iter()
+            .flat_map(|round| priority(round))
+            .filter(|id| is_dm(id))
+            .collect();
+        let first_pass: std::collections::HashSet<_> = dm_turns[..20].iter().collect();
+        assert_eq!(first_pass.len(), 20, "{dm_turns:?}");
+        assert!(first_pass.iter().all(|id| !quiet(id)), "{dm_turns:?}");
+        assert_eq!(dm_turns[20], dm_turns[0], "{dm_turns:?}");
+
+        // Quiet DMs are read, but only on the fair lane's turns.
+        let quiet_draws: Vec<_> = rounds
+            .iter()
+            .flatten()
+            .filter(|(_, id)| quiet(id))
+            .collect();
+        assert_eq!(quiet_draws.len(), 30, "{rounds:?}");
+        assert!(quiet_draws.iter().all(|(from_priority, _)| !from_priority));
+    }
+
+    #[test]
+    fn a_thread_found_in_a_starter_message_waits_behind_unseen_activity() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let targets = [
+            listed("100", Some("42"), 0, Some("600")),
+            listed("200", Some("42"), 0, Some("995")),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01T00:00:00Z")
+            .unwrap();
+        let read = |increment_after: &str| TargetCheckpoint {
+            backfill_before: Some("1".into()),
+            increment_after: Some(increment_after.into()),
+            checked_at: "2026-01-01T00:00:00Z".into(),
+            next_check_at: None,
+            history_status: "partial".into(),
+            next_direction: "incremental".into(),
+            page_interval: None,
+            activity_checked_through: None,
+        };
+        store
+            .save_account_page("me", "200", &[], &read("995"))
+            .unwrap();
+        // 100 is read up to its starter message; its known activity is newer.
+        let starter: Message = serde_json::from_value(serde_json::json!({
+            "id": "550", "channel_id": "100",
+            "author": {"id": "7", "username": "alice"},
+            "content": "starts a thread", "timestamp": "2026-01-01T00:00:00.000000+00:00",
+            "thread": {"id": "700", "type": 11, "parent_id": "100", "last_message_id": "990",
+                "thread_metadata": {"archived": true}},
+        }))
+        .unwrap();
+        store
+            .save_account_page("me", "100", &[starter], &read("550"))
+            .unwrap();
+        assert_eq!(
+            priority_ids(&store, "2026-01-02T00:00:00Z", DM_ACTIVE_WINDOW),
+            ["100", "200", "700"]
+        );
+    }
+
+    #[test]
+    fn a_page_that_reached_the_newest_message_settles_activity_it_could_not_find() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        // 30 knows activity at 900, but the message is gone: Discord's last
+        // message id may point at a deleted message.
+        let targets = [
+            listed("20", Some("42"), 0, Some("600")),
+            listed("30", Some("42"), 0, Some("900")),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, "2026-01-01T00:00:00Z")
+            .unwrap();
+        let checked = |increment_after: &str, through: Option<&str>| TargetCheckpoint {
+            backfill_before: Some("1".into()),
+            increment_after: Some(increment_after.into()),
+            checked_at: "2026-01-01T00:00:00Z".into(),
+            next_check_at: None,
+            history_status: "partial".into(),
+            next_direction: "incremental".into(),
+            page_interval: None,
+            activity_checked_through: through.map(Into::into),
+        };
+        let order = |store: &Store| priority_ids(store, "2026-01-02T00:00:00Z", DM_ACTIVE_WINDOW);
+        store
+            .save_account_page("me", "20", &[], &checked("500", None))
+            .unwrap();
+        store
+            .save_account_page("me", "30", &[], &checked("500", None))
+            .unwrap();
+        assert_eq!(
+            order(&store),
+            vec!["30", "20"],
+            "both look unseen; 30 is newer"
+        );
+
+        store
+            .save_account_page("me", "30", &[], &checked("500", Some("900")))
+            .unwrap();
+        assert_eq!(order(&store), vec!["20", "30"], "30 no longer looks unseen");
+        let retained = store
+            .account_discovery_checkpoint("me", "activity-checked-v1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained["checked"]["30"], "900");
+
+        store
+            .upsert_channel(&listed("30", Some("42"), 0, Some("950")))
+            .unwrap();
+        assert_eq!(
+            order(&store),
+            vec!["30", "20"],
+            "newer activity is unseen again"
+        );
+
+        store
+            .save_account_page("me", "30", &[], &checked("950", None))
+            .unwrap();
+        let retained = store
+            .account_discovery_checkpoint("me", "activity-checked-v1")
+            .unwrap()
+            .unwrap();
+        assert!(
+            retained["checked"].get("30").is_none(),
+            "the held cursor passed the entry: {retained}"
+        );
+        assert!(store
+            .account_discovery_blocked_operations("me")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_activity_check_map_is_rebuilt_instead_of_stopping_the_round() {
+        for corrupt in ["not json", r#"{"checked":5}"#, "[]", r#"{"checked":[1,2]}"#] {
+            let store = Store::open_in_memory().unwrap();
+            store
+                .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+                .unwrap();
+            let targets = [
+                listed("20", Some("42"), 0, Some("600")),
+                listed("30", Some("42"), 0, Some("900")),
+            ];
+            for channel in &targets {
+                store.upsert_channel(channel).unwrap();
+            }
+            store
+                .observe_account_targets("me", "g", &targets, "2026-01-01T00:00:00Z")
+                .unwrap();
+            hold_through(&store, "20", "500");
+            hold_through(&store, "30", "500");
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES('me','activity-checked-v1',?1,'2026-01-01T00:00:00Z')",
+                    params![corrupt],
+                )
+                .unwrap();
+            let order =
+                |store: &Store| priority_ids(store, "2026-01-02T00:00:00Z", DM_ACTIVE_WINDOW);
+            assert_eq!(order(&store), ["30", "20"], "{corrupt}: both look unseen");
+
+            let checked = TargetCheckpoint {
+                backfill_before: Some("1".into()),
+                increment_after: Some("500".into()),
+                checked_at: "2026-01-01T00:00:00Z".into(),
+                next_check_at: None,
+                history_status: "partial".into(),
+                next_direction: "incremental".into(),
+                page_interval: None,
+                activity_checked_through: Some("900".into()),
+            };
+            store.save_account_page("me", "30", &[], &checked).unwrap();
+            let retained = store
+                .account_discovery_checkpoint("me", "activity-checked-v1")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                retained,
+                serde_json::json!({"checked": {"30": "900"}}),
+                "{corrupt}"
+            );
+            assert_eq!(order(&store), ["20", "30"], "{corrupt}");
+            assert!(store
+                .account_discovery_blocked_operations("me")
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]
@@ -2030,16 +2712,66 @@ mod tests {
             .unwrap();
         let in_guild = |target: &AccountTarget| target.guild_id.as_deref() == Some("41");
         let due: Vec<_> = store
-            .due_account_schedule("me", "2026-01-03", in_guild)
+            .due_account_schedule("me", "2026-01-03", DM_ACTIVE_WINDOW, in_guild)
             .unwrap()
             .map(|target| target.channel_id)
             .collect();
         assert_eq!(due, vec!["40", "30"]);
         let mut none = store
-            .due_account_schedule("me", "2026-01-03", |_| false)
+            .due_account_schedule("me", "2026-01-03", DM_ACTIVE_WINDOW, |_| false)
             .unwrap();
         assert!(none.is_empty());
         assert!(none.next().is_none());
+    }
+
+    #[test]
+    fn a_dm_never_read_takes_priority_turns_only_with_recent_known_activity() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        store.begin_account_inventory("me", "g", at).unwrap();
+        let targets = [
+            listed("10", None, 1, Some(&id_before(at, 60))),
+            listed("20", None, 3, Some(&id_before(at, 30 * 24 * 60))),
+            listed("30", None, 1, None),
+            listed("40", Some("42"), 0, Some(&id_before(at, 30 * 24 * 60))),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, at)
+            .unwrap();
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW), ["10", "40"]);
+    }
+
+    #[test]
+    fn once_the_priority_lane_runs_out_its_turns_draw_from_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        store.begin_account_inventory("me", "g", at).unwrap();
+        let quiet = id_before(at, 30 * 24 * 60);
+        let targets = [
+            listed("10", None, 1, Some(&quiet)),
+            listed("20", None, 3, Some(&quiet)),
+            listed("30", Some("42"), 0, Some(&quiet)),
+        ];
+        for channel in &targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &targets, at)
+            .unwrap();
+        for channel in ["10", "20", "30"] {
+            hold_through(&store, channel, &quiet);
+        }
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW), ["30"]);
+        let drawn: Vec<_> = store
+            .due_account_schedule("me", at, DM_ACTIVE_WINDOW, |_| true)
+            .unwrap()
+            .map(|target| target.channel_id)
+            .collect();
+        // Priority, fair, then the exhausted priority lane's turn from the fair lane.
+        assert_eq!(drawn, ["30", "10", "20"]);
     }
 
     #[test]
@@ -2065,7 +2797,7 @@ mod tests {
             .unwrap();
         // Odd attempt count: the fair lane leads with the untouched 10, 30, 40.
         let mut schedule = store
-            .due_account_schedule("me", "2026-01-03", |_| true)
+            .due_account_schedule("me", "2026-01-03", DM_ACTIVE_WINDOW, |_| true)
             .unwrap();
         assert_eq!(schedule.len(), 4);
         assert_eq!(schedule.next_in_turn().unwrap().channel_id, "10");

@@ -96,6 +96,7 @@ mod tests {
             history_status: "partial".into(),
             next_direction: "backfill".into(),
             page_interval: None,
+            activity_checked_through: None,
         }
     }
 

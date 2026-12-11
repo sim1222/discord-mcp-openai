@@ -1,4 +1,4 @@
-# Account-wide reading contract (tool contract revision 10)
+# Account-wide reading contract (tool contract revision 11)
 
 ## Outcomes and acquisition basis
 
@@ -124,7 +124,8 @@ type ReadStateResult = {
 };
 type AccountCoverage = {
   scope: "account"; account_user_id: string; as_of: string;
-  inventory_updated_at: string | null; inventory_stale: boolean;
+  inventory_updated_at: string | null;
+  inventory_stale: boolean; // older than DISCORD_INVENTORY_REFRESH_INTERVAL
   inventory: object | null;
   targets_total: number; enumerated: number; synced: number;
   unfetched: number; failed: number;
@@ -335,8 +336,12 @@ route. Restoring a retained restriction requires a separately authorized resolut
 workflow, which this revision does not implement. Already in-flight HTTP attempts
 cannot be retroactively unsent; checks apply at operation/page boundaries.
 
-Budgets reserve the client's maximum retry attempts for each logical HTTP request,
-including two requests for the existing thread adapter. Unused reservations are
+Budgets reserve the client's maximum retry attempts for each logical HTTP request;
+a thread-search page is one request. The defaults are `max_targets=10` and
+`max_discovery_http_requests=100` (about 33 inventory requests per round).
+Explicit values override them up to the daemon's ceilings, 25 targets and 100
+discovery attempts; a larger value is lowered without an error and reported in
+`budgets.clamped` (see "Traffic policy switches"). Unused reservations are
 conservative; returned attempt bounds are not observed request counts. Uncached
 identity lookup consumes discovery reservation before job creation. Body and
 discovery caps are independent, and the overall finite deadline includes rate-limit
@@ -461,10 +466,25 @@ No image was rebuilt or deployed during this implementation.
 
 Discovery continues from a durable account/scope checkpoint rather than restarting
 at the first guild. Guild pages, guild channel lists, DMs, explicit channels and
-thread parents share a rotating queue. Completed cycles can refresh after fifteen
-minutes; pending cycles keep their exact operations and cursors across rounds.
-A thread operation needs capacity for the adapter's two logical HTTP calls; if its
-retry reservation cannot fit, it remains pending with an insufficient-budget reason.
+thread parents share a rotating queue. Thread parents are queued only when the
+operator sets `DISCORD_THREAD_DISCOVERY=on`; with the default `off`, a cycle that
+still has thread operations pending starts over from the guild list, keeping
+retained failures and blocks. A completed cycle is refreshed only
+when it started longer ago than `DISCORD_INVENTORY_REFRESH_INTERVAL` (default 24
+hours); a cycle whose guild or DM listing failed for good is refreshed after one
+hour instead. Within that time `refresh_inventory=true` runs the round on the
+cached inventory and reports `inventory_refresh_skipped` (see "Traffic policy
+switches"). Pending cycles keep their exact operations and cursors across rounds,
+including across a process restart, until the cycle is one interval old; then it
+starts over from the guild list, keeping retained failures and blocks.
+Every operation needs capacity for one logical HTTP call; if its retry reservation
+cannot fit, it remains pending first in the queue. A round that ran operations
+before stopping reports `inventory_refresh_in_progress:true`; only a round that
+could not run one records an insufficient-budget reason in `budget_blocked`.
+Parent and explicit channel metadata comes from the cache; only an unknown channel id
+is read with `GET /channels/{id}`, until the cache keeps the answer. A refusal
+naming the channel (codes 50001, 50013, 20002, or `404` with 10003) is remembered
+for one interval; other failures are asked again.
 Resource-scoped denials (HTTP 403 with Discord code 50001 Missing Access, 50013
 Missing Permissions or 20002 bot-only), explicit permission or capability denials
 (`unsupported_scope`, `unsupported_filter`, `unsupported_channel_kind`) and
@@ -607,10 +627,27 @@ loaded once per discovery run; per-target withholding checks still run live.
 
 Due account targets are scheduled from two lanes that alternate slot by slot:
 
-- **Priority lane**: DMs and group DMs first, then most recent listed activity
-  (`last_message_id`, descending; unknown activity last), then the fair order as a
-  tie-break. Targets attempted within the last 15 minutes yield to every other due
-  target in this lane.
+- **Priority lane**: DMs and targets with unseen activity elsewhere take turns,
+  starting with a DM, so DMs and group DMs hold at most half of the lane's turns,
+  rounded up, while unseen activity elsewhere waits. Whichever runs out first
+  leaves its turns to the other. Then the most recent listed activity
+  (`last_message_id`, descending; unknown activity last), then the fair order as
+  a tie-break. Targets attempted within the last 15 minutes yield to every other
+  due target in this lane.
+  - DMs in this lane are those with unseen activity, which come first, and those
+    whose newest held message (for a DM never read, its known `last_message_id`)
+    is within the last 7 days, which take turns by oldest attempt, since without the Gateway their known activity changes only
+    with the inventory. Other DMs get no priority turn: the fair lane reads them.
+    When the priority lane has no target left, its turns draw from the fair lane.
+  - Unseen activity means a target already read whose known `last_message_id`
+    is newer than both the newest message held (the larger of the target's
+    `increment_after` and the channel's `last_synced_message_id`) and the
+    activity a page reaching the newest message already looked for. That record
+    covers a `last_message_id` naming a deleted message. It is kept per account
+    under the key `activity-checked-v1` in `account_discovery_checkpoints`; no
+    schema change. An unreadable record is treated as empty and rebuilt.
+  - Never-read targets, such as threads found in starter messages, are not
+    unseen; the fair lane reads them first.
 - **Fair lane**: untouched targets first, then the oldest attempt sequence.
 
 A target taken by one lane is skipped by the other. The turn passes to the other lane
@@ -696,8 +733,18 @@ reported one. Live responses carry `source:"discord"`.
   returns the original error.
 - `get_message` / `message_context` return the cached message only when its row
   belongs to the requested channel, with `cached_at`; otherwise the original error.
+- `list_dms` answers from that snapshot without a Discord request while it is
+  younger than `DISCORD_INVENTORY_REFRESH_INTERVAL`, with `source:"cache"`,
+  `cache_reason:"within_inventory_refresh_interval"` and
+  `refresh_interval_seconds`; each DM's `last_message_id` is raised to a newer one
+  held for that channel, never lowered. An older or never-observed snapshot is
+  read live, and so is one that a later Gateway READY observation contradicts by
+  holding a DM the snapshot lacks. With the Gateway disabled nothing contradicts
+  it, so a DM channel opened meanwhile appears only once the snapshot is read
+  again (after the interval, or by the inventory refresh).
 - `list_dms` persists DM channels (`type` 1/3) and a per-account snapshot of the
-  returned list (participants included) after each successful call. The snapshot
+  returned list (participants included) after each successful call. A
+  successful DM listing of account discovery writes the same snapshot. The snapshot
   lives in the existing account-scoped `account_discovery_checkpoints` table under
   the key `interactive-dm-list-v1`; no schema change. A fallback reports
   `cache_state`: `list_dms_snapshot` (`participants_known:true`; an empty list is an
@@ -881,15 +928,67 @@ the daemon may open a Discord Gateway session at all.
   - the `list_dms` fallback with `cache_state:"gateway_observation"` stays as
     last observed;
   - Gateway-discovered account targets stop growing, so newly joined channels
-    and DMs appear only through the REST inventory of `start_account_sync`.
+    and DMs appear only through the REST inventory of `start_account_sync`,
+    which runs at most once per `DISCORD_INVENTORY_REFRESH_INTERVAL` (default
+    24 hours). New threads also arrive from starter messages on saved pages.
+    DMs active within the last 7 days take turns in the priority lane, so each
+    is read within a bounded number of rounds without waiting for the
+    inventory; quieter DMs are read on the fair lane's turns.
 - `get_capabilities` reports `gateway_observation: "enabled" | "disabled"` at
-  the top level and under `methods.get_read_state` (tool contract revision 9).
+  the top level and under `methods.get_read_state` (since tool contract
+  revision 9).
 - After changing the setting, verify it took effect: `get_capabilities` reports
   the expected `gateway_observation`, and the startup log has
   `gateway_observation="disabled"`. If the field is missing, an older binary is
   running and the switch has no effect. A misspelled variable name is ignored
   and leaves the default, `enabled`. With Docker Compose, rebuild with
   `docker compose up -d --build`; the service is built locally.
+
+### Traffic policy switches
+
+Two daemon environment variables limit the Discord traffic the daemon starts by
+itself. They are parsed like `DISCORD_GATEWAY_OBSERVATION`: case-insensitive,
+empty means unset, and an invalid value stops startup naming the variable.
+Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
+
+| Variable | Values | Default |
+|---|---|---|
+| `DISCORD_THREAD_DISCOVERY` | `off`: discovery never crawls thread search. `on`: it queues every text, announcement, forum and media channel's thread search | `off` |
+| `DISCORD_INVENTORY_REFRESH_INTERVAL` | `<n>[s\|m\|h\|d]` (plain `<n>` is seconds), 1 s to 365 d | `24h` |
+
+- `start_account_sync(refresh_inventory=true)` reads the inventory (guild list,
+  guild channel lists, DM list) at most once per interval for a discovery scope
+  key (an exclusion change is another key). Freshness counts from the cycle's
+  start. Within it the report carries
+  `inventory_refresh_skipped: {"reason":"refreshed_within_interval","last_refreshed_at":...,"refresh_interval_seconds":...}`;
+  after a guild or DM listing failed for good, the listings that succeeded stay
+  fresh for the interval and only the failed one is retried, alone, an hour
+  after it last failed. While it waits, the reason is `listing_retry_pending`
+  and the object adds `listing_retry_at` and `listing_retry_operations`
+  (`guild_inventory`, `dm_inventory`). Otherwise the field is null. The MCP default stays
+  `refresh_inventory=true`, because the daemon bounds it.
+- The report's `inventory_refresh_in_progress` is true when the inventory cycle
+  continues in later rounds. That is normal progress, not a reason to raise
+  budgets.
+- Caller budgets stop at the daemon's ceilings: `max_targets` 25 and
+  `max_discovery_http_requests` 100. A larger value is lowered, and the answer,
+  the dry-run preview, the progress and the report carry
+  `budgets: {..., "clamped": [{"budget","requested","effective"}]}`.
+  `get_capabilities` publishes them as `methods.start_account_sync.ceilings`.
+- `inventory_stale` in coverage reports means older than the interval.
+- `list_dms` and the own `get_member` answer from the cache, with
+  `source:"cache"`, while their last observation is younger than the interval. A
+  cached member answer keeps roles only: `nick` and `joined_at` are null and
+  listed in `unretained_fields`.
+- `get_me` reads `GET /users/@me` once per process.
+- `get_message_events` is on demand only; no other tool or job reads message
+  events.
+- `get_capabilities` reports
+  `traffic_policy: {"thread_discovery", "inventory_refresh_interval_seconds"}`
+  at the top level, and `methods.start_account_sync.defaults` and `.ceilings`
+  (tool contract revision 11).
+
+Request counts before and after are in [traffic-policy.md](traffic-policy.md).
 
 ### Jobs
 

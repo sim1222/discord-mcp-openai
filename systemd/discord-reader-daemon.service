@@ -29,6 +29,11 @@ Environment=DISCORD_TOKEN_KIND=user
 # `disabled`. `disabled` guarantees the daemon never opens a Gateway session;
 # get_read_state refreshes answer from the retained observation instead.
 #Environment=DISCORD_GATEWAY_OBSERVATION=disabled
+# Traffic policy (docs/traffic-policy.md). Thread discovery: `off` (default) or
+# `on` (account sync crawls every channel's thread search). Inventory refresh
+# interval: <n>[s|m|h|d], plain <n> is seconds, 1s..365d (default 24h).
+#Environment=DISCORD_THREAD_DISCOVERY=on
+#Environment=DISCORD_INVENTORY_REFRESH_INTERVAL=24h
 Environment=RUST_LOG=info
 
 ExecStart=/usr/local/bin/discord-reader-daemon

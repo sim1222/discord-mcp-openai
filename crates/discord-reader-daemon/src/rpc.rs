@@ -587,10 +587,15 @@ fn parse<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, RpcError> {
         .map_err(|e| RpcError::invalid_params(format!("invalid params: {e}")))
 }
 
-pub(crate) fn validate_account_sync(
-    params: &AccountSyncParams,
-) -> Result<crate::account_sync::AccountSyncOptions, RpcError> {
-    check_limit(params.max_targets.unwrap_or(50), 1000)?;
+/// Reject `start_account_sync` arguments outside the RPC contract.
+pub(crate) fn validate_account_sync(params: &AccountSyncParams) -> Result<(), RpcError> {
+    use crate::account_sync::AccountSyncOptions;
+    check_limit(
+        params
+            .max_targets
+            .unwrap_or(AccountSyncOptions::DEFAULT_MAX_TARGETS),
+        1000,
+    )?;
     check_limit(
         u32::from(params.page_size.unwrap_or(MAX_MESSAGES_PER_PAGE)),
         100,
@@ -654,8 +659,49 @@ pub(crate) fn validate_account_sync(
             "invalid account synchronization budget",
         ));
     }
-    Ok(crate::account_sync::AccountSyncOptions {
-        max_targets: params.max_targets.unwrap_or(50),
+    Ok(())
+}
+
+/// The options a `start_account_sync` request runs with under the daemon's
+/// traffic `policy`. A caller budget above the policy's ceiling is lowered to
+/// it, and the lowering is recorded in [`AccountSyncOptions::clamped`].
+///
+/// [`AccountSyncOptions::clamped`]: crate::account_sync::AccountSyncOptions
+pub(crate) fn account_sync_options(
+    params: &AccountSyncParams,
+    policy: crate::traffic_policy::TrafficPolicy,
+) -> Result<crate::account_sync::AccountSyncOptions, RpcError> {
+    use crate::account_sync::{AccountSyncOptions, ClampedBudget};
+    use crate::traffic_policy::TrafficPolicy;
+    validate_account_sync(params)?;
+    let mut clamped = Vec::new();
+    let mut ceiling = |budget: &'static str, requested: u32, ceiling: u32| {
+        let effective = requested.min(ceiling);
+        if effective < requested {
+            clamped.push(ClampedBudget {
+                budget,
+                requested,
+                effective,
+            });
+        }
+        effective
+    };
+    let max_targets = ceiling(
+        "max_targets",
+        params
+            .max_targets
+            .unwrap_or(AccountSyncOptions::DEFAULT_MAX_TARGETS),
+        TrafficPolicy::MAX_TARGETS,
+    );
+    let max_discovery_http_requests = ceiling(
+        "max_discovery_http_requests",
+        params
+            .max_discovery_http_requests
+            .unwrap_or(AccountSyncOptions::DEFAULT_MAX_DISCOVERY_HTTP_REQUESTS),
+        TrafficPolicy::MAX_DISCOVERY_HTTP_REQUESTS,
+    );
+    Ok(AccountSyncOptions {
+        max_targets,
         page_size: params.page_size.unwrap_or(MAX_MESSAGES_PER_PAGE),
         refresh_inventory: params.refresh_inventory,
         scope: crate::account_sync::AccountScope {
@@ -666,13 +712,15 @@ pub(crate) fn validate_account_sync(
             include_dms: params.include_dms.unwrap_or(true),
             include_threads: params.include_threads.unwrap_or(true),
         },
-        max_discovery_http_requests: params.max_discovery_http_requests.unwrap_or(3000),
+        max_discovery_http_requests,
         max_body_http_requests: params.max_body_http_requests.unwrap_or(3000),
         max_messages: params.max_messages.unwrap_or(100000),
         max_duration_seconds: params.max_duration_seconds.unwrap_or(60),
         identity_http_reservation: 0,
         execution_timeout: None,
         execution_deadline: None,
+        traffic: policy,
+        clamped,
     })
 }
 
@@ -984,6 +1032,7 @@ mod tests {
         );
     }
     use super::*;
+    use crate::traffic_policy::TrafficPolicy;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1123,17 +1172,58 @@ mod tests {
             assert!(validate_account_sync(&params).is_err());
         }
         let params:AccountSyncParams=serde_json::from_value(json!({"guild_ids":["10"],"exclude_channel_ids":["20"],"dry_run":true,"max_body_http_requests":0,"include_dms":false})).unwrap();
-        let options = validate_account_sync(&params).unwrap();
+        let options = account_sync_options(&params, TrafficPolicy::default()).unwrap();
         assert_eq!(options.max_body_http_requests, 0);
         assert_eq!(options.scope.guild_ids, Some(vec!["10".into()]));
         assert!(!options.scope.include_dms);
         assert_eq!(options.page_size, MAX_MESSAGES_PER_PAGE);
         assert_eq!(
-            validate_account_sync(&AccountSyncParams::default())
+            account_sync_options(&AccountSyncParams::default(), TrafficPolicy::default())
                 .unwrap()
                 .page_size,
             MAX_MESSAGES_PER_PAGE
         );
+    }
+
+    #[test]
+    fn account_sync_budgets_default_small_and_stop_at_the_daemon_ceilings() {
+        use crate::traffic_policy::{ThreadDiscovery, TrafficPolicy};
+        let policy = TrafficPolicy {
+            thread_discovery: ThreadDiscovery::On,
+            ..TrafficPolicy::default()
+        };
+        let options = account_sync_options(&AccountSyncParams::default(), policy).unwrap();
+        assert_eq!(options.max_targets, 10);
+        assert_eq!(options.max_discovery_http_requests, 100);
+        assert_eq!(options.max_duration_seconds, 60);
+        assert!(options.clamped.is_empty());
+        assert_eq!(options.traffic, policy, "the daemon's policy, passed in");
+
+        let params: AccountSyncParams = serde_json::from_value(
+            json!({"max_targets":50,"max_discovery_http_requests":3000,"max_duration_seconds":600}),
+        )
+        .unwrap();
+        let options = account_sync_options(&params, policy).unwrap();
+        assert_eq!(options.max_targets, 25);
+        assert_eq!(options.max_discovery_http_requests, 100);
+        assert_eq!(options.max_duration_seconds, 600);
+        assert_eq!(
+            json!(options.clamped),
+            json!([
+                {"budget":"max_targets","requested":50,"effective":25},
+                {"budget":"max_discovery_http_requests","requested":3000,"effective":100}
+            ])
+        );
+
+        let params: AccountSyncParams =
+            serde_json::from_value(json!({"max_targets":5,"max_discovery_http_requests":20}))
+                .unwrap();
+        let options = account_sync_options(&params, policy).unwrap();
+        assert_eq!(
+            (options.max_targets, options.max_discovery_http_requests),
+            (5, 20)
+        );
+        assert!(options.clamped.is_empty());
     }
 
     #[tokio::test]

@@ -39,18 +39,26 @@ pub struct AccountSyncArgs {
     /// Cache-only preview; makes no network request and creates no job.
     pub dry_run: Option<bool>,
     /// HTTP attempt upper bounds; retries reserve the client maximum conservatively.
+    /// Discovery defaults to 100 attempts, about 33 inventory requests per round, which is
+    /// also the daemon's ceiling: a larger value is lowered to 100 and listed in
+    /// budgets.clamped. A refresh split across rounds reports inventory_refresh_in_progress;
+    /// that is normal progress, not a reason to raise the budget.
     pub max_discovery_http_requests: Option<u32>,
     pub max_body_http_requests: Option<u32>,
     pub max_messages: Option<u32>,
     pub max_duration_seconds: Option<u32>,
     /// Only 1 is supported.
     pub concurrency: Option<u32>,
-    /// At most this many targets per fair round, 1..1000, default 50.
+    /// At most this many targets per fair round, 1..1000, default 10. The daemon reads at
+    /// most 25: a larger value is lowered to 25 and listed in budgets.clamped.
     pub max_targets: Option<u32>,
     /// Messages per target page, 1..100, default 50. At most 50 are requested
     /// per page.
     pub page_size: Option<u32>,
-    /// Refresh account inventory first, default true. False resumes known targets.
+    /// Refresh account inventory first, default true. The daemon reads the inventory from
+    /// Discord at most once per refresh interval (operator setting, default 24h); within it
+    /// the round uses the cached inventory and reports inventory_refresh_skipped with
+    /// last_refreshed_at. False resumes known targets.
     pub refresh_inventory: Option<bool>,
 }
 
@@ -118,14 +126,16 @@ impl DiscordReaderTools {
     /// Run one bounded fair account synchronization round with persisted checkpoints.
     /// Untouched quiet channels precede attempted targets. Repeat until known initial pages are obtained;
     /// further rounds backfill older pages and poll new messages. Empty pages do not prove history permission.
-    /// Refresh discovers current guilds, DMs, channels and bounded thread-search pages; discovery limits remain explicit.
+    /// Refresh discovers current guilds, DMs and channels, at most once per inventory refresh interval;
+    /// it crawls thread-search pages only when the operator sets DISCORD_THREAD_DISCOVERY=on
+    /// (get_capabilities reports traffic_policy). list_threads still reads one channel's threads on demand.
     /// Use get_sync_progress(job_id); after restart start a new round from persisted checkpoints.
     #[tool(name = "start_account_sync")]
     pub async fn start_account_sync(
         &self,
         Parameters(args): Parameters<AccountSyncArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        limit_or(args.max_targets, 50, 1000)?;
+        limit_or(args.max_targets, 10, 1000)?;
         limit_or(args.page_size, 50, 100)?;
         let mut value = serde_json::to_value(&args)
             .map_err(|_| ErrorData::internal_error("invalid sync arguments", None))?;

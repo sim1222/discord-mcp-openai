@@ -99,6 +99,34 @@ failed: the answer comes from the retained observation and says it was not
 refreshed.
 _Avoid_: gateway mode, kill flag
 
+**Traffic policy**:
+The operator's limits on the Discord traffic the daemon starts by itself:
+whether account discovery crawls thread search (**thread discovery**), and how
+long the **inventory** answers from the cache before Discord is asked again
+(the **inventory refresh interval**). It also fixes the **ceilings** a
+caller's account-sync budgets are lowered to. Tools a caller invokes
+explicitly are not limited by it.
+_Avoid_: rate limit (Discord's 429 handling is separate), throttle
+
+**Inventory cycle**:
+One pass of account discovery over the **inventory**, possibly split across
+rounds. It is fresh for one **inventory refresh interval** from its start. A
+guild or DM listing that failed for good is retried alone an hour after it
+failed, while the rest of the cycle stays fresh.
+_Avoid_: crawl (that is the thread-search crawl), scan
+
+**Unseen activity**:
+A target already read whose known last message is newer than both what is
+held and what a page reaching the newest message already looked for. In the
+priority lane it takes turns with active DMs.
+_Avoid_: unread (that is the account's read state)
+
+**Inventory**:
+What the account can see, as read from Discord's listings: its guilds, each
+guild's channels, and its DM channels. It says where messages may be, not what
+they contain.
+_Avoid_: index, catalogue
+
 ### Failure
 
 **Error source**:
