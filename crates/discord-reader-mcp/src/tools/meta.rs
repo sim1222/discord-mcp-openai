@@ -22,7 +22,9 @@ impl DiscordReaderTools {
     ///
     /// Returns JSON: `{"auth": "user"|"bot", "credential": {"status":
     /// "ok"|"rejected", "at", "via", "rotated", "rotated_at"},
-    /// "authenticated_user_id", "identity_error", "methods": {"<tool>":
+    /// "authenticated_user_id", "identity_error", "client_profile":
+    /// "reader"|"browser", "client_afk": {"identify_presence": null|{...},
+    /// "presence_updates_sent": false, ...}, "methods": {"<tool>":
     /// {"supported": bool|"partial", "notes": ...}}, "limitations": [...]}`.
     /// Discord restricts some endpoints to bot tokens (for example the
     /// guild-wide active-thread listing and guild-wide message search, error

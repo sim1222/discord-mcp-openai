@@ -62,7 +62,7 @@ Every value carries one of three labels:
   - The only change the plan confirms for token #3 is about 29 h of 401 traffic with the dead token #2 just before it.
   - It is unknown whether the CAPTCHA was also new for token #3 (§3.3).
   - The non-browser fingerprint would have contributed by making the session look stolen.
-- **A new candidate to rule out:** the daemon advertises `AUTH_TOKEN_REFRESH` (bit 8) but ignores READY `auth_token`. The official client adopts it [L, `web@7562644`].
+- **A new candidate to rule out:** the daemon advertised `AUTH_TOKEN_REFRESH` (bit 8) but ignored READY `auth_token`. The official client adopts it [L, `web@7562644`]. *Update (Workstream A): the daemon now adopts it in memory and logs its presence.*
 - **New operator facts (§3.5):**
   - The operator logs in with Edge on Linux, from the same public IP as the server.
   - The login hit only a CAPTCHA, with no account lock.
@@ -217,7 +217,7 @@ The live web client (build 692354, `web@7659461`; the early path is `fc@32258`) 
 
 **READY `auth_token`.** Capability bit 8 (`AUTH_TOKEN_REFRESH`) lets READY carry `auth_token`. userdoccers says: "if present, the client should discard the current auth token and use this in subsequent requests" [S]. The live web client does exactly that: `null!=e.auth_token && dispatch({type:"UPDATE_TOKEN", token:e.auth_token, …})` [L, `web@7562644`]. discord.py-self swaps its token too (`state.py` `if 'auth_token' in data: self.http._token(...)`) [S]. Its flag doc says this "is sent when Discord wants to change the client's token, and was used for the mfa. token migration" [S].
 
-**Both** 1734653 and 1767421 set bit 8. The daemon never reads READY `auth_token` (repo grep: no `auth_token` anywhere). Whether Discord revokes the old token after a refresh is **not documented** [I].
+**Both** 1734653 and 1767421 set bit 8. At capture time the daemon never read READY `auth_token` (repo grep: no `auth_token` anywhere); Workstream A has since made it adopt the token in memory, generation-checked, and log its presence. Whether Discord revokes the old token after a refresh is **not documented** [I].
 
 ### 2.7 Heartbeat and resume (official web client)
 

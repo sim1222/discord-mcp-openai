@@ -102,8 +102,10 @@ change, activity or ACK. No acceptance run covers the `browser` profile.
 
 Gateway connection plus observation has a 30-second budget. Cleanup has its own
 one-second budget and attempts an explicit code-1000 close followed by a bounded
-handshake. Dropping or aborting the caller closes its result receiver; the worker
-then ends observation and performs cleanup. Heartbeats run in that worker's read
+handshake. Dropping or aborting the caller closes its result receiver. Before
+IDENTIFY the worker then ends observation and performs cleanup; once IDENTIFY has
+been sent it keeps reading until READY, a close or the timeout, so READY
+`auth_token` rotation and close 4004 are still settled on the credential. Heartbeats run in that worker's read
 loop, with no separately persistent heartbeat task. Cleanup logs only fixed
 operation/outcome categories. Client AFK remains unsupported; no OP3, fixed status,
 REST setting change, fake input, or application activity was added. The later

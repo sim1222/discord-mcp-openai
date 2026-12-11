@@ -200,6 +200,17 @@ LoadCredential=discord-token:/etc/discord-reader/token
 
 daemon は `$CREDENTIALS_DIRECTORY/discord-token` から読みます。
 
+```bash
+sudo install -d -m 0750 /etc/discord-reader
+sudo install -m 0400 -o root -g root token.txt /etc/discord-reader/token
+sudo install -m 0644 systemd/discord-reader-daemon.service /etc/systemd/system/
+sudo install -m 0644 systemd/discord-reader-mcp.service /etc/systemd/system/
+sudo systemctl enable --now discord-reader-daemon discord-reader-mcp
+```
+
+unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHome` /
+`RestrictAddressFamilies` などで hardening 済みです。
+
 ### credential が拒否されたとき
 
 Discord が credential を拒否すると (REST の HTTP 401、または Gateway close 4004)、
@@ -239,17 +250,6 @@ IDENTIFY を送りません。すでに送信中のリクエストは完了し�
   再起動後に `credential_rejected` が出たら secret を更新してください。
 
 詳細は `docs/account-reading-contract.md` の "Rejected credential" を参照してください。
-
-```bash
-sudo install -d -m 0750 /etc/discord-reader
-sudo install -m 0400 -o root -g root token.txt /etc/discord-reader/token
-sudo install -m 0644 systemd/discord-reader-daemon.service /etc/systemd/system/
-sudo install -m 0644 systemd/discord-reader-mcp.service /etc/systemd/system/
-sudo systemctl enable --now discord-reader-daemon discord-reader-mcp
-```
-
-unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHome` /
-`RestrictAddressFamilies` などで hardening 済みです。
 
 ### 開発用 (非推奨)
 
