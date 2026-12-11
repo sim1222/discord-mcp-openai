@@ -128,7 +128,9 @@ impl ServerHandler for DiscordReaderTools {
              result cannot prove there are no messages. Consult each tool's paging \
              contract. list_changed_channels compares cached activity with local \
              sync cursors; refresh list_channels first for a current observation. \
-             get_capabilities reports what works under the current credential kind. \
+             get_capabilities reports what works under the current credential kind \
+             and whether Discord rejected the credential (credential.status); after \
+             a credential_rejected error, follow its action instead of retrying. \
              This server cannot write to Discord and never marks anything read."
                 .to_string(),
         );
@@ -377,6 +379,33 @@ mod tests {
                 Some(&json!(false))
             );
         }
+    }
+
+    #[test]
+    fn unsent_credential_rejection_keeps_null_status_evidence_and_action() {
+        let result = remote_error(
+            "list_guilds",
+            RpcClientError::Remote {
+                code: -32000,
+                message: "discord".into(),
+                data: Some(
+                    json!({"error":{"error_source":"discord","code":"credential_rejected","http_status":null,"discord_code":null,"retryable":false,"credential_rejection":{"at":"2026-12-11T00:00:00.000Z","via":{"kind":"gateway","close_code":4004}},"action":"replace the Discord token and restart discord-reader","message":"request not sent"}}),
+                ),
+            },
+        );
+        let value = result_json(&result);
+        assert_eq!(value["error"]["code"], "credential_rejected");
+        assert!(value["error"]["http_status"].is_null());
+        assert_eq!(
+            value["error"]["credential_rejection"]["via"]["close_code"],
+            4004
+        );
+        assert_eq!(
+            value["error"]["action"],
+            "replace the Discord token and restart discord-reader"
+        );
+        assert_eq!(value["error"]["operation"], "list_guilds");
+        assert_eq!(value["retryable"], false);
     }
 
     #[test]

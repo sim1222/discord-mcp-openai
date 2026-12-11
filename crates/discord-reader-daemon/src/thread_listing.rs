@@ -3,10 +3,13 @@
 use discord_api::{types::Channel, ApiError, DiscordRequest, RequestPriority, SharedDiscordClient};
 use serde_json::{json, Value};
 
+use crate::credential::CredentialFailure;
+
 #[derive(Debug, thiserror::Error)]
 #[error("thread listing failed: {data}")]
 pub(crate) struct ThreadListingError {
     data: Value,
+    credential: Option<CredentialFailure>,
 }
 
 impl ThreadListingError {
@@ -14,18 +17,27 @@ impl ThreadListingError {
         self.data.clone()
     }
 
+    /// Whether the credential, rather than this listing, failed.
+    pub(crate) fn credential_failure(&self) -> Option<CredentialFailure> {
+        self.credential
+    }
+
     fn local(code: &str, message: &str, context: Value) -> Self {
         Self {
             data: json!({"error_source":"thread_listing", "code":code,
             "operation":"list_threads", "retryable":false, "message":message, "context":context}),
+            credential: None,
         }
     }
 
     fn api(mut error: ApiError, operation: String, context: Value) -> Self {
         error.operation = Some(operation);
-        let mut data = json!(error);
+        let mut data = crate::credential::discord_failure(&error);
         data["context"] = context;
-        Self { data }
+        Self {
+            data,
+            credential: CredentialFailure::of(&error),
+        }
     }
 }
 
@@ -172,6 +184,7 @@ impl ThreadQuery {
                 data: json!({"error_source":"discord","code":"index_not_ready","discord_code":110000,
                 "retryable":true,"retry_after_ms":value["retry_after"].as_f64().map(|seconds| (seconds*1000.0) as u64),
                 "operation":self.search_operation(),"context":self.context(),"message":"Discord thread search index is not ready"}),
+                credential: None,
             });
         }
         let rows = value

@@ -853,7 +853,12 @@ impl Store {
         Ok(())
     }
 
-    /// Suspend denied targets; schedule other failures without changing their retrieval lane.
+    /// Suspend targets Discord denied or does not know; schedule other
+    /// failures without changing their retrieval lane.
+    ///
+    /// A `403` suspends only with a resource-scoped Discord code
+    /// ([`discord_api::error::denies_resource`]): a `403` without one, for
+    /// example from a proxy, says nothing about the resource.
     pub fn fail_account_target(
         &self,
         user: &str,
@@ -861,11 +866,9 @@ impl Store {
         at: &str,
         error: &Value,
     ) -> Result<(), StoreError> {
-        let blocked = matches!(error["http_status"].as_u64(), Some(403 | 404))
-            || matches!(
-                error["code"].as_str(),
-                Some("forbidden" | "not_found" | "bot_only")
-            );
+        let blocked = error["http_status"].as_u64() == Some(404)
+            || matches!(error["code"].as_str(), Some("not_found" | "bot_only"))
+            || discord_api::error::denies_resource(error);
         let delay_seconds = error["retry_after_ms"]
             .as_u64()
             .unwrap_or(0)
@@ -1199,7 +1202,7 @@ mod tests {
                 "7",
                 "1",
                 "2026-01-02",
-                &serde_json::json!({"http_status":403,"code":"forbidden"}),
+                &serde_json::json!({"error_source":"discord","http_status":403,"discord_code":50001,"code":"forbidden"}),
             )
             .unwrap();
         store
@@ -1294,6 +1297,65 @@ mod tests {
     }
 
     #[test]
+    fn only_resource_scoped_discord_codes_suspend_a_target() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = ["1", "2", "3", "4", "5", "6"]
+            .into_iter()
+            .map(channel)
+            .collect();
+        store
+            .observe_account_targets("me", "g", &channels, "2026-01-01")
+            .unwrap();
+        for (target, error) in [
+            (
+                "1",
+                serde_json::json!({"error_source":"discord","http_status":403,"code":"forbidden","retryable":false}),
+            ),
+            (
+                "2",
+                serde_json::json!({"error_source":"discord","http_status":403,"discord_code":40333,"code":"forbidden","retryable":false}),
+            ),
+            (
+                "3",
+                serde_json::json!({"error_source":"discord","http_status":401,"discord_code":0,"code":"discord_error","retryable":false}),
+            ),
+            (
+                "4",
+                serde_json::json!({"error_source":"discord","http_status":403,"discord_code":50001,"code":"forbidden","retryable":false}),
+            ),
+            (
+                "5",
+                serde_json::json!({"error_source":"discord","http_status":403,"discord_code":20002,"code":"bot_only","retryable":false}),
+            ),
+            (
+                "6",
+                serde_json::json!({"error_source":"discord","http_status":404,"discord_code":10003,"code":"not_found","retryable":false}),
+            ),
+        ] {
+            store
+                .fail_account_target("me", target, "2026-01-02T00:00:00Z", &error)
+                .unwrap();
+        }
+        for (target, suspended) in [
+            ("1", false),
+            ("2", false),
+            ("3", false),
+            ("4", true),
+            ("5", true),
+            ("6", true),
+        ] {
+            assert_eq!(
+                store.target_sync_withheld("me", target).unwrap(),
+                suspended,
+                "target {target}"
+            );
+        }
+    }
+
+    #[test]
     fn failure_gap_survives_success_with_its_original_checkpoint() {
         let store = Store::open_in_memory().unwrap();
         store
@@ -1302,7 +1364,7 @@ mod tests {
         store
             .observe_account_targets("me", "g", &[channel("1")], "2026-01-01")
             .unwrap();
-        store.fail_account_target("me", "1", "2026-01-02", &serde_json::json!({"http_status":403,"discord_code":50001,"code":"forbidden","retryable":false})).unwrap();
+        store.fail_account_target("me", "1", "2026-01-02", &serde_json::json!({"error_source":"discord","http_status":403,"discord_code":50001,"code":"forbidden","retryable":false})).unwrap();
         let gaps = store
             .account_gap_page("me", None, Some("1"), None, 10)
             .unwrap();
@@ -1438,7 +1500,7 @@ mod tests {
                 "me",
                 "2",
                 "2026-01-03",
-                &serde_json::json!({"retryable":false,"code":"forbidden"}),
+                &serde_json::json!({"error_source":"discord","retryable":false,"discord_code":50013,"code":"forbidden"}),
             )
             .unwrap();
         store

@@ -52,6 +52,10 @@ pub(crate) struct RefetchReport {
     pub(crate) remaining_channels: Vec<Value>,
     pub(crate) next_refetch_before: HashMap<String, String>,
     pub(crate) failures: Vec<Value>,
+    /// Why the whole run stopped, when no single row is to blame (a rejected
+    /// credential). Row failures stay in `failures`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<Value>,
 }
 
 pub(crate) struct SqliteRefetchCache {
@@ -229,6 +233,7 @@ pub(crate) async fn run_refetch(
         remaining_channels: Vec::new(),
         next_refetch_before: refetch_before.clone(),
         failures: Vec::new(),
+        error: None,
     };
     progress.record(&report);
     let mut cache_failed: Option<StoreError> = None;
@@ -285,7 +290,14 @@ pub(crate) async fn run_refetch(
                         break;
                     }
                 },
-                Err(error) => report.failures.push(json!({"channel_id": channel, "message_id": id, "error": error.error_payload()})),
+                // The row keeps its cursor: the credential, not the row, failed.
+                Err(error) if error.is_credential_rejected() => {
+                    report.error = Some(error.error_payload());
+                    break;
+                }
+                Err(error) => {
+                    report.failures.push(json!({"channel_id": channel, "message_id": id, "error": error.error_payload()}));
+                }
             }
             before = Some(id.clone());
             report.next_refetch_before.insert(channel.clone(), id);
@@ -294,9 +306,14 @@ pub(crate) async fn run_refetch(
         if channel_exhausted && report.failures.len() == failures_before {
             report.channels_done += 1;
         }
-        if cache_failed.is_some() || cancel.is_cancelled() {
+        if cache_failed.is_some() || cancel.is_cancelled() || report.error.is_some() {
             break;
         }
+    }
+    if report.error.is_some() {
+        report.status = "failed";
+        progress.record(&report);
+        return report;
     }
     if cancel.is_cancelled() && cache_failed.is_none() {
         report.status = "cancelled";
@@ -450,6 +467,53 @@ mod tests {
         assert_eq!(report.attempted, 1);
         assert_eq!(report.next_refetch_before["200"], "20");
         assert_eq!(report.failures[0]["error"]["code"], "execution_withheld");
+    }
+
+    #[tokio::test]
+    async fn rejected_credential_stops_refetch_and_keeps_the_row_cursor() {
+        struct RejectedLookup(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl MessageLookup for RejectedLookup {
+            async fn lookup(&self, _: &str, _: &str) -> Result<LocatedMessage, LookupError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(LookupError::Api(Box::new(
+                    discord_api::ApiError::credential_rejected(
+                        discord_api::CredentialRejection {
+                            at: "2026-12-11T00:00:00.000Z".into(),
+                            via: discord_api::RejectionEvidence::Gateway { close_code: 4004 },
+                        },
+                        None,
+                    ),
+                )))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = legacy_store(&dir.path().join("test.sqlite"));
+        let lookup = RejectedLookup(std::sync::atomic::AtomicUsize::new(0));
+        let cache = SqliteRefetchCache::with_execution_policy(JobCache::new(store), None);
+        let report = run_refetch(
+            &cache,
+            &lookup,
+            &Progress::default(),
+            &["200".into(), "300".into()],
+            10,
+            &HashMap::new(),
+            &CancelSignal::new(),
+        )
+        .await;
+        assert_eq!(lookup.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(report.status, "failed");
+        assert!(report.failures.is_empty(), "a row was blamed");
+        let error = report.error.as_ref().unwrap();
+        assert_eq!(error["code"], "credential_rejected");
+        assert_eq!(error["action"], crate::credential::ACTION);
+        assert!(report.next_refetch_before.is_empty());
+        let ordinary = serde_json::to_value(RefetchReport {
+            error: None,
+            ..report
+        })
+        .unwrap();
+        assert!(ordinary.get("error").is_none(), "{ordinary}");
     }
 
     /// Withholds or fails policy reads once the scan has moved past its first chunk.

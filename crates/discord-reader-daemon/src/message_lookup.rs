@@ -25,9 +25,14 @@ pub(crate) enum LookupError {
 }
 
 impl LookupError {
+    /// Whether Discord rejected the credential, rather than this lookup.
+    pub(crate) fn is_credential_rejected(&self) -> bool {
+        matches!(self, Self::Api(api) if api.is_credential_rejected())
+    }
+
     pub(crate) fn error_payload(&self) -> Value {
         match self {
-            Self::Api(api) => json!(api),
+            Self::Api(api) => crate::credential::discord_failure(api),
             Self::NotObserved {
                 channel_id,
                 message_id,

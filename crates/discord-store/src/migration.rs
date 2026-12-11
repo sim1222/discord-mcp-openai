@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::sqlite::StoreError;
 
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 const V4_ADDED_COLUMNS: [(&str, &str); 4] = [
     ("channel_sync", "metadata_fetched_at"),
     ("channel_sync", "body_fetch_attempted_at"),
@@ -52,7 +52,7 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
         log_schema(conn, &database)?;
         return Ok(());
     }
-    if matches!(version, 2..=5) {
+    if matches!(version, 2..=6) {
         validate_versioned(conn, &canonical, version)?;
         let recorded: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
@@ -114,6 +114,9 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
             [],
         )?;
     }
+    if version < 7 && exists(&tx, "account_discovery_checkpoints")? {
+        release_discovery_blocks_except_thread_parents(&tx)?;
+    }
     if !had_fts {
         tx.execute(
             "INSERT INTO messages_fts(message_id, content) SELECT id, content FROM messages",
@@ -125,6 +128,58 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     log_schema(conn, &database)
+}
+
+/// Version 7 repair: before version 7 a rejected credential (HTTP 401) was
+/// recorded as a permanent discovery block. Release every block except
+/// `thread_parent:*`, so the next discovery cycle checks those resources
+/// again. Thread-parent blocks are kept: they are mostly genuine denials, and
+/// releasing them would re-probe thousands of parents at once. Checkpoints
+/// whose JSON cannot be parsed are left unchanged.
+fn release_discovery_blocks_except_thread_parents(conn: &Connection) -> Result<(), StoreError> {
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT account_user_id, scope_key, state_json FROM account_discovery_checkpoints",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut released = 0_usize;
+    for (user, scope, encoded) in rows {
+        let Ok(mut state) = serde_json::from_str::<serde_json::Value>(&encoded) else {
+            continue;
+        };
+        let Some(blocked) = state
+            .get_mut("blocked")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        let before = blocked.len();
+        blocked.retain(|key| {
+            key.as_str()
+                .is_some_and(|key| key.starts_with("thread_parent:"))
+        });
+        if blocked.len() == before {
+            continue;
+        }
+        released += before - blocked.len();
+        conn.execute(
+            "UPDATE account_discovery_checkpoints SET state_json=?3 WHERE account_user_id=?1 AND scope_key=?2",
+            rusqlite::params![user, scope, state.to_string()],
+        )?;
+    }
+    tracing::info!(
+        released,
+        "released discovery blocks other than thread parents (schema version 7)"
+    );
+    Ok(())
 }
 
 fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
@@ -371,7 +426,72 @@ mod tests {
         migrate(&mut conn, &schema).unwrap();
         let row: (String, String, bool) = conn.query_row("SELECT last_fetched_at,last_synced_message_id,metadata_fetched_at IS NULL AND body_fetch_attempted_at IS NULL AND body_last_success_at IS NULL FROM channel_sync", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(row, ("2026-01-01".into(), "10".into(), true));
-        assert_eq!(schema_version(&conn).unwrap(), 6);
+        assert_eq!(schema_version(&conn).unwrap(), 7);
+    }
+
+    #[test]
+    fn version_seven_releases_discovery_blocks_except_thread_parents_with_a_backup() {
+        let schema = format!("{SCHEMA} CREATE TABLE IF NOT EXISTS account_discovery_checkpoints(account_user_id TEXT NOT NULL, scope_key TEXT NOT NULL, state_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account_user_id,scope_key));");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.sqlite3");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&schema).unwrap();
+        conn.execute_batch(HISTORY).unwrap();
+        conn.execute_batch("INSERT INTO schema_migrations(version,applied_at) VALUES(6,'2026-01-01'); PRAGMA user_version=6;").unwrap();
+        let rows = [
+            ("me", "a", serde_json::json!({"pending":[{"Dms":null}],"completed_at":null,"failures":[{"code":"forbidden"}],"blocked":["guild_inventory","dm_inventory","guild:1","channel:2","thread_parent:3","thread_parent:4"]}).to_string()),
+            ("me", "b", serde_json::json!({"pending":[],"completed_at":"2026-01-01","failures":[],"blocked":["thread_parent:5","guild_inventory",7]}).to_string()),
+            ("me", "c", "not json".to_owned()),
+            ("me", "d", serde_json::json!({"pending":[],"failures":[]}).to_string()),
+        ];
+        for (user, scope, state) in &rows {
+            conn.execute(
+                "INSERT INTO account_discovery_checkpoints VALUES(?1,?2,?3,'2026-01-01')",
+                rusqlite::params![user, scope, state],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn, &schema).unwrap();
+        migrate(&mut conn, &schema).unwrap();
+        let state = |scope: &str| -> String {
+            conn.query_row(
+                "SELECT state_json FROM account_discovery_checkpoints WHERE scope_key=?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let a: serde_json::Value = serde_json::from_str(&state("a")).unwrap();
+        assert_eq!(
+            a["blocked"],
+            serde_json::json!(["thread_parent:3", "thread_parent:4"])
+        );
+        assert_eq!(a["pending"], serde_json::json!([{"Dms":null}]));
+        assert_eq!(a["failures"], serde_json::json!([{"code":"forbidden"}]));
+        let b: serde_json::Value = serde_json::from_str(&state("b")).unwrap();
+        assert_eq!(b["blocked"], serde_json::json!(["thread_parent:5"]));
+        assert_eq!(state("c"), "not json");
+        assert_eq!(state("d"), rows[3].2);
+        assert_eq!(schema_version(&conn).unwrap(), 7);
+        let backup: Option<String> = conn
+            .query_row(
+                "SELECT backup_path FROM schema_migrations WHERE version=7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let backup = Connection::open(backup.expect("populated cache is backed up")).unwrap();
+        let retained: String = backup
+            .query_row(
+                "SELECT state_json FROM account_discovery_checkpoints WHERE scope_key='a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            retained.contains("guild_inventory"),
+            "backup keeps the old blocks"
+        );
     }
 
     #[test]

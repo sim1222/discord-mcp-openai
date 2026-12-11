@@ -6,7 +6,9 @@
 //! - URLs are built exclusively from [`DiscordRequest`] (no arbitrary URL
 //!   function is exposed),
 //! - the credential is wrapped in [`Token`], which redacts itself in `Debug`,
-//!   `Display` and serialization, and is never placed in logs or errors.
+//!   `Display` and serialization, and is never placed in logs or errors,
+//! - once Discord rejects the credential (HTTP `401`, Gateway close `4004`),
+//!   no new request starts with it ([`crate::credential`]).
 
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -15,8 +17,12 @@ use tokio::time::Instant;
 use tracing::{debug, info, instrument, warn};
 
 use crate::{
+    account_observation::{
+        AccountObservation, AccountObserver, GatewayCredential, ObservationError,
+    },
+    credential::{Credential, CredentialRejection, CredentialStatus, RejectionEvidence},
     endpoints::{DiscordRequest, API_BASE, READ_ONLY_METHOD},
-    error::{ApiError, ClientMetrics},
+    error::{parse_discord_error_body, ApiError, ClientMetrics},
     rate_limit::{
         RateLimitError, RateLimiter, RequestPriority, WaitBudget, DEFAULT_MAX_CONCURRENT_REQUESTS,
         MAX_COOLDOWN,
@@ -32,9 +38,12 @@ const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Pre-waits longer than this are logged at `info`.
 const NOTABLE_PRE_WAIT: Duration = Duration::from_secs(5);
 
-/// Upper bound on the `429` body read for `retry_after` / `global`.
-const MAX_RATE_LIMIT_BODY: usize = 4096;
-const RATE_LIMIT_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on reading a `429` or `401` body for its JSON fields.
+const MAX_ERROR_BODY: usize = 4096;
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest Discord error `message` written to logs.
+const MAX_LOGGED_MESSAGE_CHARS: usize = 200;
 
 /// Rate-limit wait budget and overall deadline of one logical request.
 struct RequestPolicy {
@@ -113,6 +122,20 @@ pub enum DiscordError {
     MalformedToken,
     #[error("discord api error: status {status}, body: {body}")]
     Api { status: u16, body: String },
+    /// Discord rejected the credential. `http_status` and `discord_code` are
+    /// what this request itself received; both are `None` when the request
+    /// was never sent because an earlier rejection made it terminal.
+    #[error("discord rejected the credential; replace the token and restart")]
+    CredentialRejected {
+        rejection: Box<CredentialRejection>,
+        http_status: Option<u16>,
+        discord_code: Option<i64>,
+    },
+    /// The final attempt was answered `401` for a token that a Gateway
+    /// READY had already replaced. The current token was not judged, so
+    /// retrying the request may succeed.
+    #[error("discord refused a token that had already been replaced; retry the request")]
+    CredentialSuperseded { discord_code: Option<i64> },
     #[error("discord api rate limited; retry after {retry_after:?}")]
     RateLimited { retry_after: Duration },
     #[error("discord request exceeded its {0:?} deadline")]
@@ -152,8 +175,7 @@ pub enum TokenKind {
 /// Read-only Discord client.
 pub struct DiscordClient {
     http: reqwest::Client,
-    token: Token,
-    token_kind: TokenKind,
+    credential: Arc<Credential>,
     base: String,
     rate: RateLimiter,
     metrics: ClientMetrics,
@@ -162,17 +184,28 @@ pub struct DiscordClient {
 impl fmt::Debug for DiscordClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DiscordClient")
-            .field("token", &self.token)
-            .field("token_kind", &self.token_kind)
+            .field("credential", &self.credential)
             .field("base", &self.base)
             .finish_non_exhaustive()
     }
 }
 
+/// The `Authorization` header of one attempt and the token generation it carries.
+struct Authorization {
+    value: reqwest::header::HeaderValue,
+    generation: u64,
+}
+
 impl DiscordClient {
     /// Return the configured authentication scheme without exposing credentials.
     pub fn token_kind(&self) -> TokenKind {
-        self.token_kind
+        self.credential.kind()
+    }
+
+    /// Whether Discord rejected the credential, and whether a Discord-issued
+    /// replacement token is in use. Never touches the network.
+    pub fn credential_status(&self) -> CredentialStatus {
+        self.credential.status()
     }
 
     pub fn new(token: Token) -> Result<Self, DiscordError> {
@@ -201,8 +234,7 @@ impl DiscordClient {
             .map_err(|e| DiscordError::Transport(e.to_string()))?;
         Ok(Self {
             http,
-            token,
-            token_kind,
+            credential: Arc::new(Credential::new(token, token_kind)),
             base,
             rate: RateLimiter::new(max_concurrent_requests),
             metrics: ClientMetrics::default(),
@@ -217,15 +249,26 @@ impl DiscordClient {
     /// Value of the `Authorization` header, marked sensitive so HTTP layers
     /// redact it from their own debug/trace output. Kept private so the
     /// credential cannot escape through accidental formatting.
-    fn authorization_header(&self) -> Result<reqwest::header::HeaderValue, DiscordError> {
-        let raw = match self.token_kind {
-            TokenKind::User => self.token.expose().to_string(),
-            TokenKind::Bot => format!("Bot {}", self.token.expose()),
+    ///
+    /// This is the only way REST obtains the token, and it is called right
+    /// before every attempt: once the credential is rejected it fails, so no
+    /// request is sent with it.
+    fn authorization_header(&self, route: &str) -> Result<Authorization, DiscordError> {
+        let active = self
+            .credential
+            .active()
+            .map_err(|rejection| refused(route, rejection))?;
+        let raw = match self.credential.kind() {
+            TokenKind::User => active.token.expose().to_string(),
+            TokenKind::Bot => format!("Bot {}", active.token.expose()),
         };
         let mut value = reqwest::header::HeaderValue::from_str(&raw)
             .map_err(|_| DiscordError::MalformedToken)?;
         value.set_sensitive(true);
-        Ok(value)
+        Ok(Authorization {
+            value,
+            generation: active.generation,
+        })
     }
 
     /// Maximum HTTP attempts for one logical request, including rate-limit retries.
@@ -281,6 +324,10 @@ impl DiscordClient {
         // Lowest-layer guard: re-checked on every request.
         ensure_read_only(req.method())?;
         let path = req.path()?;
+        // Fail before waiting on a rate limit that a doomed request would queue behind.
+        if let Some(rejection) = self.credential.rejection() {
+            return Err(refused(&req.bucket_key(), rejection.clone()));
+        }
 
         let policy = RequestPolicy::for_priority(priority);
         let deadline = Instant::now() + policy.deadline;
@@ -321,6 +368,8 @@ impl DiscordClient {
             if budget.expired() {
                 return Err(DiscordError::DeadlineExceeded(deadline));
             }
+            // Taken after the rate-limit wait: a rejection during the wait stops this attempt.
+            let authorization = self.authorization_header(&route)?;
 
             debug!(attempt, "dispatching read-only discord request");
             self.metrics.record_request();
@@ -328,7 +377,7 @@ impl DiscordClient {
                 .http
                 .get(&url)
                 .query(&query)
-                .header(reqwest::header::AUTHORIZATION, self.authorization_header()?)
+                .header(reqwest::header::AUTHORIZATION, authorization.value)
                 .send()
                 .await
                 .map_err(transport_error)?;
@@ -338,12 +387,47 @@ impl DiscordClient {
             let remaining = header_u32(&headers, "x-ratelimit-remaining");
             let reset_after = header_secs(&headers, "x-ratelimit-reset-after");
 
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                // Tripped on the status line: no other request starts while the body is read.
+                let rejection = self.credential.reject(
+                    authorization.generation,
+                    RejectionEvidence::Rest {
+                        route: route.clone(),
+                        http_status: status.as_u16(),
+                        discord_code: None,
+                    },
+                );
+                self.rate.record(
+                    &key,
+                    remaining,
+                    reset_after,
+                    header_secs(&headers, "retry-after"),
+                );
+                let body = read_error_body(response).await;
+                drop(guard);
+                let (discord_code, _) = parse_discord_error_body(&body);
+                log_failed_response(&route, status.as_u16(), &body);
+                match rejection {
+                    Some(rejection) => {
+                        return Err(DiscordError::CredentialRejected {
+                            rejection: Box::new(rejection),
+                            http_status: Some(status.as_u16()),
+                            discord_code,
+                        })
+                    }
+                    // The token was superseded while this request was in flight.
+                    None if attempt < MAX_ATTEMPTS => continue,
+                    None => return Err(DiscordError::CredentialSuperseded { discord_code }),
+                }
+            }
+
             if status.as_u16() != 429 {
                 let retry_after = header_secs(&headers, "retry-after");
                 self.rate.record(&key, remaining, reset_after, retry_after);
                 let text = response.text().await.map_err(transport_error)?;
                 drop(guard);
                 if !status.is_success() {
+                    log_failed_response(&route, status.as_u16(), &text);
                     return Err(DiscordError::Api {
                         status: status.as_u16(),
                         body: truncate(text, 512),
@@ -360,7 +444,7 @@ impl DiscordClient {
                 // Close the window for other senders before awaiting the body.
                 self.apply_hit(&key, remaining, reset_after, &from_headers);
             }
-            let body = read_rate_limit_body(response).await;
+            let body = read_error_body(response).await;
             let hit = from_headers.merge_body(&body);
             if !applied_early || hit != from_headers {
                 self.apply_hit(&key, remaining, reset_after, &hit);
@@ -494,18 +578,43 @@ fn transport_error(error: reqwest::Error) -> DiscordError {
     DiscordError::Transport(error.without_url().to_string())
 }
 
-async fn read_rate_limit_body(mut response: reqwest::Response) -> String {
+/// A request refused before sending because the credential was rejected earlier.
+fn refused(route: &str, rejection: CredentialRejection) -> DiscordError {
+    debug!(route = %route, "discord request not sent: the credential was rejected earlier");
+    DiscordError::CredentialRejected {
+        rejection: Box::new(rejection),
+        http_status: None,
+        discord_code: None,
+    }
+}
+
+/// Log a non-success answer by route template, status, and Discord's JSON
+/// `code` and capped `message`. Never the body, the path with IDs, or headers.
+fn log_failed_response(route: &str, status: u16, body: &str) {
+    let (discord_code, message) = parse_discord_error_body(body);
+    let discord_message =
+        message.map(|m| m.chars().take(MAX_LOGGED_MESSAGE_CHARS).collect::<String>());
+    if status == 404 {
+        debug!(route = %route, status, discord_code, discord_message, "discord answered with an error");
+    } else {
+        warn!(route = %route, status, discord_code, discord_message, "discord answered with an error");
+    }
+}
+
+/// Read at most [`MAX_ERROR_BODY`] bytes within [`ERROR_BODY_TIMEOUT`]; a
+/// failed or slow read yields what arrived.
+async fn read_error_body(mut response: reqwest::Response) -> String {
     let mut body = Vec::new();
     let read = async {
         while let Ok(Some(chunk)) = response.chunk().await {
             body.extend_from_slice(&chunk);
-            if body.len() >= MAX_RATE_LIMIT_BODY {
+            if body.len() >= MAX_ERROR_BODY {
                 break;
             }
         }
     };
-    let _ = tokio::time::timeout(RATE_LIMIT_BODY_TIMEOUT, read).await;
-    body.truncate(MAX_RATE_LIMIT_BODY);
+    let _ = tokio::time::timeout(ERROR_BODY_TIMEOUT, read).await;
+    body.truncate(MAX_ERROR_BODY);
     String::from_utf8_lossy(&body).into_owned()
 }
 
@@ -527,17 +636,23 @@ fn secs_to_duration(secs: f64) -> Option<Duration> {
 /// Shared handle to the client.
 pub type SharedDiscordClient = Arc<DiscordClient>;
 
-impl crate::account_observation::AccountObserver for DiscordClient {
-    async fn observe_account(
-        &self,
-    ) -> Result<
-        crate::account_observation::AccountObservation,
-        crate::account_observation::ObservationError,
-    > {
-        if self.token_kind != TokenKind::User {
-            return Err(crate::account_observation::ObservationError::Unsupported);
+impl AccountObserver for DiscordClient {
+    /// The session takes its token through the credential right before
+    /// IDENTIFY and settles READY and close outcomes itself, so a rejected
+    /// credential never identifies and a dropped caller loses nothing.
+    async fn observe_account(&self) -> Result<AccountObservation, ObservationError> {
+        if self.credential.kind() != TokenKind::User {
+            return Err(ObservationError::Unsupported);
         }
-        crate::account_observation::observe(&self.token).await
+        // Cheap fast path: a rejected credential never opens a Gateway session.
+        if let Some(rejection) = self.credential.rejection() {
+            debug!("gateway observation not started: the credential was rejected earlier");
+            return Err(ObservationError::CredentialRejected(Box::new(
+                rejection.clone(),
+            )));
+        }
+        let credential: Arc<dyn GatewayCredential> = Arc::clone(&self.credential) as _;
+        crate::account_observation::observe(credential).await
     }
 }
 
@@ -593,7 +708,7 @@ mod tests {
                 4,
             )
             .unwrap();
-            let header = client.authorization_header().unwrap();
+            let header = client.authorization_header("GET /users/@me").unwrap().value;
             assert!(header.is_sensitive());
             assert!(!format!("{header:?}").contains(SECRET));
         }
@@ -619,29 +734,49 @@ mod tests {
 
     mod rate_limited_requests {
         use super::*;
+        use crate::account_observation::test_gateway;
         use std::sync::Mutex;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
-        type Responder = dyn Fn(&str) -> String + Send + Sync;
+        type Responder = dyn Fn(&str) -> Reply + Send + Sync;
+
+        /// A canned answer; `hold_open` keeps the connection open after it.
+        struct Reply {
+            bytes: String,
+            hold_open: bool,
+        }
 
         /// Local HTTP server answering each request line with `respond(path)`.
         struct MockDiscord {
             client: DiscordClient,
+            base: String,
             paths: Arc<Mutex<Vec<String>>>,
+            authorizations: Arc<Mutex<Vec<String>>>,
         }
 
         impl MockDiscord {
             async fn start(respond: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+                Self::start_with(move |path| Reply {
+                    bytes: respond(path),
+                    hold_open: false,
+                })
+                .await
+            }
+
+            async fn start_with(respond: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Self {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let base = format!("http://{}", listener.local_addr().unwrap());
                 let paths = Arc::new(Mutex::new(Vec::new()));
+                let authorizations = Arc::new(Mutex::new(Vec::new()));
                 let recorded = Arc::clone(&paths);
+                let recorded_auth = Arc::clone(&authorizations);
                 let respond: Arc<Responder> = Arc::new(respond);
                 tokio::spawn(async move {
                     loop {
                         let (stream, _) = listener.accept().await.unwrap();
                         let recorded = Arc::clone(&recorded);
+                        let recorded_auth = Arc::clone(&recorded_auth);
                         let respond = Arc::clone(&respond);
                         tokio::spawn(async move {
                             let (read, mut write) = stream.into_split();
@@ -651,23 +786,50 @@ mod tests {
                                 if line.is_empty() {
                                     break;
                                 }
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.eq_ignore_ascii_case("authorization") {
+                                        recorded_auth
+                                            .lock()
+                                            .unwrap()
+                                            .push(value.trim().to_string());
+                                    }
+                                }
                             }
                             let target = request_line.split(' ').nth(1).unwrap_or_default();
                             let path = target.split('?').next().unwrap_or_default().to_string();
-                            let response = respond(&path);
+                            let reply = respond(&path);
                             recorded.lock().unwrap().push(path);
-                            write.write_all(response.as_bytes()).await.unwrap();
+                            write.write_all(reply.bytes.as_bytes()).await.unwrap();
+                            if reply.hold_open {
+                                let _held = (lines, write);
+                                std::future::pending::<()>().await;
+                            }
                         });
                     }
                 });
                 let client = DiscordClient::with_options(
                     Token::new(SECRET).unwrap(),
                     TokenKind::User,
-                    base,
+                    base.clone(),
                     4,
                 )
                 .unwrap();
-                Self { client, paths }
+                Self {
+                    client,
+                    base,
+                    paths,
+                    authorizations,
+                }
+            }
+
+            /// Another client of this server, with its own credential state.
+            fn client_as(&self, kind: TokenKind) -> DiscordClient {
+                DiscordClient::with_options(Token::new(SECRET).unwrap(), kind, self.base.clone(), 4)
+                    .unwrap()
+            }
+
+            fn total_hits(&self) -> usize {
+                self.paths.lock().unwrap().len()
             }
 
             fn hits(&self, path: &str) -> usize {
@@ -919,6 +1081,462 @@ mod tests {
 
             let none = RateLimitHit::default().merge_body("not json");
             assert_eq!(none.retry_after(), DEFAULT_RETRY_AFTER);
+        }
+
+        const REPLACEMENT: &str = "FAKE-REPLACEMENT-TOKEN-DO-NOT-LOG";
+        const UNAUTHORIZED_BODY: &str =
+            r#"{"message":"401: Unauthorized","code":0,"echo":"BODY-SENTINEL"}"#;
+
+        fn unauthorized() -> String {
+            http(401, &[], UNAUTHORIZED_BODY)
+        }
+
+        fn is_refused(result: &Result<Value, DiscordError>) -> bool {
+            matches!(
+                result,
+                Err(DiscordError::CredentialRejected {
+                    http_status: None,
+                    discord_code: None,
+                    ..
+                })
+            )
+        }
+
+        #[derive(Clone, Default)]
+        struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for CapturedLogs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl CapturedLogs {
+            /// Capture every event on this thread (tests run on a current-thread runtime).
+            fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+                // A permanent level-less global dispatcher keeps tracing's cached max level and
+                // callsite interest from being lowered by other tests' short-lived subscribers.
+                let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+                let logs = Self::default();
+                let writer = logs.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .finish();
+                (logs, tracing::subscriber::set_default(subscriber))
+            }
+
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+
+        #[tokio::test]
+        async fn tripping_call_reports_its_401_and_later_calls_are_never_sent() {
+            let mock = MockDiscord::start(|path| match path {
+                "/users/@me" => unauthorized(),
+                _ => http(200, &[], "[]"),
+            })
+            .await;
+            let error = mock
+                .client
+                .execute_for(&DiscordRequest::GetCurrentUser)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "credential_rejected");
+            assert_eq!(error.error_source, crate::ErrorSource::Discord);
+            assert!(!error.retryable);
+            assert_eq!(error.http_status, Some(401));
+            assert_eq!(error.discord_code, Some(0));
+            let rejection = error.credential_rejection.clone().unwrap();
+            assert_eq!(
+                rejection.via,
+                RejectionEvidence::Rest {
+                    route: "GET /users/@me".into(),
+                    http_status: 401,
+                    discord_code: None
+                },
+                "the latch trips on the status line, before the body is read"
+            );
+            assert_eq!(
+                mock.client.credential_status().rejection,
+                Some(rejection.clone())
+            );
+
+            let refused = mock.client.execute_for(&messages("2")).await.unwrap_err();
+            assert_eq!(refused.code, "credential_rejected");
+            assert_eq!(refused.http_status, None, "an unsent call claims no 401");
+            assert_eq!(refused.discord_code, None);
+            assert_eq!(refused.credential_rejection, Some(rejection));
+            assert_eq!(mock.hits("/channels/2/messages"), 0);
+            assert_eq!(mock.client.metrics().snapshot().http_requests, 1);
+            let rendered = serde_json::to_string(&refused).unwrap();
+            assert!(!rendered.contains(SECRET));
+            assert!(!rendered.contains("BODY-SENTINEL"));
+        }
+
+        #[tokio::test]
+        async fn requests_waiting_on_a_rate_limit_or_started_later_never_reach_discord() {
+            let mock = MockDiscord::start(|path| match path {
+                "/channels/1/messages" => http(
+                    200,
+                    &[
+                        ("X-RateLimit-Remaining", "0"),
+                        ("X-RateLimit-Reset-After", "0.3"),
+                    ],
+                    "[]",
+                ),
+                "/channels/3/messages" => unauthorized(),
+                _ => http(200, &[], "[]"),
+            })
+            .await;
+            mock.client.execute(messages("1")).await.unwrap();
+            let waiting = mock.client.execute_background(messages("1"));
+            let trip = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                mock.client.execute(messages("3")).await
+            };
+            let (waiting, trip) = tokio::join!(waiting, trip);
+            assert!(matches!(
+                trip,
+                Err(DiscordError::CredentialRejected {
+                    http_status: Some(401),
+                    ..
+                })
+            ));
+            assert!(is_refused(&waiting), "the rate-limited request was sent");
+
+            let concurrent = futures::future::join_all(
+                (10..20).map(|id| mock.client.execute(messages(&id.to_string()))),
+            )
+            .await;
+            assert!(concurrent.iter().all(is_refused));
+            assert_eq!(mock.hits("/channels/1/messages"), 1);
+            assert_eq!(mock.total_hits(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_401_after_a_429_retry_trips_the_credential() {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let mock = MockDiscord::start(move |_| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    http(429, &[], r#"{"retry_after":0.05}"#)
+                } else {
+                    unauthorized()
+                }
+            })
+            .await;
+            let error = mock
+                .client
+                .execute_for_background(&messages("1"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "credential_rejected");
+            assert_eq!(error.http_status, Some(401));
+            assert_eq!(mock.hits("/channels/1/messages"), 2);
+            assert!(mock.client.credential_status().rejection.is_some());
+        }
+
+        #[tokio::test]
+        async fn a_401_whose_body_fails_to_read_still_trips() {
+            let mock = MockDiscord::start(|_| {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"code\":"
+                    .to_string()
+            })
+            .await;
+            let error = mock.client.execute_for(&messages("1")).await.unwrap_err();
+            assert_eq!(error.code, "credential_rejected");
+            assert_eq!(error.http_status, Some(401));
+            assert_eq!(error.discord_code, None);
+            assert!(is_refused(&mock.client.execute(messages("2")).await));
+            assert_eq!(mock.total_hits(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_401_dropped_while_its_body_is_read_still_trips() {
+            let mock = MockDiscord::start_with(|_| Reply {
+                bytes: "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4096\r\n\r\n{".into(),
+                hold_open: true,
+            })
+            .await;
+            let abandoned = tokio::time::timeout(
+                Duration::from_millis(300),
+                mock.client.execute(messages("1")),
+            )
+            .await;
+            assert!(abandoned.is_err(), "the body never completes");
+            let rejection = mock.client.credential_status().rejection.unwrap();
+            assert_eq!(
+                rejection.via,
+                RejectionEvidence::Rest {
+                    route: "GET /channels/{channel.id}/messages".into(),
+                    http_status: 401,
+                    discord_code: None
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn concurrent_401s_log_one_error_and_never_the_token_or_body() {
+            let (logs, _guard) = CapturedLogs::install();
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let results = futures::future::join_all(
+                (1..=8).map(|id| mock.client.execute(messages(&id.to_string()))),
+            )
+            .await;
+            assert!(results
+                .iter()
+                .all(|r| matches!(r, Err(DiscordError::CredentialRejected { .. }))));
+            assert!(is_refused(&mock.client.execute(messages("9")).await));
+            let text = logs.text();
+            assert!(!text.contains(SECRET), "token leaked into logs");
+            assert!(!text.contains("BODY-SENTINEL"), "body leaked into logs");
+            assert!(!text.contains("/channels/1/messages"), "raw path logged");
+            let errors: Vec<_> = text.lines().filter(|l| l.contains(" ERROR ")).collect();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("route=GET /channels/{channel.id}/messages"));
+            assert!(errors[0].contains("http_status=401"));
+            assert!(text
+                .lines()
+                .any(|l| l.contains(" DEBUG ") && l.contains("not sent")));
+            assert!(text.lines().any(|l| l.contains(" WARN ")
+                && l.contains("status=401")
+                && l.contains("discord_code=0")
+                && l.contains("discord_message=\"401: Unauthorized\"")));
+        }
+
+        #[tokio::test]
+        async fn forbidden_with_a_resource_code_does_not_trip() {
+            let mock = MockDiscord::start(|path| match path {
+                "/channels/1/messages" => {
+                    http(403, &[], r#"{"message":"Missing Access","code":50001}"#)
+                }
+                _ => http(200, &[], "[]"),
+            })
+            .await;
+            let error = mock.client.execute_for(&messages("1")).await.unwrap_err();
+            assert_eq!(error.code, "forbidden");
+            assert_eq!(error.credential_rejection, None);
+            assert!(mock.client.credential_status().rejection.is_none());
+            mock.client.execute(messages("2")).await.unwrap();
+            assert_eq!(mock.hits("/channels/2/messages"), 1);
+        }
+
+        #[tokio::test]
+        async fn forbidden_never_trips_for_user_or_bot_tokens_with_or_without_a_discord_code() {
+            const CLOUDFLARE: &str =
+                "<html><head><title>Access denied | Cloudflare</title></head></html>";
+            let mock = MockDiscord::start(|path| match path {
+                "/channels/1/messages" => {
+                    http(403, &[], r#"{"message":"Missing Access","code":50001}"#)
+                }
+                "/channels/2/messages" => http(403, &[], CLOUDFLARE),
+                _ => http(200, &[], "[]"),
+            })
+            .await;
+            for kind in [TokenKind::User, TokenKind::Bot] {
+                let client = mock.client_as(kind);
+                for (channel, discord_code) in [("1", Some(50001)), ("2", None)] {
+                    let error = client.execute_for(&messages(channel)).await.unwrap_err();
+                    assert_eq!(error.http_status, Some(403), "{kind:?} {channel}");
+                    assert_eq!(error.discord_code, discord_code, "{kind:?} {channel}");
+                    assert_eq!(error.credential_rejection, None, "{kind:?} {channel}");
+                    assert!(!error.is_credential_rejected(), "{kind:?} {channel}");
+                    assert!(client.credential_status().rejection.is_none());
+                }
+                client.execute(messages("3")).await.unwrap();
+            }
+            assert_eq!(mock.hits("/channels/3/messages"), 2);
+        }
+
+        /// A Gateway session identifying with the mock client's credential.
+        async fn gateway_session(
+            mock: &MockDiscord,
+        ) -> (
+            test_gateway::Socket,
+            test_gateway::Answer,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let (client, server) = test_gateway::connection().await;
+            let (answer, session) = test_gateway::spawn_session(
+                client,
+                Arc::clone(&mock.client.credential) as _,
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+            );
+            (server, answer, session)
+        }
+
+        #[tokio::test]
+        async fn ready_auth_token_is_adopted_even_when_the_caller_stopped_waiting() {
+            let (logs, _guard) = CapturedLogs::install();
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            mock.client.execute(messages("1")).await.unwrap();
+            let (mut server, answer, session) = gateway_session(&mock).await;
+            assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+            drop(answer);
+            test_gateway::ready(&mut server, Some(REPLACEMENT)).await;
+            session.await.unwrap();
+
+            mock.client.execute(messages("2")).await.unwrap();
+            let sent = mock.authorizations.lock().unwrap().clone();
+            assert!(sent.len() == 2);
+            assert!(
+                sent[0] == SECRET,
+                "the first request used the configured token"
+            );
+            assert!(sent[1] == REPLACEMENT, "later requests use the READY token");
+            let status = serde_json::to_value(mock.client.credential_status()).unwrap();
+            assert_eq!(status["status"], "ok");
+            assert_eq!(status["rotated"], true);
+            assert!(status["rotated_at"].is_string());
+            let text = logs.text();
+            let rendered = format!("{:?} {status} {text}", mock.client);
+            assert!(!rendered.contains(REPLACEMENT), "replacement token leaked");
+            assert!(!rendered.contains(SECRET), "configured token leaked");
+            assert!(text.contains("auth_token_present=true"));
+            assert!(text.contains("auth_token_rejected=false"));
+            assert!(text.contains("superseded"));
+        }
+
+        #[tokio::test]
+        async fn ready_without_auth_token_changes_nothing() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            let (mut server, answer, session) = gateway_session(&mock).await;
+            assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+            test_gateway::ready(&mut server, None).await;
+            assert_eq!(answer.await.unwrap().unwrap().account_user_id, "7");
+            session.await.unwrap();
+            mock.client.execute(messages("1")).await.unwrap();
+            let sent = mock.authorizations.lock().unwrap().clone();
+            assert!(sent.len() == 1 && sent[0] == SECRET);
+            assert_eq!(mock.client.credential_status().rotated_at, None);
+        }
+
+        #[tokio::test]
+        async fn a_rest_401_before_hello_keeps_identify_off_the_wire() {
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let (mut server, answer, session) = gateway_session(&mock).await;
+            mock.client.execute(messages("1")).await.unwrap_err();
+            assert_eq!(
+                test_gateway::hello(&mut server, 10_000).await,
+                None,
+                "IDENTIFY was sent with a rejected token"
+            );
+            let result = answer.await.unwrap();
+            assert!(
+                matches!(result, Err(ObservationError::CredentialRejected(_))),
+                "{result:?}"
+            );
+            session.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn close_4004_rejects_the_credential_even_when_the_caller_stopped_waiting() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            let (mut server, answer, session) = gateway_session(&mock).await;
+            assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+            drop(answer);
+            test_gateway::close(&mut server, 4004).await;
+            session.await.unwrap();
+            let rejection = mock.client.credential_status().rejection.unwrap();
+            assert_eq!(
+                rejection.via,
+                RejectionEvidence::Gateway { close_code: 4004 }
+            );
+            assert!(is_refused(&mock.client.execute(messages("1")).await));
+            assert_eq!(mock.total_hits(), 0);
+        }
+
+        #[tokio::test]
+        async fn other_gateway_closes_keep_their_code_and_leave_the_credential_alone() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            for code in [4000, 4008, 4009, 4010, 4014] {
+                let (mut server, answer, session) = gateway_session(&mock).await;
+                assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+                test_gateway::close(&mut server, code).await;
+                let result = answer.await.unwrap();
+                assert!(
+                    matches!(result, Err(ObservationError::Closed { code: Some(c), .. }) if c == code),
+                    "{code}: {result:?}"
+                );
+                session.await.unwrap();
+            }
+            assert!(mock.client.credential_status().rejection.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_stalled_401_body_stops_requests_started_after_its_status_line() {
+            let mock = MockDiscord::start_with(|path| match path {
+                "/channels/1/messages" => Reply {
+                    bytes: "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4096\r\n\r\n{".into(),
+                    hold_open: true,
+                },
+                _ => Reply {
+                    bytes: http(200, &[], "[]"),
+                    hold_open: false,
+                },
+            })
+            .await;
+            let stalled = mock.client.execute(messages("1"));
+            let later = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                mock.client.execute(messages("2")).await
+            };
+            let (stalled, later) = tokio::join!(stalled, later);
+            assert!(is_refused(&later), "{later:?}");
+            assert_eq!(mock.hits("/channels/2/messages"), 0);
+            assert!(matches!(
+                stalled,
+                Err(DiscordError::CredentialRejected {
+                    http_status: Some(401),
+                    ..
+                })
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_final_401_for_a_replaced_token_is_superseded_not_rejected() {
+            let shared: Arc<std::sync::OnceLock<Arc<Credential>>> = Arc::default();
+            let rotating = Arc::clone(&shared);
+            let issued = std::sync::atomic::AtomicUsize::new(0);
+            let mock = MockDiscord::start(move |_| {
+                // Every attempt is answered after a READY replaced the token it carried.
+                let credential = rotating.get().unwrap();
+                let (generation, _) = credential.identify_token().unwrap();
+                let n = issued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let token = Token::new(format!("FAKE-ROTATED-TOKEN-{n}")).unwrap();
+                credential.on_ready(generation, Some(token));
+                unauthorized()
+            })
+            .await;
+            shared
+                .set(Arc::clone(&mock.client.credential))
+                .unwrap_or_else(|_| unreachable!());
+            let error = mock.client.execute_for(&messages("1")).await.unwrap_err();
+            assert_eq!(error.code, "credential_superseded");
+            assert!(error.retryable);
+            assert!(error.is_credential_superseded());
+            assert!(!error.is_credential_rejected());
+            assert_eq!(error.http_status, Some(401));
+            assert_eq!(error.discord_code, Some(0));
+            assert_eq!(mock.hits("/channels/1/messages"), 3);
+            assert!(mock.client.credential_status().rejection.is_none());
+        }
+
+        #[tokio::test]
+        async fn rejected_credential_never_opens_a_gateway_session() {
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            mock.client.execute(messages("1")).await.unwrap_err();
+            let started = Instant::now();
+            let error = mock.client.observe_account().await.unwrap_err();
+            assert!(matches!(error, ObservationError::CredentialRejected(_)));
+            assert!(started.elapsed() < Duration::from_millis(100));
         }
     }
 }

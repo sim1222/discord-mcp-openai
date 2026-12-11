@@ -171,11 +171,17 @@ enum Outcome<'a> {
 /// `method` must be a known method name or a fixed label, never raw input.
 fn log_completion(method: &str, elapsed: Duration, outcome: Outcome<'_>) {
     let elapsed_ms = elapsed_ms(elapsed);
-    let (status, rpc_code, error_code) = match outcome {
-        Outcome::Ok => ("ok", None, None),
-        Outcome::Completed => ("completed", None, None),
-        Outcome::Error(error) => ("error", Some(error.code), error_code(error)),
+    let (status, rpc_code, error_code, discord) = match outcome {
+        Outcome::Ok => ("ok", None, None, DiscordAnswer::default()),
+        Outcome::Completed => ("completed", None, None, DiscordAnswer::default()),
+        Outcome::Error(error) => (
+            "error",
+            Some(error.code),
+            error_code(error),
+            DiscordAnswer::of(error),
+        ),
     };
+    let (http_status, discord_code) = (discord.http_status, discord.discord_code);
     let timed_out = error_code.is_some_and(is_timeout_code);
     if timed_out || elapsed > SLOW_RPC {
         tracing::warn!(
@@ -184,6 +190,8 @@ fn log_completion(method: &str, elapsed: Duration, outcome: Outcome<'_>) {
             outcome = status,
             rpc_code,
             error_code,
+            http_status,
+            discord_code,
             "rpc completed"
         );
     } else if method == "ping" {
@@ -202,8 +210,32 @@ fn log_completion(method: &str, elapsed: Duration, outcome: Outcome<'_>) {
             outcome = status,
             rpc_code,
             error_code,
+            http_status,
+            discord_code,
             "rpc completed"
         );
+    }
+}
+
+/// HTTP status and Discord JSON code of an error that came from Discord.
+#[derive(Default)]
+struct DiscordAnswer {
+    http_status: Option<u64>,
+    discord_code: Option<i64>,
+}
+
+impl DiscordAnswer {
+    fn of(error: &RpcError) -> Self {
+        let Some(detail) = error.data.as_ref().and_then(|data| data.get("error")) else {
+            return Self::default();
+        };
+        if detail["error_source"] != "discord" {
+            return Self::default();
+        }
+        Self {
+            http_status: detail["http_status"].as_u64(),
+            discord_code: detail["discord_code"].as_i64(),
+        }
     }
 }
 
@@ -315,7 +347,10 @@ mod tests {
             unreachable!()
         }
         async fn list_dms(&self) -> Result<Value, RpcError> {
-            unreachable!()
+            Err(RpcError::structured(
+                -32000,
+                json!({"error":{"error_source":"discord","code":"credential_rejected","http_status":401,"discord_code":0,"retryable":false}}),
+            ))
         }
         async fn recent_messages(&self, _: ChannelParams) -> Result<Value, RpcError> {
             unreachable!()
@@ -606,6 +641,42 @@ mod tests {
         assert!(lines[0].contains("method=\"list_guilds\""), "{}", lines[0]);
         assert!(lines[0].contains("elapsed_ms="), "{}", lines[0]);
         assert!(lines[0].contains("outcome=\"ok\""), "{}", lines[0]);
+    }
+
+    #[tokio::test]
+    async fn discord_errors_log_their_http_status_and_discord_code() {
+        let (logs, _guard) = CapturedLogs::install(tracing::Level::DEBUG);
+        let mut harness = connect(ServerConfig::default());
+        send(
+            &mut harness.client,
+            &[
+                json!({"id": 1, "method": "list_dms"}),
+                json!({"id": 2, "method": "list_guilds"}),
+            ],
+        )
+        .await;
+        read_responses(harness.client, 2).await;
+        harness.server.await.unwrap().unwrap();
+        let lines: Vec<_> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("rpc completed"))
+            .collect();
+        let failed = lines
+            .iter()
+            .find(|line| line.contains("method=\"list_dms\""))
+            .expect("list_dms logged");
+        assert!(
+            failed.contains("error_code=\"credential_rejected\""),
+            "{failed}"
+        );
+        assert!(failed.contains("http_status=401"), "{failed}");
+        assert!(failed.contains("discord_code=0"), "{failed}");
+        let ok = lines
+            .iter()
+            .find(|line| line.contains("method=\"list_guilds\""))
+            .expect("list_guilds logged");
+        assert!(!ok.contains("http_status"), "{ok}");
     }
 
     #[tokio::test]

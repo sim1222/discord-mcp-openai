@@ -1,11 +1,12 @@
 //! Account read-state observations from Discord's user Gateway.
 
-use crate::{types::Channel, Token};
+use crate::{credential::CredentialRejection, types::Channel, Token};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{future::Future, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message as Frame;
+use tracing::{debug, warn};
 
 /// An observed Discord channel read position and notification count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +41,27 @@ pub trait AccountObserver {
     ) -> impl Future<Output = Result<AccountObservation, ObservationError>> + Send;
 }
 
+/// What a Gateway session needs from the credential it identifies with.
+///
+/// The session reports READY and close outcomes through this port itself,
+/// before it answers its caller, so they take effect even when the caller
+/// stopped waiting.
+pub(crate) trait GatewayCredential: Send + Sync {
+    /// The token to IDENTIFY with now and its generation, or the rejection
+    /// that forbids sending it. Called right before IDENTIFY is sent.
+    fn identify_token(&self) -> Result<(u64, Token), CredentialRejection>;
+    /// READY arrived for the session identified with `generation`;
+    /// `replacement` is its `auth_token`, when Discord issued a usable one.
+    fn on_ready(&self, generation: u64, replacement: Option<Token>);
+    /// The Gateway closed the session identified with `generation`. Returns
+    /// the rejection in force when this close rejected the credential.
+    fn on_close(&self, generation: u64, close_code: u16) -> Option<CredentialRejection>;
+}
+
 /// Fixed failure categories never contain credentials or remote payloads.
+///
+/// [`ObservationError::Closed`] keeps Discord's close reason, capped at 100
+/// characters, for logs; its `Display` omits it.
 #[derive(Debug, thiserror::Error)]
 pub enum ObservationError {
     #[error("account read state requires user authentication")]
@@ -49,10 +70,58 @@ pub enum ObservationError {
     Transport,
     #[error("gateway observation timed out")]
     Timeout,
-    #[error("gateway session rejected or closed")]
-    SessionRejected,
+    /// The Gateway closed the session; `code` is `None` without a close code.
+    #[error("gateway closed the session ({})", match .code {
+        Some(code) => format!("close code {code}"),
+        None => "no close code".to_owned(),
+    })]
+    Closed { code: Option<u16>, reason: String },
+    /// Opcode 9: Discord invalidated the session.
+    #[error("gateway invalidated the session")]
+    InvalidSession,
+    /// Opcode 7: Discord asked the client to reconnect.
+    #[error("gateway requested a reconnect")]
+    ReconnectRequested,
+    /// A heartbeat went unacknowledged for a whole interval.
+    #[error("gateway stopped acknowledging heartbeats")]
+    HeartbeatTimeout,
+    /// The WebSocket upgrade was answered with a non-101 HTTP status.
+    #[error("gateway refused the websocket upgrade (HTTP {http_status})")]
+    UpgradeRejected { http_status: u16 },
     #[error("gateway returned an invalid account observation")]
     InvalidPayload,
+    /// Discord rejected the credential; no new request starts with it.
+    #[error("discord rejected the credential")]
+    CredentialRejected(Box<CredentialRejection>),
+}
+
+/// Longest close reason kept in [`ObservationError::Closed`].
+pub(crate) const MAX_CLOSE_REASON_CHARS: usize = 100;
+
+/// What READY says about the credential. Kept out of [`AccountObservation`]
+/// so the replacement token is never serialized or stored.
+#[derive(Debug)]
+struct ReadyCredential {
+    /// READY `auth_token`, when it is a usable token.
+    replacement: Option<Token>,
+    /// Whether READY carried a non-null `auth_token`, usable or not.
+    auth_token_present: bool,
+    /// Whether READY carried a non-null `required_action`.
+    required_action: bool,
+}
+
+impl ReadyCredential {
+    fn from_ready(value: &Value) -> Self {
+        let present = |field: &str| value.get(field).is_some_and(|v| !v.is_null());
+        Self {
+            replacement: value
+                .get("auth_token")
+                .and_then(Value::as_str)
+                .and_then(|raw| Token::new(raw).ok()),
+            auth_token_present: present("auth_token"),
+            required_action: present("required_action"),
+        }
+    }
 }
 
 fn snowflake(value: &Value) -> Option<String> {
@@ -191,8 +260,14 @@ impl GatewayReadOperation<'_> {
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub(crate) async fn observe(token: &Token) -> Result<AccountObservation, ObservationError> {
-    let token = token.clone();
+/// Observe the account through one Gateway session identified with `credential`.
+///
+/// The session runs in its own task and settles READY and close outcomes
+/// through `credential` before answering, so dropping this future never
+/// loses a token rotation or a rejection.
+pub(crate) async fn observe(
+    credential: Arc<dyn GatewayCredential>,
+) -> Result<AccountObservation, ObservationError> {
     let (response, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + OBSERVATION_TIMEOUT;
@@ -203,12 +278,15 @@ pub(crate) async fn observe(token: &Token) -> Result<AccountObservation, Observa
         };
         match connection {
             Ok(Ok((socket, _))) => {
-                observe_socket(socket, token, response, deadline, CLEANUP_TIMEOUT).await;
+                observe_socket(socket, credential, response, deadline, CLEANUP_TIMEOUT).await;
             }
-            Ok(Err(_)) => {
-                let _ = response.send(Err(ObservationError::Transport));
+            Ok(Err(error)) => {
+                let error = upgrade_failure(error);
+                log_failure(&error);
+                let _ = response.send(Err(error));
             }
             Err(_) => {
+                log_failure(&ObservationError::Timeout);
                 let _ = response.send(Err(ObservationError::Timeout));
             }
         }
@@ -216,31 +294,105 @@ pub(crate) async fn observe(token: &Token) -> Result<AccountObservation, Observa
     receiver.await.unwrap_or(Err(ObservationError::Transport))
 }
 
+/// Keep the HTTP status of a refused upgrade; other connect failures are transport.
+fn upgrade_failure(error: tokio_tungstenite::tungstenite::Error) -> ObservationError {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            ObservationError::UpgradeRejected {
+                http_status: response.status().as_u16(),
+            }
+        }
+        _ => ObservationError::Transport,
+    }
+}
+
+fn closed(frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> ObservationError {
+    match frame {
+        Some(frame) => ObservationError::Closed {
+            code: Some(u16::from(frame.code)),
+            reason: frame.reason.chars().take(MAX_CLOSE_REASON_CHARS).collect(),
+        },
+        None => ObservationError::Closed {
+            code: None,
+            reason: String::new(),
+        },
+    }
+}
+
+/// Log how a session failed. Never the frames: IDENTIFY carries the token.
+fn log_failure(error: &ObservationError) {
+    match error {
+        ObservationError::Closed { code, reason } => {
+            warn!(close_code = *code, reason = %reason, "gateway closed the session");
+        }
+        ObservationError::InvalidSession => warn!("gateway invalidated the session"),
+        ObservationError::ReconnectRequested => warn!("gateway requested a reconnect"),
+        ObservationError::HeartbeatTimeout => warn!("gateway stopped acknowledging heartbeats"),
+        ObservationError::UpgradeRejected { http_status } => {
+            warn!(
+                http_status = *http_status,
+                "gateway refused the websocket upgrade"
+            );
+        }
+        ObservationError::CredentialRejected(_) => {
+            debug!("gateway session ended: the credential is rejected");
+        }
+        ObservationError::Unsupported
+        | ObservationError::Transport
+        | ObservationError::Timeout
+        | ObservationError::InvalidPayload => warn!(error = %error, "gateway observation failed"),
+    }
+}
+
+/// Why a session stopped without an observation.
+enum SessionError {
+    /// The caller stopped waiting before IDENTIFY was sent: nothing was
+    /// decided, so nothing is reported.
+    Abandoned,
+    Failed(ObservationError),
+}
+
+impl From<ObservationError> for SessionError {
+    fn from(error: ObservationError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Run one session on a connected socket: settle its outcome through
+/// `credential`, answer the caller, then close the socket.
 async fn observe_socket<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
-    token: Token,
+    credential: Arc<dyn GatewayCredential>,
     mut response: tokio::sync::oneshot::Sender<Result<AccountObservation, ObservationError>>,
     deadline: tokio::time::Instant,
     cleanup_timeout: Duration,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let result = tokio::select! {
-        _ = response.closed() => None,
-        result = tokio::time::timeout_at(deadline, receive_ready_events(&mut socket, &token)) => {
-            Some(result.unwrap_or(Err(ObservationError::Timeout)))
-        }
+    let outcome = {
+        let abandoned = std::pin::pin!(response.closed());
+        let session = receive_ready_events(&mut socket, &*credential, abandoned);
+        tokio::time::timeout_at(deadline, session)
+            .await
+            .unwrap_or(Err(SessionError::Failed(ObservationError::Timeout)))
     };
+    match outcome {
+        Ok(observation) => {
+            let _ = response.send(Ok(observation));
+        }
+        Err(SessionError::Failed(error)) => {
+            log_failure(&error);
+            let _ = response.send(Err(error));
+        }
+        Err(SessionError::Abandoned) => {}
+    }
     let cleanup = tokio::time::timeout(cleanup_timeout, close_observation(&mut socket)).await;
     let outcome = match cleanup {
         Ok(Ok(())) => "completed",
         Ok(Err(())) => "transport_failed",
         Err(_) => "timed_out",
     };
-    tracing::debug!(operation = "gateway_observation_cleanup", outcome);
-    if let Some(result) = result {
-        let _ = response.send(result);
-    }
+    debug!(operation = "gateway_observation_cleanup", outcome);
 }
 
 async fn close_observation<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Result<(), ()>
@@ -292,52 +444,137 @@ async fn receive_ready_bounded<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (response, receiver) = tokio::sync::oneshot::channel();
-    tokio::spawn(observe_socket(
-        socket,
+    let credential = Arc::new(crate::credential::Credential::new(
         token.clone(),
-        response,
-        tokio::time::Instant::now() + observation_timeout,
-        cleanup_timeout,
+        crate::TokenKind::User,
     ));
-    receiver.await.unwrap_or(Err(ObservationError::Transport))
+    let (answer, _session) =
+        test_gateway::spawn_session(socket, credential, observation_timeout, cleanup_timeout);
+    answer.await.unwrap_or(Err(ObservationError::Transport))
 }
 
-async fn receive_ready_events<S>(
+/// In-memory Gateway sessions for tests.
+#[cfg(test)]
+pub(crate) mod test_gateway {
+    use super::*;
+
+    /// The answer a session sends its caller.
+    pub(crate) type Answer =
+        tokio::sync::oneshot::Receiver<Result<AccountObservation, ObservationError>>;
+    pub(crate) type Socket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    /// A connected (client, Gateway) socket pair.
+    pub(crate) async fn connection() -> (Socket, Socket) {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        (client, server)
+    }
+
+    /// Run one session on `socket` as [`observe`] does once connected.
+    /// Dropping the answer is the caller giving up; the task ends when the
+    /// session, including its cleanup, is over.
+    pub(crate) fn spawn_session<S>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        credential: Arc<dyn GatewayCredential>,
+        observation_timeout: Duration,
+        cleanup_timeout: Duration,
+    ) -> (Answer, tokio::task::JoinHandle<()>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (response, answer) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(observe_socket(
+            socket,
+            credential,
+            response,
+            tokio::time::Instant::now() + observation_timeout,
+            cleanup_timeout,
+        ));
+        (answer, session)
+    }
+
+    /// Send HELLO; returns the op of the client's next text frame, or
+    /// `None` when the client closed instead.
+    pub(crate) async fn hello(server: &mut Socket, heartbeat_interval: u64) -> Option<u64> {
+        server
+            .send(Frame::Text(
+                json!({"op":10,"d":{"heartbeat_interval":heartbeat_interval}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        match server.next().await?.ok()? {
+            Frame::Text(text) => serde_json::from_str::<Value>(&text).ok()?["op"].as_u64(),
+            _ => None,
+        }
+    }
+
+    /// Answer IDENTIFY with READY, carrying `auth_token` when given.
+    pub(crate) async fn ready(server: &mut Socket, auth_token: Option<&str>) {
+        let ready = json!({"op":0,"t":"READY","s":1,"d":{"user":{"id":"7"},"auth_token":auth_token,"read_state":{"partial":false,"entries":[]},"guilds":[],"private_channels":[]}});
+        server
+            .send(Frame::Text(ready.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    /// Close the session with `code`.
+    pub(crate) async fn close(server: &mut Socket, code: u16) {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        server
+            .close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "".into(),
+            }))
+            .await
+            .unwrap();
+    }
+}
+
+/// Read the session up to READY. IDENTIFY takes the token from `credential`
+/// right before it is sent; READY and close are settled through it. Until
+/// IDENTIFY is sent the session stops as soon as `abandoned` completes;
+/// afterwards it runs to READY, a close or its deadline regardless.
+async fn receive_ready_events<S, A>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
-    token: &Token,
-) -> Result<AccountObservation, ObservationError>
+    credential: &dyn GatewayCredential,
+    mut abandoned: Pin<&mut A>,
+) -> Result<AccountObservation, SessionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    A: Future<Output = ()>,
 {
     let mut seq = None;
-    let mut heartbeat = None;
+    let mut heartbeat: Option<tokio::time::Instant> = None;
     let mut heartbeat_interval = Duration::from_secs(30);
     let mut heartbeat_pending = false;
-    let mut identified = false;
+    // The generation IDENTIFY was sent with.
+    let mut identified: Option<u64> = None;
     loop {
-        let frame = if let Some(at) = heartbeat {
-            tokio::select! {
-                frame = socket.next() => frame,
-                _ = tokio::time::sleep_until(at) => {
-                    if heartbeat_pending { return Err(ObservationError::SessionRejected); }
-                    socket.send(Frame::Text(GatewayReadOperation::Heartbeat(seq).payload().to_string().into())).await.map_err(|_| ObservationError::Transport)?;
-                    heartbeat_pending=true;
-                    heartbeat = Some(tokio::time::Instant::now()+heartbeat_interval);
-                    continue;
-                }
+        let heartbeat_at =
+            heartbeat.unwrap_or_else(|| tokio::time::Instant::now() + heartbeat_interval);
+        let frame = tokio::select! {
+            biased;
+            _ = abandoned.as_mut(), if identified.is_none() => return Err(SessionError::Abandoned),
+            frame = socket.next() => frame,
+            _ = tokio::time::sleep_until(heartbeat_at), if heartbeat.is_some() => {
+                if heartbeat_pending { return Err(ObservationError::HeartbeatTimeout.into()); }
+                socket.send(Frame::Text(GatewayReadOperation::Heartbeat(seq).payload().to_string().into())).await.map_err(|_| ObservationError::Transport)?;
+                heartbeat_pending=true;
+                heartbeat = Some(tokio::time::Instant::now()+heartbeat_interval);
+                continue;
             }
-        } else {
-            socket.next().await
         };
         let frame = frame
-            .ok_or(ObservationError::SessionRejected)?
+            .ok_or_else(|| closed(None))?
             .map_err(|_| ObservationError::Transport)?;
-        let Frame::Text(text) = frame else {
-            if matches!(frame, Frame::Close(_)) {
-                return Err(ObservationError::SessionRejected);
-            }
-            continue;
+        let text = match frame {
+            Frame::Text(text) => text,
+            Frame::Close(frame) => return Err(settle_close(credential, identified, closed(frame))),
+            _ => continue,
         };
         let event: Value =
             serde_json::from_str(&text).map_err(|_| ObservationError::InvalidPayload)?;
@@ -345,23 +582,28 @@ where
             seq = Some(s);
         }
         match event["op"].as_u64() {
-            Some(10) if !identified => {
+            Some(10) if identified.is_none() => {
                 let interval = event["d"]["heartbeat_interval"]
                     .as_u64()
                     .filter(|n| *n > 0)
                     .ok_or(ObservationError::InvalidPayload)?;
                 heartbeat_interval = Duration::from_millis(interval);
                 heartbeat = Some(tokio::time::Instant::now() + heartbeat_interval);
+                // Taken now, not when the session started: a rejection during
+                // connect or HELLO keeps the token off the wire.
+                let (generation, token) = credential.identify_token().map_err(|rejection| {
+                    ObservationError::CredentialRejected(Box::new(rejection))
+                })?;
                 socket
                     .send(Frame::Text(
-                        GatewayReadOperation::Identify(token)
+                        GatewayReadOperation::Identify(&token)
                             .payload()
                             .to_string()
                             .into(),
                     ))
                     .await
                     .map_err(|_| ObservationError::Transport)?;
-                identified = true;
+                identified = Some(generation);
             }
             Some(1) => {
                 socket
@@ -377,13 +619,49 @@ where
                 heartbeat = Some(tokio::time::Instant::now() + heartbeat_interval);
             }
             Some(11) => heartbeat_pending = false,
-            Some(7 | 9) => return Err(ObservationError::SessionRejected),
+            Some(7) => return Err(ObservationError::ReconnectRequested.into()),
+            Some(9) => return Err(ObservationError::InvalidSession.into()),
             Some(0) if event["t"] == "READY" => {
+                // A READY without IDENTIFY belongs to no token of ours.
+                let generation = identified.ok_or(ObservationError::InvalidPayload)?;
+                let ready = ReadyCredential::from_ready(&event["d"]);
+                warn!(
+                    auth_token_present = ready.auth_token_present,
+                    auth_token_rejected = ready.auth_token_present && ready.replacement.is_none(),
+                    required_action_present = ready.required_action,
+                    "gateway READY received"
+                );
+                credential.on_ready(generation, ready.replacement);
                 let at = chrono::Utc::now().to_rfc3339();
-                return AccountObservation::from_ready(&event["d"], &at);
+                return Ok(AccountObservation::from_ready(&event["d"], &at)?);
             }
             _ => {}
         }
+    }
+}
+
+/// A close after IDENTIFY is reported through `credential`, which decides
+/// whether it rejected the credential.
+fn settle_close(
+    credential: &dyn GatewayCredential,
+    identified: Option<u64>,
+    error: ObservationError,
+) -> SessionError {
+    let (
+        Some(generation),
+        ObservationError::Closed {
+            code: Some(code), ..
+        },
+    ) = (identified, &error)
+    else {
+        return error.into();
+    };
+    match credential.on_close(generation, *code) {
+        Some(rejection) => {
+            log_failure(&error);
+            ObservationError::CredentialRejected(Box::new(rejection)).into()
+        }
+        None => error.into(),
     }
 }
 
@@ -544,6 +822,7 @@ mod tests {
             let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
             let token = Token::new("test-token").unwrap();
             let task = tokio::spawn(async move { receive_ready(client, &token).await });
+            assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
             let event = if ready {
                 json!({"op":0,"t":"READY","d":{"user":{"id":"7"},"read_state":{"partial":false,"entries":[]},"guilds":[],"private_channels":[]}})
             } else {
@@ -558,7 +837,7 @@ mod tests {
             if ready {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(ObservationError::SessionRejected)));
+                assert!(matches!(result, Err(ObservationError::InvalidSession)));
             }
         }
     }
@@ -613,7 +892,10 @@ mod tests {
         assert_normal_close(&mut server).await;
         assert!(matches!(
             task.await.unwrap(),
-            Err(ObservationError::SessionRejected)
+            Err(ObservationError::Closed {
+                code: Some(1000),
+                ..
+            })
         ));
     }
 
@@ -724,5 +1006,238 @@ mod tests {
                 .unwrap();
         assert_eq!(observation.account_user_id, "7");
         task.await.unwrap();
+    }
+
+    type Server = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    /// Run one observation against an in-memory Gateway driven by `script`.
+    async fn observe_scripted<F, Fut>(script: F) -> Result<AccountObservation, ObservationError>
+    where
+        F: FnOnce(Server) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let server = tokio::spawn(script(server));
+        let token = Token::new("test-token").unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_ready_bounded(
+                client,
+                &token,
+                Duration::from_secs(1),
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        result
+    }
+
+    async fn hello_and_identify(server: &mut Server, heartbeat_interval: u64) {
+        assert_eq!(
+            test_gateway::hello(server, heartbeat_interval).await,
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn close_codes_keep_their_code_and_a_capped_reason() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let long_reason = "x".repeat(120);
+        for (code, reason) in [
+            (4010_u16, "Invalid shard."),
+            (4000, "Unknown error."),
+            (4008, "Rate limited."),
+            (4009, long_reason.as_str()),
+        ] {
+            let reason = reason.to_owned();
+            let sent = reason.clone();
+            let result = observe_scripted(move |mut server| async move {
+                hello_and_identify(&mut server, 10_000).await;
+                server
+                    .close(Some(CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: sent.into(),
+                    }))
+                    .await
+                    .unwrap();
+                while server.next().await.is_some() {}
+            })
+            .await;
+            match result {
+                Err(ObservationError::Closed {
+                    code: Some(observed),
+                    reason: kept,
+                }) => {
+                    assert_eq!(observed, code);
+                    assert_eq!(
+                        kept.chars().count(),
+                        reason.chars().count().min(MAX_CLOSE_REASON_CHARS)
+                    );
+                    assert!(reason.starts_with(&kept));
+                }
+                other => panic!("close {code} was not kept: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_session_and_reconnect_requests_are_distinguished() {
+        for (op, expected) in [(9, "invalid_session"), (7, "reconnect")] {
+            let result = observe_scripted(move |mut server| async move {
+                hello_and_identify(&mut server, 10_000).await;
+                server
+                    .send(Frame::Text(json!({"op":op,"d":false}).to_string().into()))
+                    .await
+                    .unwrap();
+                while server.next().await.is_some() {}
+            })
+            .await;
+            match (expected, result) {
+                ("invalid_session", Err(ObservationError::InvalidSession)) => {}
+                ("reconnect", Err(ObservationError::ReconnectRequested)) => {}
+                (expected, other) => panic!("op {op} expected {expected}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_heartbeat_is_a_heartbeat_timeout() {
+        let result = observe_scripted(|mut server| async move {
+            hello_and_identify(&mut server, 20).await;
+            while server.next().await.is_some() {}
+        })
+        .await;
+        assert!(
+            matches!(result, Err(ObservationError::HeartbeatTimeout)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_upgrade_keeps_its_http_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client_io, mut server_io) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            let mut request = [0_u8; 1024];
+            let _ = server_io.read(&mut request).await;
+            server_io
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let error = tokio_tungstenite::client_async("ws://gateway.invalid/", client_io)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            upgrade_failure(error),
+            ObservationError::UpgradeRejected { http_status: 403 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ready_auth_token_and_required_action_stay_out_of_the_observation() {
+        const REPLACEMENT: &str = "FAKE-READY-AUTH-TOKEN-DO-NOT-LOG";
+        let (client, mut server) = test_gateway::connection().await;
+        let credential = Arc::new(crate::credential::Credential::new(
+            Token::new("test-token").unwrap(),
+            crate::TokenKind::User,
+        ));
+        let (answer, session) = test_gateway::spawn_session(
+            client,
+            credential.clone(),
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        );
+        assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+        server.send(Frame::Text(json!({"op":0,"t":"READY","s":1,"d":{"user":{"id":"7"},"auth_token":REPLACEMENT,"required_action":"REQUIRE_VERIFIED_EMAIL","read_state":{"partial":false,"entries":[]},"guilds":[],"private_channels":[]}}).to_string().into())).await.unwrap();
+        let observation = answer.await.unwrap().unwrap();
+        session.await.unwrap();
+        let rendered = format!(
+            "{observation:?} {} {credential:?}",
+            serde_json::to_string(&observation).unwrap()
+        );
+        assert!(!rendered.contains(REPLACEMENT), "READY token leaked");
+        let (generation, token) = credential.identify_token().unwrap();
+        assert_eq!(generation, 1);
+        assert!(token.expose() == REPLACEMENT);
+    }
+
+    #[test]
+    fn ready_credential_counts_null_as_absent_and_flags_unusable_tokens() {
+        let facts = |ready: Value| ReadyCredential::from_ready(&ready);
+        let plain = facts(json!({"auth_token":null,"required_action":null}));
+        assert!(plain.replacement.is_none() && !plain.auth_token_present);
+        assert!(!plain.required_action);
+        let absent = facts(json!({}));
+        assert!(!absent.auth_token_present && !absent.required_action);
+        let unusable = facts(json!({"auth_token":"  ","required_action":"X"}));
+        assert!(unusable.auth_token_present && unusable.replacement.is_none());
+        assert!(unusable.required_action);
+        let numeric = facts(json!({"auth_token":42}));
+        assert!(numeric.auth_token_present && numeric.replacement.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_caller_gone_before_identify_keeps_the_token_off_the_wire() {
+        let (client, mut server) = test_gateway::connection().await;
+        let credential = Arc::new(crate::credential::Credential::new(
+            Token::new("test-token").unwrap(),
+            crate::TokenKind::User,
+        ));
+        let (answer, session) = test_gateway::spawn_session(
+            client,
+            credential,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        );
+        // HELLO is already waiting when the session first runs: the caller's exit still wins.
+        drop(answer);
+        let hello = json!({"op":10,"d":{"heartbeat_interval":10_000}});
+        let _ = server.send(Frame::Text(hello.to_string().into())).await;
+        session.await.unwrap();
+        while let Some(Ok(frame)) = server.next().await {
+            if let Frame::Text(text) = frame {
+                let op = serde_json::from_str::<Value>(&text).unwrap()["op"].clone();
+                assert_ne!(op, 2, "IDENTIFY was sent for a caller that was gone");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ready_before_identify_belongs_to_no_token() {
+        let result = observe_scripted(|mut server| async move {
+            test_gateway::ready(&mut server, Some("FAKE-UNSOLICITED-TOKEN")).await;
+            while server.next().await.is_some() {}
+        })
+        .await;
+        assert!(
+            matches!(result, Err(ObservationError::InvalidPayload)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn close_display_names_the_code_or_its_absence() {
+        let with = ObservationError::Closed {
+            code: Some(4000),
+            reason: "SECRET-REASON".into(),
+        };
+        let without = ObservationError::Closed {
+            code: None,
+            reason: String::new(),
+        };
+        assert_eq!(
+            with.to_string(),
+            "gateway closed the session (close code 4000)"
+        );
+        assert_eq!(
+            without.to_string(),
+            "gateway closed the session (no close code)"
+        );
     }
 }
