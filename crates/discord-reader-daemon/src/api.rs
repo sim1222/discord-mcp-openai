@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use discord_api::account_observation::{AccountObserver, ObservationError};
+use discord_api::account_observation::ObservationError;
 use discord_api::types::{
     AttachmentView, Channel, ChannelView, DmView, Guild, GuildView, Message, MessageSnapshotView,
     MessageView, User,
@@ -23,6 +23,7 @@ use crate::cache_write::{CacheWrite, CacheWriteTally};
 use crate::cached_reads::{
     self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
 };
+use crate::gateway_observation::GatewayObservation;
 use crate::live_page::LivePage;
 use crate::message_lookup::{parse_message, DiscordMessageLookup, LookupError, MessageLookup};
 use crate::rpc::{
@@ -49,12 +50,15 @@ pub struct DaemonApi {
     scoped_jobs: Arc<ScopedSyncJobs>,
     account_sync_lock: Arc<tokio::sync::Mutex<()>>,
     observation_lock: tokio::sync::Mutex<()>,
+    /// The operator's switch; every account observation goes through it.
+    gateway_observation: GatewayObservation,
 }
 
 impl std::fmt::Debug for DaemonApi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonApi")
             .field("client", &self.client)
+            .field("gateway_observation", &self.gateway_observation)
             .finish_non_exhaustive()
     }
 }
@@ -262,7 +266,13 @@ impl DaemonApi {
         }
         Ok(())
     }
-    pub fn new(client: SharedDiscordClient, store: Arc<Store>) -> Self {
+    /// Serve reads through `client` and `store`; `gateway_observation`
+    /// decides whether `get_read_state` may open a Gateway session.
+    pub fn new(
+        client: SharedDiscordClient,
+        store: Arc<Store>,
+        gateway_observation: GatewayObservation,
+    ) -> Self {
         Self {
             client,
             store,
@@ -271,6 +281,7 @@ impl DaemonApi {
             scoped_jobs: ScopedSyncJobs::new(),
             account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             observation_lock: tokio::sync::Mutex::new(()),
+            gateway_observation,
         }
     }
 
@@ -1549,12 +1560,20 @@ impl ReaderApi for DaemonApi {
             &user,
         )?;
         let _guard = self.observation_lock.lock().await;
-        let snapshot = if params.refresh {
-            let observation = self
-                .client
-                .observe_account()
-                .await
-                .map_err(observation_error)?;
+        let fresh = if params.refresh {
+            self.gateway_observation.observe(self.client.as_ref()).await
+        } else {
+            None
+        };
+        let refresh_skipped = params.refresh && fresh.is_none();
+        if refresh_skipped {
+            tracing::info!(
+                "get_read_state refresh skipped: gateway observation is disabled; \
+                 answering from the retained observation"
+            );
+        }
+        let snapshot = if let Some(observation) = fresh {
+            let observation = observation.map_err(observation_error)?;
             if observation.account_user_id != user {
                 return Err(RpcError::internal("Gateway account identity mismatch"));
             }
@@ -1584,7 +1603,7 @@ impl ReaderApi for DaemonApi {
             })
         };
         drop(_guard);
-        self.on_cache(cache_task::QUERY_BUDGET, move |store| {
+        let mut response = self.on_cache(cache_task::QUERY_BUDGET, move |store| {
             if let (Some(guild), Some(channel)) =
                 (params.guild_id.as_deref(), params.channel_id.as_deref())
             {
@@ -1660,7 +1679,12 @@ impl ReaderApi for DaemonApi {
                 crate::read_snapshot::capture(store,&user,&snapshot_query,response,query.limit)
             } else { Ok(response) }
         })
-        .await
+        .await?;
+        // Marks only this answer: a snapshot keeps no marker for its later pages.
+        if refresh_skipped {
+            response["refresh_skipped"] = json!({"reason": "gateway_observation_disabled"});
+        }
+        Ok(response)
     }
 
     async fn record_inbox_state(&self, params: InboxStateParams) -> Result<Value, RpcError> {
@@ -1870,6 +1894,7 @@ impl ReaderApi for DaemonApi {
         Ok(json!({
             "auth": if user_auth {"user"} else {"bot"},
             "client_profile": profile.name(),
+            "gateway_observation": self.gateway_observation.name(),
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
@@ -1882,7 +1907,7 @@ impl ReaderApi for DaemonApi {
                 "ping": {"supported": true},
                 "get_me": {"supported": true},
                 "get_capabilities": {"supported": true},
-                "get_read_state":{"supported":user_auth,"source":"discord_gateway_ready","missing_counts":null},
+                "get_read_state":{"supported":user_auth,"source":"discord_gateway_ready","missing_counts":null,"gateway_observation":self.gateway_observation.name()},
                 "get_account_coverage":{"supported":true,"complete":false,"default":"summary","details_page_limit_max":100},
                 "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false},
                 "cancel_sync":{"supported":true,"scope":"local_account_sync_job","scoped_sync_jobs":true},
@@ -1919,7 +1944,7 @@ impl ReaderApi for DaemonApi {
                 "get_message_events": {"supported": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":8,
+            "tool_contract_revision":9,
             "limitations": [
                 "read-only: only GET requests are issued; no write operations exist",
                 "GetGuildActiveThreads is bot-only (20002) for user accounts; list_threads uses per-channel/thread-search endpoints",
@@ -2408,6 +2433,8 @@ mod credential_tests;
 #[cfg(test)]
 mod fallback_tests;
 #[cfg(test)]
+mod gateway_switch_tests;
+#[cfg(test)]
 mod inbox_deadline_tests;
 
 #[cfg(test)]
@@ -2672,7 +2699,7 @@ mod tests {
         )]))
         .await;
         let (base, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base.client, store);
+        let api = DaemonApi::new(base.client, store, crate::GatewayObservation::Enabled);
         *api.me_id.lock().unwrap() = Some("7".into());
         let error = api
             .get_member(MemberParams {
@@ -2755,7 +2782,7 @@ mod tests {
             )]))
             .await;
             let (base, _) = api_for(&mock.base);
-            let api = DaemonApi::new(base.client, store);
+            let api = DaemonApi::new(base.client, store, crate::GatewayObservation::Enabled);
             *api.me_id.lock().unwrap() = Some("7".into());
             let error = api
                 .get_member(MemberParams {
@@ -2936,7 +2963,11 @@ mod tests {
         let mock = spawn_mock(VecDeque::from([(200, r#"[{"id":"20","channel_id":"200","guild_id":"42","author":{"id":"7"},"content":"original","timestamp":"2026-10-07T08:31:00Z","mentions":[{"id":"8"}]}]"#.into())])).await;
         let store = Arc::new(Store::open(&path).unwrap());
         let (base_api, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base_api.client, Arc::clone(&store));
+        let api = DaemonApi::new(
+            base_api.client,
+            Arc::clone(&store),
+            crate::GatewayObservation::Enabled,
+        );
         let started = api
             .start_sync(SyncStartParams {
                 scope: Some("refetch".into()),
@@ -3341,7 +3372,7 @@ mod tests {
             2,
         )
         .unwrap();
-        DaemonApi::new(Arc::new(client), store)
+        DaemonApi::new(Arc::new(client), store, crate::GatewayObservation::Enabled)
     }
 
     #[tokio::test]
@@ -3364,7 +3395,11 @@ mod tests {
         ])).await;
         let store = Arc::new(Store::open(&path).unwrap());
         let (base_api, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base_api.client, Arc::clone(&store));
+        let api = DaemonApi::new(
+            base_api.client,
+            Arc::clone(&store),
+            crate::GatewayObservation::Enabled,
+        );
         *api.me_id.lock().unwrap() = Some("7".into());
         let filter = InboxFilter {
             guild_id: None,
@@ -4001,7 +4036,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(final_progress["progress"]["complete"], false);
-        let restarted = DaemonApi::new(Arc::clone(&api.client), Arc::clone(&store));
+        let restarted = DaemonApi::new(
+            Arc::clone(&api.client),
+            Arc::clone(&store),
+            crate::GatewayObservation::Enabled,
+        );
         let resumed = restarted
             .get_sync_progress(SyncProgressParams { job_id: id })
             .await
@@ -4025,7 +4064,7 @@ mod tests {
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 8);
+        assert_eq!(value["tool_contract_revision"], 9);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"
@@ -4073,7 +4112,7 @@ mod tests {
         .unwrap()
         .with_client_profile(discord_api::ClientProfile::Browser(fingerprint))
         .unwrap();
-        let browser = DaemonApi::new(Arc::new(client), store);
+        let browser = DaemonApi::new(Arc::new(client), store, crate::GatewayObservation::Enabled);
         *browser.me_id.lock().unwrap() = Some("7".into());
         let value = browser.get_capabilities().await.unwrap();
         assert_eq!(value["client_profile"], "browser");
@@ -4427,7 +4466,7 @@ mod tests {
             .unwrap();
         let mock = spawn_mock(VecDeque::from([(200, r#"[{"id":"11","channel_id":"200","author":{"id":"7"},"content":"new","timestamp":"2026-10-07T08:31:00Z"}]"#.into())])).await;
         let (base_api, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base_api.client, store);
+        let api = DaemonApi::new(base_api.client, store, crate::GatewayObservation::Enabled);
         let response = crate::rpc::dispatch(
             &api,
             crate::rpc::RpcRequest {
@@ -4460,7 +4499,7 @@ mod tests {
             .unwrap();
         let mock = spawn_mock(VecDeque::new()).await;
         let (base_api, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base_api.client, store);
+        let api = DaemonApi::new(base_api.client, store, crate::GatewayObservation::Enabled);
         let response = crate::rpc::dispatch(
             &api,
             crate::rpc::RpcRequest {

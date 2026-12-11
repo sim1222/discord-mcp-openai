@@ -9,6 +9,7 @@
 //! The credential is loaded from a file (Docker secret / systemd credential)
 //! and lives only in memory. It is never logged, never written to SQLite, and
 //! never returned over RPC.
+#![deny(clippy::disallowed_methods)]
 
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
@@ -17,7 +18,7 @@ use discord_api::{
     BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
     TokenKind,
 };
-use discord_reader_daemon::{rpc, DaemonApi};
+use discord_reader_daemon::{rpc, DaemonApi, GatewayObservation};
 use discord_store::Store;
 use tracing::{info, warn, Level};
 use tracing_subscriber::{
@@ -36,6 +37,7 @@ const CLIENT_BUILD_NUMBER_ENV: &str = "DISCORD_CLIENT_BUILD_NUMBER";
 const BROWSER_USER_AGENT_ENV: &str = "DISCORD_BROWSER_USER_AGENT";
 const CLIENT_LOCALE_ENV: &str = "DISCORD_CLIENT_LOCALE";
 const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
+const GATEWAY_OBSERVATION_ENV: &str = "DISCORD_GATEWAY_OBSERVATION";
 
 // Browser profile defaults: the Discord web client in Microsoft Edge stable on
 // Linux, the operator's login browser, captured 2026-12-11 (UTC). Edge
@@ -82,7 +84,10 @@ fn usage() -> String {
            {CLIENT_BUILD_NUMBER_ENV}   browser: web client build (default: {DEFAULT_CLIENT_BUILD_NUMBER})\n\
            {BROWSER_USER_AGENT_ENV}    browser: Edge or Chrome on Linux User-Agent (default: Edge 159)\n\
            {CLIENT_LOCALE_ENV}         browser: locale (default: {DEFAULT_CLIENT_LOCALE})\n\
-           {CLIENT_TIMEZONE_ENV}       browser: IANA time zone (default: {DEFAULT_CLIENT_TIMEZONE})\n",
+           {CLIENT_TIMEZONE_ENV}       browser: IANA time zone (default: {DEFAULT_CLIENT_TIMEZONE})\n\
+         \n\
+         Gateway:\n\
+           {GATEWAY_OBSERVATION_ENV}   enabled (default) or disabled (never open a Gateway session)\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -302,12 +307,28 @@ fn client_profile(
     }
 }
 
+/// Whether the daemon may open a Discord Gateway session. Unset or empty
+/// means enabled; any value other than `enabled` or `disabled` fails startup.
+fn gateway_observation(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<GatewayObservation> {
+    let setting = env(GATEWAY_OBSERVATION_ENV)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    match setting.as_deref() {
+        None | Some("enabled") => Ok(GatewayObservation::Enabled),
+        Some("disabled") => Ok(GatewayObservation::Disabled),
+        Some(other) => anyhow::bail!(
+            "{GATEWAY_OBSERVATION_ENV} must be `enabled` or `disabled`, got {other:?}"
+        ),
+    }
+}
+
 /// Everything the daemon runs with, except the credential itself.
 struct RuntimeConfig {
     token_kind: TokenKind,
     client_profile: ClientProfile,
     credential_source: &'static str,
     max_concurrent_requests: usize,
+    gateway_observation: GatewayObservation,
     server: rpc::ServerConfig,
 }
 
@@ -318,6 +339,7 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         client_profile = config.client_profile.name(),
         credential_source = config.credential_source,
         max_concurrent_requests = config.max_concurrent_requests,
+        gateway_observation = config.gateway_observation.name(),
         database = %options.database.display(),
         socket = %options.socket.display(),
         rpc_deadline_secs = config.server.rpc_deadline.as_secs_f64(),
@@ -420,6 +442,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(4usize)
             .max(1),
+        gateway_observation: gateway_observation(|name| std::env::var(name).ok())?,
         server: rpc::ServerConfig {
             rpc_deadline: rpc_deadline(std::env::var(RPC_DEADLINE_ENV).ok().as_deref()),
         },
@@ -449,7 +472,11 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind {}", options.socket.display()))?;
     store.interrupt_account_jobs(&discord_store::sqlite::now_iso())?;
     store.interrupt_account_inventories(&discord_store::sqlite::now_iso())?;
-    let api = Arc::new(DaemonApi::new(client, Arc::new(store)));
+    let api = Arc::new(DaemonApi::new(
+        client,
+        Arc::new(store),
+        config.gateway_observation,
+    ));
     info!(socket = %options.socket.display(), "read-only rpc listening");
 
     let mut server = tokio::spawn(rpc::serve(listener, api, config.server));
@@ -681,6 +708,7 @@ mod tests {
                     client_profile: ClientProfile::Reader,
                     credential_source,
                     max_concurrent_requests: 4,
+                    gateway_observation: GatewayObservation::Enabled,
                     server: rpc::ServerConfig::default(),
                 },
             );
@@ -866,6 +894,7 @@ mod tests {
                     client_profile: profile,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
+                    gateway_observation: GatewayObservation::Enabled,
                     server: rpc::ServerConfig::default(),
                 },
             );
@@ -883,5 +912,70 @@ mod tests {
         assert!(logs.contains("client_timezone=\"Asia/Tokyo\""), "{logs}");
         assert!(!logs.contains("SENTINEL"), "{logs}");
         assert!(!logs.contains("launch"), "{logs}");
+    }
+
+    #[test]
+    fn gateway_observation_defaults_to_enabled() {
+        for pairs in [
+            &[][..],
+            &[("DISCORD_GATEWAY_OBSERVATION", "")],
+            &[("DISCORD_GATEWAY_OBSERVATION", "  ")],
+        ] {
+            assert_eq!(
+                gateway_observation(env(pairs)).unwrap(),
+                GatewayObservation::Enabled,
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_observation_accepts_both_values_ignoring_case_and_spaces() {
+        for (value, expected) in [
+            ("enabled", GatewayObservation::Enabled),
+            (" ENABLED ", GatewayObservation::Enabled),
+            ("disabled", GatewayObservation::Disabled),
+            ("Disabled", GatewayObservation::Disabled),
+        ] {
+            assert_eq!(
+                gateway_observation(env(&[("DISCORD_GATEWAY_OBSERVATION", value)])).unwrap(),
+                expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_gateway_observation_fails_naming_the_variable() {
+        for value in ["off", "false", "0", "enable", "disabled-please"] {
+            let error = gateway_observation(env(&[("DISCORD_GATEWAY_OBSERVATION", value)]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("DISCORD_GATEWAY_OBSERVATION"), "{error}");
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn startup_logs_name_the_gateway_observation_setting() {
+        for setting in [GatewayObservation::Enabled, GatewayObservation::Disabled] {
+            let logs = CapturedLogs::capture(|| {
+                log_startup(
+                    &parse_args_from(std::iter::empty()).unwrap(),
+                    &RuntimeConfig {
+                        token_kind: TokenKind::User,
+                        client_profile: ClientProfile::Reader,
+                        credential_source: "token-file",
+                        max_concurrent_requests: 4,
+                        gateway_observation: setting,
+                        server: rpc::ServerConfig::default(),
+                    },
+                );
+            });
+            assert!(
+                logs.contains(&format!("gateway_observation=\"{}\"", setting.name())),
+                "{logs}"
+            );
+        }
     }
 }

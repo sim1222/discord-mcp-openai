@@ -483,6 +483,37 @@ mod tests {
     }
 
     #[test]
+    fn read_state_and_capability_descriptions_advertise_the_gateway_switch() {
+        let tools = DiscordReaderTools::tool_router().list_all();
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("tool {name} must exist"))
+                .clone()
+        };
+        let read_state = tool("get_read_state");
+        let description = read_state.description.as_deref().unwrap_or_default();
+        for phrase in [
+            "DISCORD_GATEWAY_OBSERVATION",
+            "refresh_skipped",
+            "unknown, never zero",
+            "Retrying with refresh=true does not help",
+        ] {
+            assert!(description.contains(phrase), "{phrase}: {description}");
+        }
+        let refresh = read_state.input_schema["properties"]["refresh"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(refresh.contains("refresh_skipped"), "{refresh}");
+        let capabilities = tool("get_capabilities");
+        let description = capabilities.description.as_deref().unwrap_or_default();
+        for phrase in ["gateway_observation", "DISCORD_GATEWAY_OBSERVATION"] {
+            assert!(description.contains(phrase), "{phrase}: {description}");
+        }
+    }
+
+    #[test]
     fn current_start_sync_discovery_advertises_refetch_arguments() {
         let tool = DiscordReaderTools::tool_router()
             .list_all()

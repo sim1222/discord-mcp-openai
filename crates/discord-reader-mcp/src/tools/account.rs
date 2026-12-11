@@ -18,6 +18,8 @@ pub struct ReadStateArgs {
     /// Restrict to one channel or thread ID.
     pub channel_id: Option<String>,
     /// Obtain a fresh Gateway READY observation; defaults to true. False reads local observations.
+    /// When the operator disabled Gateway observation, true also reads local observations and the
+    /// result carries refresh_skipped.
     pub refresh: Option<bool>,
     /// Channel rows per page, 1..100, default 50.
     pub limit: Option<u32>,
@@ -78,6 +80,14 @@ impl DiscordReaderTools {
     /// READY source, account ID, observation time/version and scope are included.
     /// Guild UI badge aggregation is unavailable; it is never a cache search count.
     /// This fresh observation authenticates and heartbeats only; no message ACK is sent.
+    /// The operator can disable Gateway observation (DISCORD_GATEWAY_OBSERVATION=disabled;
+    /// get_capabilities reports gateway_observation). Then refresh=true opens no Gateway session:
+    /// it answers from the retained observation exactly as refresh=false, with
+    /// refresh_skipped: {"reason":"gateway_observation_disabled"}. While disabled, values never
+    /// become current: once the retained observation is older than five minutes every row is
+    /// stale, the current discord_mention_count is null (unknown, never zero; observed_mention_sum
+    /// then covers zero rows), and last_observed holds the last value seen at fetched_at.
+    /// Retrying with refresh=true does not help; check get_capabilities.gateway_observation.
     #[tool(name = "get_read_state")]
     pub async fn get_read_state(
         &self,

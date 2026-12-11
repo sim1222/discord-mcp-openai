@@ -1,5 +1,6 @@
 //! `discord-reader-daemon` library surface (used by tests and by the binary).
 #![recursion_limit = "256"]
+#![deny(clippy::disallowed_methods)]
 
 pub(crate) mod account_jobs;
 pub(crate) mod account_sync;
@@ -10,6 +11,7 @@ pub(crate) mod cache_write;
 pub(crate) mod cached_reads;
 pub(crate) mod cancellation;
 pub(crate) mod credential;
+pub(crate) mod gateway_observation;
 pub(crate) mod inbox_coverage;
 pub(crate) mod inbox_scan;
 pub(crate) mod job_cache;
@@ -26,4 +28,5 @@ pub(crate) mod status_query;
 pub(crate) mod thread_listing;
 
 pub use api::DaemonApi;
+pub use gateway_observation::GatewayObservation;
 pub use rpc::{ReaderApi, RpcError, RpcRequest, RpcResponse};

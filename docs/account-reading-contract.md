@@ -1,4 +1,4 @@
-# Account-wide reading contract (revision 6)
+# Account-wide reading contract (tool contract revision 9)
 
 ## Outcomes and acquisition basis
 
@@ -111,6 +111,8 @@ type ReadStateResult = {
   discord_guild_badge_count: null;
   guild_badge_reason: "browser_aggregation_not_reproduced";
   coverage: AccountCoverage;
+  // Only when refresh=true was asked and the Gateway observation switch is off.
+  refresh_skipped?: {reason: "gateway_observation_disabled"};
 };
 type AccountCoverage = {
   scope: "account"; account_user_id: string; as_of: string;
@@ -154,6 +156,8 @@ partial initialization and observations older than five minutes do not manufactu
 current facts. A failed fresh observation is an error, not an automatic stale
 zero fallback. Each `get_read_state(refresh=true)` creates a new READY observation,
 so another device's prior ACK is reflected on the next successful observation.
+The operator can turn Gateway observation off; refresh requests then answer from
+the retained observation and say so (see "Gateway observation switch").
 Continuous MESSAGE_ACK events are verified as a browser acquisition path but are
 not ingested by the current bounded transport.
 
@@ -810,6 +814,63 @@ answers, so a caller that stops waiting (a cancelled RPC or a disconnected
 client) loses neither a token rotation nor a 4004 rejection. Until IDENTIFY is
 sent, such a session simply ends; after IDENTIFY it runs to READY, a close or its
 30-second deadline.
+
+### Gateway observation switch
+
+The daemon environment variable `DISCORD_GATEWAY_OBSERVATION` decides whether
+the daemon may open a Discord Gateway session at all.
+
+| Value | Effect |
+|---|---|
+| `enabled` (default; unset or empty means this) | `get_read_state(refresh=true)` opens one short Gateway session, as described above |
+| `disabled` | The daemon never opens a Gateway session, whatever a client asks |
+
+- Matching ignores case and surrounding spaces. Any other value stops startup,
+  and the error names the variable. Startup logs `gateway_observation`.
+- `get_read_state` is the only Gateway user. Every observation goes through one
+  gate that holds the setting, so `disabled` is enforced at that single point,
+  not by each caller. Clippy enforces the single point:
+  `crates/discord-reader-daemon/clippy.toml` disallows
+  `AccountObserver::observe_account`, the daemon's `lib.rs` and `main.rs` deny
+  `clippy::disallowed_methods`, and only the gate allows it. `cargo clippy`
+  therefore fails on any other call.
+- The switch covers the daemon process only. The `discord-api` example
+  `observe_account`, or any other tool holding the token, still opens a Gateway
+  session when run.
+- With `disabled`, `get_read_state(refresh=true)` is not an error. It answers
+  from the retained observation exactly as `refresh=false` does, and adds
+  `refresh_skipped: {"reason":"gateway_observation_disabled"}`. The daemon logs
+  each skipped refresh.
+- Without a retained observation it answers as `refresh=false` does in that
+  case: rows are `unobserved`, `complete:false`, plus the same marker.
+- The marker is on that answer only. In snapshot mode, the later cursor pages
+  (requested with `refresh=false`) do not carry it.
+- Argument validation is unchanged: a cursor with `refresh=true` is still an
+  argument error.
+- Freshness rules are unchanged, so while the switch is off values never become
+  current. Once the retained observation is older than five minutes, every row is
+  `stale`, its current `discord_mention_count` is null (unknown, never zero;
+  `observed_mention_sum` then covers zero rows), and `last_observed` holds the
+  last value seen at `fetched_at`. Scheduled runs keep succeeding, but retrying
+  with `refresh=true` does not help; callers should check
+  `get_capabilities.gateway_observation`.
+- Other reads that use the retained observation also stop advancing, without a
+  marker:
+  - inbox hits' `read_status` becomes `unknown` (`read_evidence.basis` is
+    `fresh_read_position_unavailable`) once the observation is older than five
+    minutes;
+  - the `list_dms` fallback with `cache_state:"gateway_observation"` stays as
+    last observed;
+  - Gateway-discovered account targets stop growing, so newly joined channels
+    and DMs appear only through the REST inventory of `start_account_sync`.
+- `get_capabilities` reports `gateway_observation: "enabled" | "disabled"` at
+  the top level and under `methods.get_read_state` (tool contract revision 9).
+- After changing the setting, verify it took effect: `get_capabilities` reports
+  the expected `gateway_observation`, and the startup log has
+  `gateway_observation="disabled"`. If the field is missing, an older binary is
+  running and the switch has no effect. A misspelled variable name is ignored
+  and leaves the default, `enabled`. With Docker Compose, rebuild with
+  `docker compose up -d --build`; the service is built locally.
 
 ### Jobs
 

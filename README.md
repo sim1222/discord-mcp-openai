@@ -49,7 +49,7 @@ Secure MCP Tunnel → ChatGPT
 
 - 書き込み API を実装しない (存在させない)
 - 常時巡回は行わない。通常は遅延取得し、明示的な `start_account_sync` の要求時だけ、上限付きのバックフィル・差分取得を進める
-- Gateway は明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat に限定し、ACK も presence 更新 (op 3) も送らない
+- Gateway は明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat に限定し、ACK も presence 更新 (op 3) も送らない。`DISCORD_GATEWAY_OBSERVATION=disabled` で Gateway 接続そのものを止められる ([Gateway 観測の停止](#gateway-観測の停止))
 - 429 を必ず尊重し、同時リクエスト数を小さく保つ
 - 既定のクライアントプロファイル `reader` は User-Agent と IDENTIFY で自動化ツールであることを名乗る。`browser` プロファイルは公式 Web クライアントを模倣するが、規約上のリスクは消えない ([クライアントプロファイル](#クライアントプロファイル))
 
@@ -286,6 +286,36 @@ IDENTIFY をまとめて決めるため、これらが食い違うことはあ�
 
 詳細・根拠・残る差分は [docs/client-profile.md](docs/client-profile.md) を参照してください。
 
+### Gateway 観測の停止
+
+`DISCORD_GATEWAY_OBSERVATION` で、daemon が Discord Gateway に接続してよいかを決めます。
+Gateway を使うのは `get_read_state` の `refresh=true` だけです。
+
+| 変数 | 意味 | 既定値 |
+| --- | --- | --- |
+| `DISCORD_GATEWAY_OBSERVATION` | `enabled` (`refresh=true` のたびに短い Gateway セッションを 1 回開く) か `disabled` (MCP クライアントが何を要求しても Gateway に接続しない)。大文字小文字は区別しない。空は未設定と同じ。それ以外の値は起動失敗 | `enabled` |
+
+- `disabled` のとき、`get_read_state(refresh=true)` はエラーにせず、保存済みの観測から `refresh=false` と同じ結果を返し、`refresh_skipped: {"reason":"gateway_observation_disabled"}` を付けます。定期実行はそのまま動きます。
+- 保存済みの観測がない場合も `refresh=false` と同じ結果 (`unobserved` の行、`complete:false`) に同じ印を付けます。
+- 停止中は値が現在値になりません。保存済みの観測が 5 分より古くなると全行が `stale` になり、現在の `discord_mention_count` は null (不明であって 0 ではない)、`last_observed` に最後の値が残ります。停止中は再試行しても現在値にはなりません。
+- 同じ保存済みの観測を使う他の読み取りも止まります (印は付きません)。inbox の `read_status` は 5 分後に `unknown` になり、`list_dms` の Gateway 由来のフォールバックと、Gateway で見つかった同期対象は最後の観測のまま増えません。
+- 起動ログに `gateway_observation` が出ます。`get_capabilities` もトップレベルと `methods.get_read_state` に `gateway_observation` を返します。
+- 止まるのは daemon だけです。`discord-api` の example `observe_account` など、token を持つ別のツールを動かせば Gateway に接続します。
+
+docker compose では `.env` に `DISCORD_GATEWAY_OBSERVATION=disabled` を書いて、イメージを作り直して起動します。
+
+```sh
+docker compose up -d --build
+```
+
+起動後、次の 2 点を確認してください。
+
+- `get_capabilities` の `gateway_observation` が `"disabled"` であること。
+- 起動ログに `gateway_observation="disabled"` が出ていること。
+
+フィールドが無ければ古いバイナリが動いていて、スイッチは効いていません。変数名を間違えた場合も無視されて既定の `enabled` のままになります。
+詳細は [account reading contract](docs/account-reading-contract.md) の "Gateway observation switch" を参照してください。
+
 ---
 
 ## アカウント全体の読み取り基盤
@@ -298,6 +328,7 @@ IDENTIFY をまとめて決めるため、これらが食い違うことはあ�
 状態取得の既定は集計のみです。詳細は `include_details=true` または `channel_id` を指定し、
 返された `next_cursor` を同じ対象範囲へ渡します。最大100対象/ページで、未取得をゼロ扱いしません。
 `get_read_state` は既定で固定snapshotを使い、続きは `refresh=false` で取得します。
+`DISCORD_GATEWAY_OBSERVATION=disabled` のときは `refresh=true` でも Gateway に接続せず、保存済みの観測に `refresh_skipped` を付けて返します。
 `pagination_mode="live"` を指定すると従来のLIVEページングを使えます。
 同期は対象・除外・通信／本文／時間予算を指定でき、`dry_run=true` は無通信のpreviewです。
 `patch_inbox_state` はrevision付き部分更新、`notification_outbox` は永続dedup・claim・配送結果の記録を提供します。
@@ -318,8 +349,8 @@ IDENTIFY をまとめて決めるため、これらが食い違うことはあ�
 | tool | 引数 | 概要 |
 | --- | --- | --- |
 | `get_me` | — | 自分の ID / ユーザー名 (`{"me":{...}}`) |
-| `get_capabilities` | — | 認証方式ごとの対応可否・制約の一覧 |
-| `get_read_state` | `guild_id?`, `channel_id?`, `refresh=true`, `limit=50`, `cursor?` | Discord由来の件数・既読位置・バージョン (最大100対象/ページ) |
+| `get_capabilities` | — | 認証方式ごとの対応可否・制約の一覧 (`gateway_observation` を含む) |
+| `get_read_state` | `guild_id?`, `channel_id?`, `refresh=true`, `limit=50`, `cursor?` | Discord由来の件数・既読位置・バージョン (最大100対象/ページ)。Gateway 観測停止中の `refresh=true` は保存済みの観測に `refresh_skipped` を付けて返す |
 | `get_account_coverage` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | 台帳の集計。詳細は対象指定・ページング |
 | `start_account_sync` | `max_targets=50`, `page_size=100`, `refresh_inventory=true` | 未確認優先の公平な永続同期ラウンド |
 | `cancel_sync` | `job_id` | ローカル同期取消 |

@@ -25,6 +25,10 @@ Environment=DISCORD_TOKEN_KIND=user
 #Environment="DISCORD_BROWSER_USER_AGENT=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
 #Environment=DISCORD_CLIENT_LOCALE=en-US
 #Environment=DISCORD_CLIENT_TIMEZONE=Asia/Tokyo
+# Gateway switch (docs/account-reading-contract.md): `enabled` (default) or
+# `disabled`. `disabled` guarantees the daemon never opens a Gateway session;
+# get_read_state refreshes answer from the retained observation instead.
+#Environment=DISCORD_GATEWAY_OBSERVATION=disabled
 Environment=RUST_LOG=info
 
 ExecStart=/usr/local/bin/discord-reader-daemon
