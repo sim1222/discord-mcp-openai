@@ -28,8 +28,8 @@ impl DiscordReaderTools {
     /// "presence_updates_sent": false, ...}, "methods": {"<tool>":
     /// {"supported": bool|"partial", "notes": ...}}, "limitations": [...]}`.
     /// Discord restricts some endpoints to bot tokens (for example the
-    /// guild-wide active-thread listing and guild-wide message search, error
-    /// code 20002); this table says which tools work, which are partial, and
+    /// guild-wide active-thread listing, error code 20002); this table says
+    /// which tools work, which are partial, and
     /// what to use instead. Check this before assuming a tool is callable.
     /// When Discord rejected the credential, this still answers, with
     /// `credential.status: "rejected"`, `authenticated_user_id: null` and

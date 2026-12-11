@@ -256,6 +256,7 @@ impl ApiError {
             },
             DiscordError::WriteMethodForbidden(_)
             | DiscordError::InvalidIdentifier(_)
+            | DiscordError::MessagePageTooLarge(_)
             | DiscordError::EmptyToken
             | DiscordError::MalformedToken
             | DiscordError::ProfileRequiresUserToken => Self {

@@ -304,13 +304,17 @@ all history or support a requested time period.
 
 `list_threads` requires a parent `channel_id` and verifies channel kinds
 0 (text), 5 (announcement), 15 (forum), or 16 (media). It searches
-`GET /channels/{id}/threads/search` for `active`, `archived`, or `all`;
-guild-only scope, `joined`, and unsupported parent kinds return explicit
-failures. Optional guild scope must match the observed parent.
+`GET /channels/{id}/threads/search` in the web client's archived-thread form,
+so it lists archived threads for `archived` and `all`; `active`, guild-only
+scope, `joined`, and unsupported parent kinds return explicit failures
+([REST request shapes](rest-request-shapes.md)). Optional guild scope must match the observed parent.
 
-The effective page limit is at most 25, returned as `effective_limit`.
+Every page is 25 threads, returned as `effective_limit`.
 Continuation uses a parent/filter-scoped consumed-offset cursor with a maximum
-offset of 9975. Search results can change between requests; no immutable
+offset of 9975. Cursors now carry the tag `archived_threads`; a `threads:` cursor
+from an earlier build counted the old order, so `list_threads` refuses it with
+`invalid_cursor`, and a discovery checkpoint holding one restarts that parent at
+offset 0. Search results can change between requests; no immutable
 snapshot or full history is promised. Permission, bot-only, rate-limit, search
 index, and malformed-result failures remain errors rather than empty results.
 When the final supported page still reports more upstream results, the page is
@@ -371,7 +375,12 @@ changes. Existing messages, FTS rows, coverage intervals and legacy cursors rema
 unchanged; migration never manufactures channel discovery or confirmed history.
 The current version and its migration history entry are validated on reopen.
 Messages, FTS, observed coverage, and account target checkpoints for each account
-sync page commit in one transaction. On restart pending/running account jobs are
+sync page commit in one transaction. Saving a page also caches the threads its
+starter messages announce and adds them beside their parent in each ledger that
+holds the parent, without touching an existing target's checkpoint. Targets whose
+`increment_after` came from the earlier oldest-first walk (`after=0`) keep paging
+forward with `after=` that message until they reach the present; coverage stays
+contiguous. On restart pending/running account jobs are
 marked interrupted; starting another account round uses their persisted target
 checkpoints. Snapshot and workflow records survive restart. Snapshot retention is
 currently unbounded and must be considered when sizing the local cache.

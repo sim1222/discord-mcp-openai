@@ -9,6 +9,7 @@ use crate::{
 };
 use chrono::{Duration, Utc};
 use discord_api::{
+    endpoints::MAX_MESSAGES_PER_PAGE,
     types::{Channel, Guild, Message},
     ApiError, DiscordRequest, SharedDiscordClient,
 };
@@ -41,7 +42,7 @@ impl Default for AccountSyncOptions {
     fn default() -> Self {
         Self {
             max_targets: 50,
-            page_size: 100,
+            page_size: MAX_MESSAGES_PER_PAGE,
             refresh_inventory: true,
             scope: AccountScope::default(),
             max_discovery_http_requests: 3000,
@@ -473,21 +474,38 @@ impl AccountSource for DiscordAccountSource {
     }
 }
 
+/// Where a target's next page starts, as the web client pages a channel:
+/// the newest page first, then `before=` the oldest message seen, and
+/// `after=` only from a message already seen.
+enum PageCursor<'a> {
+    /// No cursor in the lane: the channel's newest page.
+    Newest,
+    Before(&'a str),
+    After(&'a str),
+}
+
+impl<'a> PageCursor<'a> {
+    fn of(target: &'a AccountTarget) -> Self {
+        let cursor = if target.next_direction == "backfill" {
+            target.backfill_before.as_deref().map(Self::Before)
+        } else {
+            target.increment_after.as_deref().map(Self::After)
+        };
+        cursor.unwrap_or(Self::Newest)
+    }
+}
+
 fn message_page_request(target: &AccountTarget, limit: u8) -> DiscordRequest {
-    let backfill = target.next_direction == "backfill";
+    let (before, after) = match PageCursor::of(target) {
+        PageCursor::Newest => (None, None),
+        PageCursor::Before(id) => (Some(id.to_owned()), None),
+        PageCursor::After(id) => (None, Some(id.to_owned())),
+    };
     DiscordRequest::GetMessages {
         channel_id: target.channel_id.clone(),
         limit,
-        before: if backfill {
-            target.backfill_before.clone()
-        } else {
-            None
-        },
-        after: if backfill {
-            None
-        } else {
-            Some(target.increment_after.clone().unwrap_or_else(|| "0".into()))
-        },
+        before,
+        after,
         around: None,
     }
 }
@@ -814,7 +832,8 @@ async fn run_round(
             job.status = "paused".into();
             break;
         }
-        let limit = options.page_size.min(remaining_messages.min(100) as u8);
+        let limit =
+            u32::from(options.page_size.min(MAX_MESSAGES_PER_PAGE)).min(remaining_messages) as u8;
         let attempt_at = now_iso();
         state
             .attempt(&job.account_user_id, &target.channel_id, &attempt_at)
@@ -845,42 +864,34 @@ async fn run_round(
             Ok(messages) => {
                 let oldest = messages.last().map(|m| m.id.clone());
                 let newest = messages.first().map(|m| m.id.clone());
-                let backfill = target.next_direction == "backfill";
+                let cursor = PageCursor::of(&target);
+                // A newest page starts the history below it, as a channel's first read does.
+                let newest_page = matches!(cursor, PageCursor::Newest);
+                let backfill = newest_page || target.next_direction == "backfill";
                 let exhausted = messages.len() < limit as usize;
-                let history_pending =
-                    matches!(target.history_status.as_str(), "unfetched" | "partial");
+                let history_pending = newest_page
+                    || matches!(target.history_status.as_str(), "unfetched" | "partial");
                 let page_interval = oldest
                     .as_ref()
                     .zip(newest.as_ref())
-                    .map(|(oldest, newest)| {
-                        if backfill {
-                            (
-                                oldest.clone(),
-                                target
-                                    .backfill_before
-                                    .as_deref()
-                                    .and_then(snowflake)
-                                    .and_then(|before| before.checked_sub(1))
-                                    .map(|id| id.to_string())
-                                    .unwrap_or_else(|| newest.clone()),
-                            )
-                        } else {
-                            (
-                                target
-                                    .increment_after
-                                    .as_deref()
-                                    .and_then(snowflake)
-                                    .and_then(|after| after.checked_add(1))
-                                    .map(|id| id.to_string())
-                                    .unwrap_or_else(|| oldest.clone()),
-                                newest.clone(),
-                            )
-                        }
+                    .map(|(oldest, newest)| match cursor {
+                        PageCursor::Before(before) => (
+                            oldest.clone(),
+                            snowflake(before)
+                                .and_then(|before| before.checked_sub(1))
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| newest.clone()),
+                        ),
+                        PageCursor::After(after) => (
+                            snowflake(after)
+                                .and_then(|after| after.checked_add(1))
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| oldest.clone()),
+                            newest.clone(),
+                        ),
+                        PageCursor::Newest => (oldest.clone(), newest.clone()),
                     });
-                let initial_latest = target.history_status == "unfetched"
-                    && target.backfill_before.is_none()
-                    && target.increment_after.is_none()
-                    && target.last_checked_at.is_none();
+                let initial_latest = newest_page && target.increment_after.is_none();
                 let high = if backfill && !initial_latest {
                     target.increment_after.clone()
                 } else {
@@ -1177,14 +1188,7 @@ impl InventorySource for DiscordAccountSource {
         parent: &Channel,
         cursor: Option<&str>,
     ) -> Result<crate::thread_listing::ThreadPage, PageError> {
-        let query = ThreadQuery::new(
-            Some(&parent.id),
-            parent.guild_id.as_deref(),
-            Some("all"),
-            None,
-            25,
-            cursor,
-        )?;
+        let query = ThreadQuery::discovery(&parent.id, parent.guild_id.as_deref(), cursor)?;
         Ok(DiscordThreadListing::background(Arc::clone(&self.client))
             .list(&query)
             .await?)
@@ -2731,16 +2735,285 @@ mod tests {
         assert!(checkpoint.next_check_at.is_some());
     }
 
-    #[test]
-    fn incremental_without_observed_id_requests_oldest_new_messages() {
-        let mut state = state(false);
+    /// Answers each page with the next queued message ids and records the
+    /// query string of the request the daemon would send for it.
+    #[derive(Default)]
+    struct PagedSource {
+        pages: Mutex<std::collections::VecDeque<Vec<&'static str>>>,
+        requests: Mutex<Vec<String>>,
+    }
+    impl PagedSource {
+        fn new(pages: Vec<Vec<&'static str>>) -> Self {
+            Self {
+                pages: Mutex::new(pages.into()),
+                requests: Mutex::default(),
+            }
+        }
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for PagedSource {
+        async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, PageError> {
+            let request = message_page_request(target, limit);
+            request.path().expect("a request the client would send");
+            self.requests.lock().unwrap().push(query_of(&request));
+            let ids = self.pages.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(ids
+                .into_iter()
+                .map(|id| Message {
+                    id: id.into(),
+                    channel_id: target.channel_id.clone(),
+                    ..Default::default()
+                })
+                .collect())
+        }
+    }
+    fn query_of(request: &DiscordRequest) -> String {
+        request
+            .query()
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+    /// The state an empty first page leaves: no message observed yet.
+    fn never_observed(state: &mut State) {
+        state.target.history_status = "history_access_unknown".into();
         state.target.next_direction = "incremental".into();
-        let request = message_page_request(&state.target, 100);
-        let DiscordRequest::GetMessages { after, .. } = request else {
+        state.target.last_checked_at = Some("2026-01-01".into());
+    }
+    fn pages_of(size: u8) -> AccountSyncOptions {
+        AccountSyncOptions {
+            max_targets: 1,
+            page_size: size,
+            refresh_inventory: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn incremental_without_observed_id_requests_the_newest_page() {
+        let mut state = state(false);
+        never_observed(&mut state);
+        let request = message_page_request(&state.target, 50);
+        let DiscordRequest::GetMessages {
+            before,
+            after,
+            around,
+            ..
+        } = &request
+        else {
             panic!("message request")
         };
-        assert_eq!(after.as_deref(), Some("0"));
-        assert!(state.target.increment_after.is_none());
+        assert_eq!((before, after, around), (&None, &None, &None));
+        assert_eq!(query_of(&request), "limit=50");
+    }
+
+    #[tokio::test]
+    async fn full_newest_page_of_a_never_observed_target_starts_backfill_below_it() {
+        let mut state = state(false);
+        never_observed(&mut state);
+        let source = PagedSource::new(vec![vec!["200", "190"]]);
+        run_round(&state, &source, job(), &pages_of(2))
+            .await
+            .unwrap();
+        assert_eq!(source.requests(), ["limit=2"]);
+        let checkpoints = state.saved.lock().unwrap();
+        let checkpoint = &checkpoints[0];
+        assert_eq!(checkpoint.page_interval, Some(("190".into(), "200".into())));
+        assert_eq!(checkpoint.backfill_before.as_deref(), Some("190"));
+        assert_eq!(checkpoint.increment_after.as_deref(), Some("200"));
+        assert_eq!(checkpoint.history_status, "partial");
+        assert_eq!(checkpoint.next_direction, "incremental");
+        assert!(checkpoint.next_check_at.clone().unwrap() <= now_iso());
+    }
+
+    #[tokio::test]
+    async fn short_newest_page_of_a_never_observed_target_claims_no_history_below_it() {
+        let mut state = state(false);
+        never_observed(&mut state);
+        let source = PagedSource::new(vec![vec!["200"]]);
+        run_round(&state, &source, job(), &pages_of(2))
+            .await
+            .unwrap();
+        let checkpoints = state.saved.lock().unwrap();
+        let checkpoint = &checkpoints[0];
+        assert_eq!(checkpoint.page_interval, Some(("200".into(), "200".into())));
+        assert_eq!(checkpoint.backfill_before.as_deref(), Some("200"));
+        assert_eq!(checkpoint.increment_after.as_deref(), Some("200"));
+        assert_eq!(checkpoint.history_status, "history_access_unknown");
+        assert_eq!(checkpoint.next_direction, "incremental");
+        assert!(checkpoint.next_check_at.clone().unwrap() > now_iso());
+    }
+
+    #[tokio::test]
+    async fn newest_page_without_an_incremental_cursor_replaces_a_stale_backfill_cursor() {
+        let mut state = state(false);
+        never_observed(&mut state);
+        state.target.backfill_before = Some("50".into());
+        let source = PagedSource::new(vec![vec!["200", "190"]]);
+        run_round(&state, &source, job(), &pages_of(2))
+            .await
+            .unwrap();
+        assert_eq!(source.requests(), ["limit=2"]);
+        let checkpoints = state.saved.lock().unwrap();
+        let checkpoint = &checkpoints[0];
+        assert_eq!(checkpoint.page_interval, Some(("190".into(), "200".into())));
+        assert_eq!(checkpoint.backfill_before.as_deref(), Some("190"));
+        assert_eq!(checkpoint.increment_after.as_deref(), Some("200"));
+        assert_eq!(checkpoint.history_status, "partial");
+    }
+
+    #[tokio::test]
+    async fn never_observed_target_reads_newest_first_then_pages_backwards_with_contiguous_coverage(
+    ) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channel = Channel {
+            id: "1".into(),
+            guild_id: Some("10".into()),
+            kind: 0,
+            ..Default::default()
+        };
+        store
+            .observe_account_targets("9", "g", &[channel], "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let source = PagedSource::new(vec![vec![], vec!["200", "190"], vec![], vec!["180", "170"]]);
+        let round = || async {
+            let mut job = job();
+            job.account_user_id = "9".into();
+            run_round(&state, &source, job, &pages_of(2)).await.unwrap();
+        };
+        round().await;
+        // The empty channel waits five minutes; make it due again now.
+        let empty = store.account_targets("9").unwrap().remove(0);
+        assert_eq!(empty.history_status, "history_access_unknown");
+        assert_eq!(empty.next_direction, "incremental");
+        assert!(empty.increment_after.is_none());
+        store
+            .save_account_page(
+                "9",
+                "1",
+                &[],
+                &TargetCheckpoint {
+                    page_interval: None,
+                    backfill_before: None,
+                    increment_after: None,
+                    checked_at: empty.last_checked_at.unwrap(),
+                    next_check_at: Some("2026-01-01".into()),
+                    history_status: empty.history_status,
+                    next_direction: empty.next_direction,
+                },
+            )
+            .unwrap();
+        for _ in 0..3 {
+            round().await;
+        }
+        assert_eq!(
+            source.requests(),
+            [
+                "limit=2",
+                "limit=2",
+                "after=200&limit=2",
+                "before=190&limit=2"
+            ]
+        );
+        let coverage: Vec<_> = store
+            .coverage("1")
+            .unwrap()
+            .into_iter()
+            .map(|range| (range.from_id, range.to_id))
+            .collect();
+        assert_eq!(coverage, [("170".to_string(), "200".to_string())]);
+        let target = store.account_targets("9").unwrap().remove(0);
+        assert_eq!(target.backfill_before.as_deref(), Some("170"));
+        assert_eq!(target.increment_after.as_deref(), Some("200"));
+        assert_eq!(target.history_status, "partial");
+    }
+
+    #[test]
+    fn an_incremental_cursor_from_the_oldest_first_era_keeps_paging_forward() {
+        let mut state = state(false);
+        never_observed(&mut state);
+        state.target.history_status = "partial".into();
+        state.target.increment_after = Some("100".into());
+        assert_eq!(
+            query_of(&message_page_request(&state.target, 50)),
+            "after=100&limit=50"
+        );
+    }
+
+    /// Answers every page with the same wire messages, parsed as Discord's are.
+    struct WirePage(Value);
+    #[async_trait::async_trait]
+    impl AccountSource for WirePage {
+        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            Ok(self
+                .0
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| parse_message(value.clone()).unwrap())
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_page_enrolls_the_threads_its_messages_start() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channel = Channel {
+            id: "1".into(),
+            guild_id: Some("10".into()),
+            kind: 0,
+            ..Default::default()
+        };
+        store.upsert_channel(&channel).unwrap();
+        store
+            .observe_account_targets("9", "g", &[channel], "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let source = WirePage(json!([{
+            "id":"200","channel_id":"1","author":{"id":"7","username":"alice"},
+            "content":"starts a thread","timestamp":"2026-10-05T00:00:00.000000+00:00",
+            "thread":{"id":"200","type":11,"guild_id":"10","parent_id":"1","name":"design"}
+        }]));
+        let mut job = job();
+        job.account_user_id = "9".into();
+        run_round(&state, &source, job, &pages_of(2)).await.unwrap();
+        let thread = store
+            .account_targets("9")
+            .unwrap()
+            .into_iter()
+            .find(|target| target.channel_id == "200")
+            .expect("the started thread is an account target");
+        assert_eq!(thread.parent_id.as_deref(), Some("1"));
+        assert_eq!(thread.guild_id.as_deref(), Some("10"));
+        assert_eq!(thread.kind, 11);
+        assert_eq!(thread.history_status, "unfetched");
+    }
+
+    #[tokio::test]
+    async fn account_pages_never_ask_for_more_than_the_web_clients_largest_read() {
+        assert_eq!(AccountSyncOptions::default().page_size, 50);
+        for page_size in [50, 51, 100, u8::MAX] {
+            let source = PagedSource::default();
+            run_round(&state(false), &source, job(), &pages_of(page_size))
+                .await
+                .unwrap();
+            assert_eq!(source.requests(), ["limit=50"], "page_size {page_size}");
+        }
     }
 
     #[tokio::test]

@@ -14,7 +14,8 @@ use super::{limit_or, DiscordReaderTools};
 pub struct ReadThreadArgs {
     /// Thread ID (threads are Discord channels; IDs look like channel IDs).
     pub thread_id: String,
-    /// How many messages to return, 1-100. Defaults to 100.
+    /// How many messages to return, 1-100. Defaults to 50. One live read
+    /// returns at most 50.
     pub limit: Option<u32>,
 }
 
@@ -28,14 +29,17 @@ pub struct ListThreadsArgs {
     /// posts and archived threads of that channel). Required. Supported parent
     /// kinds are text (0), announcement (5), forum (15), and media (16).
     pub channel_id: Option<String>,
-    /// Which threads: `active`, `archived`, or `all`. Defaults to `all`.
-    /// `joined` produces an explicit unsupported_filter error.
+    /// Which threads: `archived` or `all`. Defaults to `all`. Both list
+    /// archived threads only, as the Discord web client's thread browser
+    /// does; `all` reports the reason `active_threads_not_listed`. `active`
+    /// and `joined` produce an explicit unsupported_filter error.
     pub filter: Option<String>,
-    /// Requested page size, 1-100. Defaults to 50; Discord search caps each
-    /// page at 25, reported as effective_limit.
+    /// Accepted page size, 1-100. Every page is Discord's 25 threads,
+    /// reported as effective_limit.
     pub limit: Option<u32>,
     /// Opaque next_cursor from the same channel/filter. This is an offset
     /// cursor, not a thread ID; search results can change between requests.
+    /// Cursors from before the archived-thread order fail with invalid_cursor.
     pub cursor: Option<String>,
 }
 
@@ -43,8 +47,8 @@ pub struct ListThreadsArgs {
 impl DiscordReaderTools {
     /// Read the messages of a thread.
     ///
-    /// Returns JSON: `{"thread": {...}, "messages": [...], "cache_write":
-    /// {...}}`. The thread entry has `id`, `name`, `parent_id` and `kind`;
+    /// Returns JSON: `{"thread": {...}, "messages": [...], "effective_limit":
+    /// N, "cache_write": {...}}`, with at most 50 messages. The thread entry has `id`, `name`, `parent_id` and `kind`;
     /// messages use the normalized message shape. Both live answers are
     /// returned even when caching them fails: `cache_write` counts the thread
     /// metadata and the message page as two units (`ok`, `partial` with
@@ -55,7 +59,7 @@ impl DiscordReaderTools {
         &self,
         Parameters(args): Parameters<ReadThreadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let limit = limit_or(args.limit, 100, 100)?;
+        let limit = limit_or(args.limit, 50, 100)?;
         self.call_tool(
             "read_thread",
             json!({"thread_id": args.thread_id, "limit": limit}),
@@ -70,8 +74,13 @@ impl DiscordReaderTools {
     /// "message_count", "member_count"}], "next_cursor": ..., "has_more":
     /// bool, "effective_limit": ..., "search_window_exhausted": bool,
     /// "coverage": {"complete": false, "reasons": [...]}}`.
-    /// Uses GET /channels/{id}/threads/search after checking parent metadata.
-    /// Unsupported parent kinds, guild-only scope, joined filter, unavailable
+    /// Uses GET /channels/{id}/threads/search after checking parent metadata,
+    /// in the web client's archived-thread form (most recent message first),
+    /// so active threads are not listed. Active threads are found only from
+    /// starter messages on fetched parent pages and from Gateway observation;
+    /// with observation disabled, coverage reasons include
+    /// `active_threads_unobserved`.
+    /// Unsupported parent kinds, guild-only scope, active and joined filters, unavailable
     /// indexes and malformed responses return structured errors, not empty
     /// success. Bot-only and permission failures remain distinct. Continue
     /// with next_cursor unchanged. Results are search-index observations, not

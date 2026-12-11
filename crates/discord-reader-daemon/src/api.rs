@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use discord_api::account_observation::ObservationError;
+use discord_api::endpoints::{MessageSearchSort, MAX_MESSAGES_PER_PAGE, MESSAGE_SEARCH_PAGE};
 use discord_api::types::{
     AttachmentView, Channel, ChannelView, DmView, Guild, GuildView, Message, MessageSnapshotView,
     MessageView, User,
@@ -80,6 +81,62 @@ fn member_cache_error(
         data["error"]["last_observed"] = historical;
     }
     error
+}
+
+/// The search order from the caller's `sort` and `sort_order`; only the
+/// orders the web client offers are accepted.
+fn search_sort(sort: Option<&str>, order: Option<&str>) -> Result<MessageSearchSort, RpcError> {
+    match (sort.unwrap_or("timestamp"), order.unwrap_or("desc")) {
+        ("timestamp", "desc") => Ok(MessageSearchSort::Newest),
+        ("timestamp", "asc") => Ok(MessageSearchSort::Oldest),
+        ("relevance", "desc") => Ok(MessageSearchSort::Relevance),
+        _ => Err(RpcError::invalid_params(
+            "sort must be timestamp (sort_order desc or asc) or relevance (sort_order desc)",
+        )),
+    }
+}
+
+/// Discord's search operators. The web client turns each into a parameter
+/// of its own and sends only the remaining text as `content`.
+const SEARCH_OPERATORS: [&str; 8] = [
+    "from:",
+    "mentions:",
+    "has:",
+    "before:",
+    "after:",
+    "during:",
+    "in:",
+    "pinned:",
+];
+
+/// The search `content` for `query`, which must be free text: an operator
+/// sent as text would not filter anything, so it is refused instead.
+fn free_text_search(query: &str) -> Result<String, RpcError> {
+    let operator = query.split_whitespace().find_map(|word| {
+        let word = word.to_ascii_lowercase();
+        SEARCH_OPERATORS
+            .into_iter()
+            .find(|operator| word.starts_with(operator))
+    });
+    match operator {
+        Some(operator) => Err(RpcError::invalid_params(format!(
+            "search_server_side takes free text only; the search operator `{operator}` is not supported"
+        ))),
+        None => Ok(query.to_owned()),
+    }
+}
+
+/// The retryable error for a search answered while Discord indexes the
+/// guild (HTTP 202, code 110000), or with no result count at all.
+fn search_index_not_ready(request: &DiscordRequest, body: &Value, context: Value) -> RpcError {
+    RpcError::structured(
+        -32000,
+        json!({"error": {"error_source":"discord","code":"index_not_ready",
+            "discord_code":body.get("code").and_then(Value::as_i64),"retryable":true,
+            "retry_after_ms":body["retry_after"].as_f64().map(|seconds| (seconds * 1000.0) as u64),
+            "operation":request.bucket_key(),"message":"Discord search index is not ready"},
+            "context": context}),
+    )
 }
 
 fn store_error(error: discord_store::StoreError) -> RpcError {
@@ -285,7 +342,9 @@ impl DaemonApi {
         }
     }
 
-    /// Fetch and validate one live history page; nothing is saved yet.
+    /// Fetch and validate one live history page; nothing is saved yet. A
+    /// page holds at most [`MAX_MESSAGES_PER_PAGE`] messages, whatever the
+    /// caller asked for.
     async fn fetch_page(
         &self,
         channel_id: &str,
@@ -302,6 +361,8 @@ impl DaemonApi {
             .transpose()
         };
         let (before_id, after_id) = (cursor(before)?, cursor(after)?);
+        // The same size bounds the request and the page's own end-of-history check.
+        let limit = limit.min(u32::from(MAX_MESSAGES_PER_PAGE));
         self.ensure_target_execution(channel_id).await?;
         let now = discord_store::sqlite::now_iso();
         let channel = channel_id.to_owned();
@@ -317,7 +378,7 @@ impl DaemonApi {
             .client
             .execute(DiscordRequest::GetMessages {
                 channel_id: channel_id.to_string(),
-                limit: limit.min(100) as u8,
+                limit: limit as u8,
                 before: before.map(str::to_string),
                 after: after.map(str::to_string),
                 around: None,
@@ -467,6 +528,7 @@ impl DaemonApi {
             .await;
         let rows = page.views.len();
         let mut response = page.into_response(channel_id, window, limit);
+        response["effective_limit"] = json!(limit);
         fallback.mark(method, &mut response, rows);
         Ok(response)
     }
@@ -677,7 +739,7 @@ impl DaemonApi {
                 report.failures.push(exhausted(channel, false));
                 continue;
             }
-            let fetch = self.refresh_page(&channel, 100, None, None);
+            let fetch = self.refresh_page(&channel, MAX_MESSAGES_PER_PAGE.into(), None, None);
             match tokio::time::timeout_at(end, fetch).await {
                 Ok(Ok(_)) => report.refreshed_channels.push(channel),
                 Ok(Err(error)) => report.failures.push(json!({
@@ -815,6 +877,50 @@ impl DaemonApi {
         .await
         .map_err(store_error)?
         .map_err(inbox_scan_error)
+    }
+
+    /// The guild of a channel to search, or `None` for a DM or group DM. The
+    /// cache answers when it knows the channel; otherwise one channel lookup
+    /// does, and its answer is cached.
+    async fn search_guild(&self, channel_id: &str) -> Result<Option<String>, RpcError> {
+        use discord_store::sqlite::ChannelGuild;
+        let channel = channel_id.to_owned();
+        let cached = cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
+            store.channel_guild(&channel)
+        })
+        .await
+        .map_err(store_error)?;
+        match cached {
+            ChannelGuild::Guild(id) => return Ok(Some(id)),
+            ChannelGuild::NoGuild => return Ok(None),
+            ChannelGuild::Unknown => {}
+        }
+        let request = DiscordRequest::GetChannel {
+            channel_id: channel_id.to_owned(),
+        };
+        let value = self
+            .client
+            .execute_for(&request)
+            .await
+            .map_err(|api| rpc_error_from_api(api, Some(json!({"channel_id": channel_id}))))?;
+        let channel: Channel = serde_json::from_value(value)
+            .ok()
+            .filter(|channel: &Channel| channel.id == channel_id)
+            .ok_or_else(|| RpcError::internal("unexpected channel payload for search"))?;
+        let guild = channel.guild_id.clone();
+        if guild.is_none() && !matches!(channel.kind, 1 | 3) {
+            return Err(RpcError::internal(
+                "channel without a guild is not a DM or group DM",
+            ));
+        }
+        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
+            store.upsert_channel(&channel)
+        })
+        .await;
+        if let Err(error) = cached {
+            tracing::warn!(%error, code = error.code(), "searched channel not cached");
+        }
+        Ok(guild)
     }
 }
 
@@ -1136,7 +1242,8 @@ impl ReaderApi for DaemonApi {
 
     async fn recent_messages(&self, params: ChannelParams) -> Result<Value, RpcError> {
         let channel = &params.channel_id;
-        let live = self.fetch_page(channel, params.limit, None, None);
+        let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
+        let live = self.fetch_page(channel, limit, None, None);
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
             LiveRead::Unavailable(fallback) => {
@@ -1145,7 +1252,7 @@ impl ReaderApi for DaemonApi {
                         "recent_messages",
                         channel,
                         PageWindow::Newest,
-                        params.limit,
+                        limit,
                         fallback,
                     )
                     .await
@@ -1157,26 +1264,21 @@ impl ReaderApi for DaemonApi {
         self.resolve_reply_previews("recent_messages", &mut views)
             .await;
         Ok(
-            json!({"channel_id": channel, "messages": views, "source": "discord",
-            "cache_write": cache_write.to_json()}),
+            json!({"channel_id": channel, "messages": views, "effective_limit": limit,
+            "source": "discord", "cache_write": cache_write.to_json()}),
         )
     }
 
     async fn messages_before(&self, params: BeforeParams) -> Result<Value, RpcError> {
         let (channel, before) = (&params.channel_id, params.before_message_id.as_str());
-        let live = self.fetch_page(channel, params.limit, Some(before), None);
+        let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
+        let live = self.fetch_page(channel, limit, Some(before), None);
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
             LiveRead::Unavailable(fallback) => {
                 let window = PageWindow::Before(before);
                 return self
-                    .cached_page_fallback(
-                        "messages_before",
-                        channel,
-                        window,
-                        params.limit,
-                        fallback,
-                    )
+                    .cached_page_fallback("messages_before", channel, window, limit, fallback)
                     .await;
             }
         };
@@ -1186,8 +1288,8 @@ impl ReaderApi for DaemonApi {
         self.resolve_reply_previews("messages_before", &mut views)
             .await;
         Ok(
-            json!({"channel_id": channel, "messages": views, "source": "discord",
-            "cache_write": cache_write.to_json()}),
+            json!({"channel_id": channel, "messages": views, "effective_limit": limit,
+            "source": "discord", "cache_write": cache_write.to_json()}),
         )
     }
 
@@ -1366,8 +1468,9 @@ impl ReaderApi for DaemonApi {
             })
             .await,
         );
+        let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
         let page = self
-            .fetch_page(&params.thread_id, params.limit, None, None)
+            .fetch_page(&params.thread_id, limit, None, None)
             .await?;
         let views: Vec<MessageView> = page.messages().iter().map(MessageView::from).collect();
         tally.record(&self.save_page(page).await);
@@ -1376,6 +1479,7 @@ impl ReaderApi for DaemonApi {
         Ok(json!({
             "thread": ChannelView::from(&thread),
             "messages": views,
+            "effective_limit": limit,
             "cache_write": cache_write.to_json(),
         }))
     }
@@ -1391,6 +1495,7 @@ impl ReaderApi for DaemonApi {
             params.cursor.as_deref(),
         )
         .map_err(|error| RpcError::structured(-32006, json!({"error":error.payload()})))?;
+        let omits_active = query.omits_active_threads();
         let page = DiscordThreadListing::new(Arc::clone(&self.client))
             .list(&query)
             .await
@@ -1420,6 +1525,15 @@ impl ReaderApi for DaemonApi {
                         "member_count": channel.member_count,
             }));
         }
+        let unobserved = self.gateway_observation == GatewayObservation::Disabled;
+        let reasons: Vec<&str> = [
+            (page.search_window_exhausted, "search_window_exhausted"),
+            (omits_active, "active_threads_not_listed"),
+            (unobserved, "active_threads_unobserved"),
+        ]
+        .into_iter()
+        .filter_map(|(applies, reason)| applies.then_some(reason))
+        .collect();
         Ok(json!({
             "threads": entries,
             "next_cursor": page.next_cursor,
@@ -1428,7 +1542,7 @@ impl ReaderApi for DaemonApi {
             "search_window_exhausted":page.search_window_exhausted,
             "source": "discord_thread_search",
             "coverage": {"complete":false, "scope":"parent_channel", "notes":"search index results do not prove complete thread discovery",
-                "reasons":if page.search_window_exhausted {vec!["search_window_exhausted"]} else {Vec::<&str>::new()}},
+                "reasons":reasons},
         }))
     }
 
@@ -1456,7 +1570,7 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn messages_after(&self, params: AfterParams) -> Result<Value, RpcError> {
-        let limit = params.limit.clamp(1, 100);
+        let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
         let (channel, after) = (&params.channel_id, params.after_message_id.as_str());
         let live = self.fetch_page(channel, limit, None, Some(after));
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
@@ -1495,11 +1609,13 @@ impl ReaderApi for DaemonApi {
         };
         self.resolve_reply_previews("messages_after", &mut views)
             .await;
-        Ok(json!({"channel_id": params.channel_id, "messages": views,
+        Ok(
+            json!({"channel_id": params.channel_id, "messages": views, "effective_limit": limit,
             "next_after_message_id": next_after_message_id, "has_more": has_more,
             "covered_from": covered_from, "covered_to": covered_to,
             "coverage": coverage, "source": "discord",
-            "cache_write": cache_write.to_json()}))
+            "cache_write": cache_write.to_json()}),
+        )
     }
 
     async fn get_me(&self) -> Result<Value, RpcError> {
@@ -1723,6 +1839,7 @@ impl ReaderApi for DaemonApi {
     async fn get_account_coverage_page(&self, params: StatusParams) -> Result<Value, RpcError> {
         let user = self.me_user_id().await?;
         let query = crate::status_query::StatusQuery::new(params, "get_account_coverage", &user)?;
+        let unobserved = self.gateway_observation == GatewayObservation::Disabled;
         self.on_cache(cache_task::QUERY_BUDGET, move |store| {
             let mut report = if query.details {
                 crate::account_sync::account_coverage_page(
@@ -1744,6 +1861,10 @@ impl ReaderApi for DaemonApi {
             .map_err(store_error)?;
             if let Some(after) = report["next_cursor"].as_str().map(str::to_owned) {
                 report["next_cursor"] = json!(query.next_cursor(&after));
+            }
+            // Without Gateway observation, active threads come only from starter messages.
+            if let (true, Some(reasons)) = (unobserved, report["reasons"].as_array_mut()) {
+                reasons.push(json!("active_threads_unobserved"));
             }
             Ok(json!({"coverage":report}))
         })
@@ -1927,12 +2048,12 @@ impl ReaderApi for DaemonApi {
                 "get_message_raw": {"supported": true, "notes": "returns verbatim wire payload"},
                 "message_context": {"supported": true},
                 "search_messages": {"supported": true, "notes": "local FTS over cached messages"},
-                "search_server_side": {"supported": "partial", "notes": "channel-scoped for user accounts"},
+                "search_server_side": {"supported": "partial", "page_size":MESSAGE_SEARCH_PAGE, "notes": "one channel per search: a server channel through the guild search restricted to it, a DM or group DM through the channel search; free text only (search operators are refused); index_not_ready while Discord indexes"},
                 "list_mentions": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
                 "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false},
                 "list_replies": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
                 "read_thread": {"supported": true},
-                "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["active","archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search; user authentication requires live acceptance, guild-wide and joined scopes unsupported"},
+                "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search in the web client's archived-thread form: archived threads only; active, joined and guild-wide scopes unsupported"},
                 "list_changed_channels": {"supported": true,"source":"cache","live_checked":false,"refresh_method":"list_channels","notes":"never_synced is not recent new activity"},
                 "get_sync_status": {"supported": true,"default":"summary","details_page_limit_max":100},
                 "start_sync": {"supported": true,"scopes":["changed_channels","all","mentions","replies","refetch"],"period_filter_supported":false,
@@ -1944,11 +2065,13 @@ impl ReaderApi for DaemonApi {
                 "get_message_events": {"supported": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":9,
+            "tool_contract_revision":10,
             "limitations": [
                 "read-only: only GET requests are issued; no write operations exist",
                 "GetGuildActiveThreads is bot-only (20002) for user accounts; list_threads uses per-channel/thread-search endpoints",
-                "search_server_side is channel-scoped for user accounts (no global search)",
+                "search_server_side searches one channel (no global search), as the web client does",
+                "list_threads lists archived threads only; active threads are not listed",
+                "a live message page holds at most 50 messages",
                 "get_member only returns the current user's membership",
                 "no background crawling; data is fetched on demand and cached in SQLite"
             ]
@@ -1985,39 +2108,51 @@ impl ReaderApi for DaemonApi {
                 "channel_id is required for search_server_side",
             ));
         };
-        self.ensure_target_execution(&channel_id).await?;
+        let sort = search_sort(params.sort.as_deref(), params.sort_order.as_deref())?;
+        let content = Some(free_text_search(&params.query)?);
         let offset = params
             .next_cursor
             .as_deref()
             .and_then(|c| c.parse::<u32>().ok())
             .unwrap_or(params.offset);
+        if !offset.is_multiple_of(MESSAGE_SEARCH_PAGE) {
+            return Err(RpcError::invalid_params(format!(
+                "search offset must be a multiple of {MESSAGE_SEARCH_PAGE}"
+            )));
+        }
+        self.ensure_target_execution(&channel_id).await?;
+        let request = match self.search_guild(&channel_id).await? {
+            Some(guild_id) => DiscordRequest::SearchGuildMessages {
+                guild_id,
+                channel_id: channel_id.clone(),
+                content,
+                sort,
+                offset,
+            },
+            None => DiscordRequest::SearchChannelMessages {
+                channel_id: channel_id.clone(),
+                content,
+                sort,
+                offset,
+            },
+        };
+        let context = json!({"channel_id": channel_id, "query": params.query});
         let value = self
             .client
-            .execute_for(&DiscordRequest::SearchChannelMessages {
-                channel_id: channel_id.clone(),
-                content: Some(params.query.clone()),
-                offset,
-                limit: params.limit.clamp(1, 25),
-                sort_by: params.sort.clone(),
-                sort_order: params.sort_order.clone(),
-            })
+            .execute_for(&request)
             .await
-            .map_err(|api| {
-                rpc_error_from_api(
-                    api,
-                    Some(json!({"channel_id": channel_id, "query": params.query})),
-                )
-            })?;
+            .map_err(|api| rpc_error_from_api(api, Some(context.clone())))?;
+        let indexing = value.get("code").and_then(Value::as_i64) == Some(110000);
+        let total_results = match value.get("total_results").and_then(Value::as_i64) {
+            Some(total) if !indexing => total,
+            _ => return Err(search_index_not_ready(&request, &value, context)),
+        };
 
         let empty = Vec::new();
         let groups = value
             .get("messages")
             .and_then(|m| m.as_array())
             .unwrap_or(&empty);
-        let total_results = value
-            .get("total_results")
-            .and_then(|t| t.as_i64())
-            .unwrap_or(0);
 
         let mut results = Vec::new();
         let mut parsed: Vec<Message> = Vec::new();
@@ -2057,11 +2192,13 @@ impl ReaderApi for DaemonApi {
         );
         cache_write.log("search_server_side");
 
-        let has_more = ((offset as u64) + results.len() as u64) < total_results as u64;
+        // Pages are fixed at 25 results even when Discord withholds some of them.
+        let next = offset.saturating_add(MESSAGE_SEARCH_PAGE);
+        let has_more = i64::from(next) < total_results;
         Ok(json!({
             "results": results,
             "total_results": total_results,
-            "next_cursor": if has_more { Some((offset + results.len() as u32).to_string()) } else { Option::<String>::None },
+            "next_cursor": has_more.then(|| next.to_string()),
             "has_more": has_more,
             "source": "discord-search",
             "uncovered_ranges": [],
@@ -2436,6 +2573,8 @@ mod fallback_tests;
 mod gateway_switch_tests;
 #[cfg(test)]
 mod inbox_deadline_tests;
+#[cfg(test)]
+mod request_shape_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4064,7 +4203,7 @@ mod tests {
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 9);
+        assert_eq!(value["tool_contract_revision"], 10);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"
@@ -5205,6 +5344,180 @@ mod tests {
         assert_eq!(result["cache_write"]["failed"], 1);
     }
 
+    fn full_page(count: u64, below: u64) -> String {
+        let messages: Vec<_> = (1..=count)
+            .map(|n| json!({"id":(below - n).to_string(),"channel_id":"200","author":{"id":"7","username":"alice"},"content":"hi","timestamp":"2026-10-05T00:00:00.000000+00:00"}))
+            .collect();
+        serde_json::to_string(&messages).unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_message_reads_never_ask_for_more_than_fifty() {
+        let mock = spawn_mock(VecDeque::from([
+            (200, full_page(50, 1000)),
+            (200, full_page(50, 950)),
+            (200, "[]".into()),
+            (200, "[]".into()),
+            (200, "[]".into()),
+        ]))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        api.recent_messages(ChannelParams {
+            channel_id: "200".into(),
+            limit: 100,
+        })
+        .await
+        .unwrap();
+        api.messages_before(BeforeParams {
+            channel_id: "200".into(),
+            before_message_id: "951".into(),
+            limit: 100,
+        })
+        .await
+        .unwrap();
+        // A full page of 50 for a caller who asked 100 is not the channel's start.
+        assert_eq!(
+            store.channel_sync("200").unwrap().unwrap().backfill,
+            "partial"
+        );
+        let thread: ThreadParams = serde_json::from_value(json!({"thread_id":"200"})).unwrap();
+        assert_eq!(thread.limit, 50);
+        api.list_mentions(InboxFilter {
+            channel_id: Some("200".into()),
+            limit: 5,
+            refresh: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        api.messages_after(AfterParams {
+            channel_id: "200".into(),
+            after_message_id: "900".into(),
+            limit: 100,
+        })
+        .await
+        .unwrap();
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests,
+            [
+                "GET /channels/200/messages?limit=50 HTTP/1.1",
+                "GET /channels/200/messages?before=951&limit=50 HTTP/1.1",
+                "GET /channels/200/messages?limit=50 HTTP/1.1",
+                "GET /channels/200/messages?after=900&limit=50 HTTP/1.1",
+            ]
+        );
+    }
+
+    fn search_hit(id: &str) -> String {
+        format!(
+            r#"{{"total_results":60,"messages":[[{{"id":"{id}","channel_id":"200","author":{{"id":"7","username":"alice"}},"content":"fixture","timestamp":"2026-10-05T00:00:00.000000+00:00"}}]]}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn server_channel_search_uses_the_guild_route_and_steps_by_pages_of_25() {
+        let mock = spawn_mock(VecDeque::from([
+            (200, search_hit("10")),
+            (200, search_hit("9")),
+        ]))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        store
+            .upsert_channel(&Channel {
+                id: "200".into(),
+                guild_id: Some("42".into()),
+                kind: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let search = |cursor: Option<&str>| -> SearchParams {
+            serde_json::from_value(
+                json!({"query":"fixture","channel_id":"200","limit":5,"next_cursor":cursor}),
+            )
+            .unwrap()
+        };
+        let first = api.search_server_side(search(None)).await.unwrap();
+        assert_eq!(first["results"].as_array().unwrap().len(), 1);
+        assert_eq!(first["next_cursor"], "25");
+        assert_eq!(first["has_more"], true);
+        let second = api.search_server_side(search(Some("25"))).await.unwrap();
+        assert_eq!(second["next_cursor"], "50");
+        assert_eq!(
+            *mock.requests.lock().unwrap(),
+            [
+                "GET /guilds/42/messages/search?content=fixture&channel_id=200&sort_by=timestamp&sort_order=desc&offset=0 HTTP/1.1",
+                "GET /guilds/42/messages/search?content=fixture&channel_id=200&sort_by=timestamp&sort_order=desc&offset=25 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn private_channel_search_keeps_the_channel_route() {
+        let mock = spawn_mock(VecDeque::from([(200, search_hit("10"))])).await;
+        let (api, store) = api_for(&mock.base);
+        store
+            .upsert_channel(&Channel {
+                id: "200".into(),
+                kind: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let search: SearchParams = serde_json::from_value(
+            json!({"query":"fixture","channel_id":"200","sort":"timestamp","sort_order":"asc"}),
+        )
+        .unwrap();
+        api.search_server_side(search).await.unwrap();
+        assert_eq!(
+            *mock.requests.lock().unwrap(),
+            ["GET /channels/200/messages/search?content=fixture&sort_by=timestamp&sort_order=asc&offset=0 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_of_an_unknown_channel_looks_it_up_once_then_routes_it() {
+        let mock = spawn_mock(VecDeque::from([
+            (200, r#"{"id":"200","guild_id":"42","type":11}"#.into()),
+            (200, search_hit("10")),
+            (200, search_hit("10")),
+        ]))
+        .await;
+        let (api, _) = api_for(&mock.base);
+        let search: SearchParams =
+            serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
+        api.search_server_side(search.clone()).await.unwrap();
+        api.search_server_side(search).await.unwrap();
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0], "GET /channels/200 HTTP/1.1");
+        for request in &requests[1..] {
+            assert!(
+                request.starts_with("GET /guilds/42/messages/search?"),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_refuses_an_order_the_web_client_never_sends() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        for (sort, order) in [
+            ("relevance", "asc"),
+            ("author", "desc"),
+            ("timestamp", "up"),
+        ] {
+            let search: SearchParams = serde_json::from_value(
+                json!({"query":"fixture","channel_id":"200","sort":sort,"sort_order":order}),
+            )
+            .unwrap();
+            let error = api.search_server_side(search).await.unwrap_err();
+            assert_eq!(error.code, -32602, "{sort}/{order}");
+        }
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn server_side_search_hits_are_returned_when_caching_them_fails() {
         let mock = spawn_mock(VecDeque::from([(
@@ -5214,6 +5527,13 @@ mod tests {
         )]))
         .await;
         let (_dir, store) = sabotaged_cache(&rejecting_inserts("messages", "1"));
+        store
+            .upsert_channel(&Channel {
+                id: "200".into(),
+                kind: 1,
+                ..Default::default()
+            })
+            .unwrap();
         let api = api_with_store(&mock.base, store);
         let search: SearchParams =
             serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
@@ -5569,7 +5889,7 @@ mod tests {
             .list_threads(ThreadsParams {
                 guild_id: None,
                 channel_id: Some("200".into()),
-                filter: Some("active".into()),
+                filter: None,
                 include_archived: None,
                 limit: 1,
                 cursor: None,
@@ -5578,6 +5898,11 @@ mod tests {
             .unwrap();
         let text = serde_json::to_string(&result).unwrap();
         assert!(text.contains("topic-a"));
+        assert_eq!(result["effective_limit"], 25);
+        assert_eq!(
+            result["coverage"]["reasons"],
+            json!(["active_threads_not_listed"])
+        );
 
         let requests = mock.requests.lock().unwrap().clone();
         assert!(
@@ -5590,12 +5915,30 @@ mod tests {
             "must not use the bot-only active-threads endpoint, got: {}",
             requests[1]
         );
-        assert!(requests[1].contains("archived=false"));
-        assert!(requests[1].contains("limit=1"));
-        assert!(requests[1].contains("offset=0"));
+        assert_eq!(
+            requests[1],
+            "GET /channels/200/threads/search?archived=true&sort_by=last_message_time&sort_order=desc&limit=25&offset=0 HTTP/1.1"
+        );
         // Threads are cached.
         let cached = store.channel_sync("300");
         assert!(cached.is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_threads_refuses_active_threads_without_a_request() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        let error = api
+            .list_threads(ThreadsParams {
+                channel_id: Some("200".into()),
+                filter: Some("active".into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.data.unwrap()["error"]["code"], "unsupported_filter");
+        assert!(mock.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -5605,7 +5948,7 @@ mod tests {
         let error = api
             .list_threads(ThreadsParams {
                 channel_id: Some("200".into()),
-                filter: Some("active".into()),
+                filter: Some("archived".into()),
                 limit: 1,
                 ..Default::default()
             })
@@ -5622,15 +5965,15 @@ mod tests {
     async fn list_threads_final_window_page_is_returned_with_incomplete_reason() {
         let mock=spawn_mock(VecDeque::from([
             (200,r#"{"id":"200","guild_id":"42","type":0}"#.into()),
-            (200,r#"{"threads":[{"id":"300","type":11,"parent_id":"200","thread_metadata":{"archived":false}}],"has_more":true}"#.into()),
+            (200,r#"{"threads":[{"id":"300","type":11,"parent_id":"200","thread_metadata":{"archived":true}}],"has_more":true}"#.into()),
         ])).await;
         let (api, _) = api_for(&mock.base);
         let page = api
             .list_threads(ThreadsParams {
                 channel_id: Some("200".into()),
-                filter: Some("active".into()),
+                filter: Some("archived".into()),
                 limit: 1,
-                cursor: Some("threads:200:active:9975".into()),
+                cursor: Some("archived_threads:200:archived:9975".into()),
                 ..Default::default()
             })
             .await
@@ -5652,25 +5995,25 @@ mod tests {
         let metadata = r#"{"id":"200","guild_id":"42","type":0}"#;
         let mock = spawn_mock(VecDeque::from([
             (200, metadata.into()),
-            (200,r#"{"threads":[{"id":"300","type":11,"parent_id":"200","thread_metadata":{"archived":false}}],"has_more":true}"#.into()),
+            (200,r#"{"threads":[{"id":"300","type":11,"parent_id":"200","thread_metadata":{"archived":true}}],"has_more":true}"#.into()),
             (200, metadata.into()),
-            (200,r#"{"threads":[{"id":"299","type":11,"parent_id":"200","thread_metadata":{"archived":false}}],"has_more":false}"#.into()),
+            (200,r#"{"threads":[{"id":"299","type":11,"parent_id":"200","thread_metadata":{"archived":true}}],"has_more":false}"#.into()),
         ])).await;
         let (api, _) = api_for(&mock.base);
         let first = api
             .list_threads(ThreadsParams {
                 channel_id: Some("200".into()),
-                filter: Some("active".into()),
+                filter: Some("archived".into()),
                 limit: 1,
                 ..Default::default()
             })
             .await
             .unwrap();
-        assert_eq!(first["next_cursor"], "threads:200:active:1");
+        assert_eq!(first["next_cursor"], "archived_threads:200:archived:1");
         let second = api
             .list_threads(ThreadsParams {
                 channel_id: Some("200".into()),
-                filter: Some("active".into()),
+                filter: Some("archived".into()),
                 limit: 1,
                 cursor: Some(first["next_cursor"].as_str().unwrap().into()),
                 ..Default::default()
@@ -5707,7 +6050,7 @@ mod tests {
             let error = api
                 .list_threads(ThreadsParams {
                     channel_id: Some("200".into()),
-                    filter: Some("active".into()),
+                    filter: Some("archived".into()),
                     limit: 1,
                     ..Default::default()
                 })
@@ -5716,7 +6059,7 @@ mod tests {
             let error = error.data.unwrap()["error"].clone();
             assert_eq!(error["code"], expected);
             if matches!(status, 400 | 403) {
-                assert_eq!(error["operation"],"GET /channels/200/threads/search?archived=false&sort_by=creation_time&sort_order=desc&limit=1&offset=0");
+                assert_eq!(error["operation"],"GET /channels/200/threads/search?archived=true&sort_by=last_message_time&sort_order=desc&limit=25&offset=0");
                 assert_eq!(error["retryable"], false);
             }
             if status == 202 {
