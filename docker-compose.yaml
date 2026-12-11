@@ -60,7 +60,8 @@ services:
       interval: 15s
       timeout: 10s
       retries: 5
-      start_period: 15s
+      # Existing SQLite caches may need a backup and migration before RPC is ready.
+      start_period: 5m
 
 
   discord-mcp:
