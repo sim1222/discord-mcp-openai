@@ -40,7 +40,11 @@ impl DiscordReaderTools {
     /// Returns JSON: `{"member": {"user_id", "guild_id", "nick", "roles":
     /// [{"id", "name"}], "joined_at"}}`. Use `roles` to decide whether a role
     /// mention (`matched_by: "role"` from `list_mentions`) actually applies to
-    /// you, and to resolve role IDs to names.
+    /// you, and to resolve role IDs to names. Your own membership is answered
+    /// from the cache with `source: "cache"` and no Discord request while its
+    /// last observation is younger than the inventory refresh interval
+    /// (default 24h); that answer keeps only roles, so `nick` and `joined_at`
+    /// are null and listed in `unretained_fields`.
     #[tool(name = "get_member")]
     pub async fn get_member(
         &self,

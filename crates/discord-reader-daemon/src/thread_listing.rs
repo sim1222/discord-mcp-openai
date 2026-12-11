@@ -152,6 +152,31 @@ impl ThreadQuery {
         Ok(query)
     }
 
+    /// The parent channel whose threads are searched.
+    pub(crate) fn channel_id(&self) -> &str {
+        &self.channel_id
+    }
+
+    /// The failure of a listing whose parent metadata Discord refused.
+    pub(crate) fn parent_refused(&self, error: ApiError) -> ThreadListingError {
+        let operation = DiscordRequest::GetChannel {
+            channel_id: self.channel_id.clone(),
+        }
+        .path()
+        .map(|path| format!("GET {path}"))
+        .unwrap_or_else(|_| "GET channel metadata".into());
+        ThreadListingError::api(error, operation, self.context())
+    }
+
+    /// The failure of a listing whose parent metadata was malformed.
+    pub(crate) fn parent_malformed(&self) -> ThreadListingError {
+        ThreadListingError::local(
+            "invalid_response",
+            "malformed parent channel",
+            self.context(),
+        )
+    }
+
     fn context(&self) -> Value {
         json!({"channel_id":self.channel_id,"filter":self.filter,"offset":self.offset})
     }
@@ -317,7 +342,13 @@ pub(crate) struct ThreadPage {
 
 #[async_trait::async_trait]
 pub(crate) trait ThreadListing {
-    async fn list(&self, query: &ThreadQuery) -> Result<ThreadPage, ThreadListingError>;
+    /// One page of `query`'s thread search under `parent`, the caller's
+    /// metadata of the parent channel; nothing else is requested.
+    async fn list(
+        &self,
+        query: &ThreadQuery,
+        parent: &Channel,
+    ) -> Result<ThreadPage, ThreadListingError>;
 }
 
 pub(crate) struct DiscordThreadListing {
@@ -353,39 +384,12 @@ impl DiscordThreadListing {
 
 #[async_trait::async_trait]
 impl ThreadListing for DiscordThreadListing {
-    async fn list(&self, query: &ThreadQuery) -> Result<ThreadPage, ThreadListingError> {
-        let metadata = self
-            .get(&DiscordRequest::GetChannel {
-                channel_id: query.channel_id.clone(),
-            })
-            .await
-            .map_err(|error| {
-                ThreadListingError::api(
-                    error,
-                    DiscordRequest::GetChannel {
-                        channel_id: query.channel_id.clone(),
-                    }
-                    .path()
-                    .map(|path| format!("GET {path}"))
-                    .unwrap_or_else(|_| "GET channel metadata".into()),
-                    query.context(),
-                )
-            })?;
-        if metadata.get("type").and_then(Value::as_i64).is_none() {
-            return Err(ThreadListingError::local(
-                "invalid_response",
-                "parent channel metadata lacks a channel type",
-                query.context(),
-            ));
-        }
-        let channel = serde_json::from_value(metadata).map_err(|_| {
-            ThreadListingError::local(
-                "invalid_response",
-                "malformed parent channel",
-                query.context(),
-            )
-        })?;
-        query.validate_parent(&channel)?;
+    async fn list(
+        &self,
+        query: &ThreadQuery,
+        parent: &Channel,
+    ) -> Result<ThreadPage, ThreadListingError> {
+        query.validate_parent(parent)?;
         let value = self.get(&query.search_request()).await.map_err(|error| {
             ThreadListingError::api(error, query.search_operation(), query.context())
         })?;
@@ -467,7 +471,16 @@ mod tests {
         );
         let _guard = tracing::subscriber::set_default(subscriber);
         let query = ThreadQuery::new(Some("200"), None, Some("all"), None, 25, None).unwrap();
-        listing(Arc::new(client)).list(&query).await.unwrap();
+        let parent = Channel {
+            id: "200".into(),
+            guild_id: Some("42".into()),
+            kind: 0,
+            ..Channel::default()
+        };
+        listing(Arc::new(client))
+            .list(&query, &parent)
+            .await
+            .unwrap();
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let priorities = text
             .lines()
@@ -486,17 +499,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_listing_runs_every_request_at_background_priority() {
+    async fn a_listing_sends_only_the_search_at_its_priority() {
         for (listing, priority) in [
             (DiscordThreadListing::background as fn(_) -> _, "background"),
             (DiscordThreadListing::new, "interactive"),
         ] {
             let (requests, priorities) = requests_of(listing).await;
-            assert_eq!(priorities, vec![priority, priority]);
-            assert_eq!(requests.len(), 2, "{requests:?}");
-            assert_eq!(requests[0], "GET /channels/200 HTTP/1.1");
+            assert_eq!(priorities, vec![priority]);
+            assert_eq!(
+                requests.len(),
+                1,
+                "no parent metadata request: {requests:?}"
+            );
             assert!(
-                requests[1].starts_with("GET /channels/200/threads/search?"),
+                requests[0].contains("/channels/200/threads/search?"),
                 "{requests:?}"
             );
         }

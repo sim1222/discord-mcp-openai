@@ -947,6 +947,32 @@ impl Store {
         )
     }
 
+    /// The cached metadata of one channel, or `None` when the cache does not
+    /// know the channel or its type.
+    pub fn cached_channel(&self, channel_id: &str) -> Result<Option<Channel>, StoreError> {
+        let conn = self.reader()?;
+        let row = conn
+            .query_row(
+                "SELECT id, guild_id, name, kind, parent_id, topic, last_message_id
+                 FROM channels WHERE id = ?1 AND kind IS NOT NULL",
+                params![channel_id],
+                |row| {
+                    Ok(Channel {
+                        id: row.get(0)?,
+                        guild_id: row.get(1)?,
+                        name: row.get(2)?,
+                        kind: row.get(3)?,
+                        parent_id: row.get(4)?,
+                        topic: row.get(5)?,
+                        last_message_id: row.get(6)?,
+                        ..Channel::default()
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Resolve a cached channel's guild without implying current membership.
     pub fn channel_guild_id(&self, channel_id: &str) -> Result<Option<String>, StoreError> {
         let conn = self.reader()?;
@@ -1900,6 +1926,40 @@ mod tests {
             .into_iter()
             .map(|guild| (guild.id, guild.name))
             .collect()
+    }
+
+    #[test]
+    fn cached_channel_returns_stored_metadata_and_treats_kindless_rows_as_unknown() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.cached_channel("300").unwrap().is_none());
+        store
+            .upsert_channel(&Channel {
+                id: "300".into(),
+                guild_id: Some("42".into()),
+                name: Some("t".into()),
+                kind: 11,
+                parent_id: Some("200".into()),
+                topic: None,
+                last_message_id: Some("90".into()),
+                ..Channel::default()
+            })
+            .unwrap();
+        let cached = store.cached_channel("300").unwrap().unwrap();
+        assert_eq!(cached.id, "300");
+        assert_eq!(cached.kind, 11);
+        assert_eq!(cached.guild_id.as_deref(), Some("42"));
+        assert_eq!(cached.parent_id.as_deref(), Some("200"));
+        assert_eq!(cached.name.as_deref(), Some("t"));
+        assert_eq!(cached.last_message_id.as_deref(), Some("90"));
+        // Databases created before `kind` became NOT NULL can hold kindless rows.
+        store
+            .writer()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE channels; CREATE TABLE channels(id TEXT PRIMARY KEY,guild_id TEXT,name TEXT,kind INTEGER,parent_id TEXT,topic TEXT,last_message_id TEXT); INSERT INTO channels(id,guild_id,kind) VALUES('400','42',NULL);",
+            )
+            .unwrap();
+        assert!(store.cached_channel("400").unwrap().is_none());
     }
 
     #[test]

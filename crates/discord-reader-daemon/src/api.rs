@@ -45,6 +45,13 @@ pub struct DaemonApi {
     store: Arc<Store>,
     /// Memoized current user id (`GetCurrentUser`), fetched once per process.
     me_id: Mutex<Option<String>>,
+    /// The `get_me` view memoized with `me_id` from the same request.
+    me: Mutex<Option<Value>>,
+    /// Held while the identity is fetched, so one process sends one request.
+    identity_fetch: tokio::sync::Mutex<()>,
+    /// Cached channel metadata; unknown channels are fetched once per process.
+    channels: Arc<crate::channel_metadata::ChannelDirectory>,
+    traffic: crate::traffic_policy::TrafficPolicy,
     /// Account jobs started by this process, settled before their durable record.
     account_jobs: Arc<AccountJobs>,
     /// In-memory registry of scoped `start_sync` jobs.
@@ -323,23 +330,49 @@ impl DaemonApi {
         }
         Ok(())
     }
-    /// Serve reads through `client` and `store`; `gateway_observation`
+    /// Serve reads through `client` and `store` under the default
+    /// [`TrafficPolicy`](crate::TrafficPolicy); `gateway_observation`
     /// decides whether `get_read_state` may open a Gateway session.
     pub fn new(
         client: SharedDiscordClient,
         store: Arc<Store>,
         gateway_observation: GatewayObservation,
     ) -> Self {
+        let traffic = crate::traffic_policy::TrafficPolicy::default();
         Self {
+            channels: Self::channel_directory(&client, &store, &traffic),
             client,
             store,
             me_id: Mutex::new(None),
+            me: Mutex::new(None),
+            identity_fetch: tokio::sync::Mutex::new(()),
+            traffic,
             account_jobs: AccountJobs::new(),
             scoped_jobs: ScopedSyncJobs::new(),
             account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             observation_lock: tokio::sync::Mutex::new(()),
             gateway_observation,
         }
+    }
+
+    /// Apply `policy` to the traffic this API starts by itself.
+    pub fn with_traffic_policy(mut self, policy: crate::traffic_policy::TrafficPolicy) -> Self {
+        self.channels = Self::channel_directory(&self.client, &self.store, &policy);
+        self.traffic = policy;
+        self
+    }
+
+    /// Channel metadata remembers Discord's refusals for one inventory interval.
+    fn channel_directory(
+        client: &SharedDiscordClient,
+        store: &Arc<Store>,
+        traffic: &crate::traffic_policy::TrafficPolicy,
+    ) -> Arc<crate::channel_metadata::ChannelDirectory> {
+        Arc::new(crate::channel_metadata::ChannelDirectory::new(
+            Arc::clone(client),
+            Arc::clone(store),
+            traffic.inventory_refresh_interval,
+        ))
     }
 
     /// Fetch and validate one live history page; nothing is saved yet. A
@@ -443,10 +476,23 @@ impl DaemonApi {
         }
     }
 
-    /// Current user id, fetched once and memoized.
+    /// Current user id: memoized, else fetched once for the process.
     async fn me_user_id(&self) -> Result<String, RpcError> {
         if let Some(id) = self.me_id.lock().expect("me_id lock").clone() {
             return Ok(id);
+        }
+        self.identity().await.map(|(id, _)| id)
+    }
+
+    /// The current user's id and normalized `me` view. Both are memoized
+    /// from one `GET /users/@me`, so a process sends it once; a failed
+    /// lookup memoizes nothing.
+    async fn identity(&self) -> Result<(String, Value), RpcError> {
+        let _fetching = self.identity_fetch.lock().await;
+        let id = self.me_id.lock().expect("me_id lock").clone();
+        let me = self.me.lock().expect("me lock").clone();
+        if let (Some(id), Some(me)) = (id, me) {
+            return Ok((id, me));
         }
         let value = self
             .client
@@ -456,22 +502,6 @@ impl DaemonApi {
         let user: User = serde_json::from_value(value)
             .map_err(|e| RpcError::internal(format!("unexpected user payload: {e}")))?;
         self.cache_user(&user).await;
-        let id = user.id.clone();
-        *self.me_id.lock().expect("me_id lock") = Some(id.clone());
-        Ok(id)
-    }
-
-    /// Fetch the current user object, returning the normalized `me` view.
-    async fn fetch_me(&self) -> Result<(User, Value), RpcError> {
-        let value = self
-            .client
-            .execute_for(&DiscordRequest::GetCurrentUser)
-            .await
-            .map_err(|api| rpc_error_from_api(api, None))?;
-        let user: User = serde_json::from_value(value.clone())
-            .map_err(|e| RpcError::internal(format!("unexpected user payload: {e}")))?;
-        self.cache_user(&user).await;
-        *self.me_id.lock().expect("me_id lock") = Some(user.id.clone());
         let me = json!({
             "id": user.id,
             "username": user.username,
@@ -480,7 +510,9 @@ impl DaemonApi {
             "discriminator": user.discriminator,
             "avatar": user.avatar,
         });
-        Ok((user, me))
+        *self.me.lock().expect("me lock") = Some(me.clone());
+        *self.me_id.lock().expect("me_id lock") = Some(user.id.clone());
+        Ok((user.id, me))
     }
 
     /// Resolve reply previews of a `route` response: cache first, then live
@@ -638,6 +670,33 @@ impl DaemonApi {
         if let Err(error) = saved {
             tracing::warn!(%error, "failed to retain dm list snapshot");
         }
+    }
+
+    /// The retained DM list of this account while it is younger than the
+    /// inventory refresh interval; `None` sends the caller to Discord.
+    async fn fresh_cached_dms(&self) -> Option<Value> {
+        let identity =
+            tokio::time::timeout(cached_reads::IDENTITY_DEADLINE, self.me_user_id()).await;
+        let Ok(Ok(user)) = identity else {
+            return None;
+        };
+        let dms = match cached_reads::cached_dms(&self.store, &user).await {
+            Ok(dms) => dms,
+            Err(error) => {
+                tracing::warn!(code = error.code(), "cached dm list unreadable");
+                return None;
+            }
+        };
+        let observed_at = dms.complete_list_observed_at()?;
+        if !self.traffic.is_fresh(observed_at, Utc::now()) {
+            return None;
+        }
+        let mut response = dms.into_response();
+        response["source"] = json!("cache");
+        response["cache_reason"] = json!("within_inventory_refresh_interval");
+        response["refresh_interval_seconds"] =
+            json!(self.traffic.inventory_refresh_interval.as_secs());
+        Some(response)
     }
 
     /// Answer a failed `list_dms` from the last observed list of this account.
@@ -880,8 +939,8 @@ impl DaemonApi {
     }
 
     /// The guild of a channel to search, or `None` for a DM or group DM. The
-    /// cache answers when it knows the channel; otherwise one channel lookup
-    /// does, and its answer is cached.
+    /// cache answers when it knows the channel; otherwise the channel
+    /// directory does.
     async fn search_guild(&self, channel_id: &str) -> Result<Option<String>, RpcError> {
         use discord_store::sqlite::ChannelGuild;
         let channel = channel_id.to_owned();
@@ -895,30 +954,24 @@ impl DaemonApi {
             ChannelGuild::NoGuild => return Ok(None),
             ChannelGuild::Unknown => {}
         }
-        let request = DiscordRequest::GetChannel {
-            channel_id: channel_id.to_owned(),
-        };
-        let value = self
-            .client
-            .execute_for(&request)
+        let channel = self
+            .channels
+            .channel(channel_id, discord_api::RequestPriority::Interactive)
             .await
-            .map_err(|api| rpc_error_from_api(api, Some(json!({"channel_id": channel_id}))))?;
-        let channel: Channel = serde_json::from_value(value)
-            .ok()
-            .filter(|channel: &Channel| channel.id == channel_id)
-            .ok_or_else(|| RpcError::internal("unexpected channel payload for search"))?;
+            .map_err(|error| match error {
+                crate::channel_metadata::ChannelLookupError::Discord(api) => {
+                    rpc_error_from_api(*api, Some(json!({"channel_id": channel_id})))
+                }
+                crate::channel_metadata::ChannelLookupError::InvalidResponse => {
+                    RpcError::internal("unexpected channel payload for search")
+                }
+            })?
+            .channel;
         let guild = channel.guild_id.clone();
         if guild.is_none() && !matches!(channel.kind, 1 | 3) {
             return Err(RpcError::internal(
                 "channel without a guild is not a DM or group DM",
             ));
-        }
-        let cached = cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-            store.upsert_channel(&channel)
-        })
-        .await;
-        if let Err(error) = cached {
-            tracing::warn!(%error, code = error.code(), "searched channel not cached");
         }
         Ok(guild)
     }
@@ -1450,24 +1503,24 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn read_thread(&self, params: ThreadParams) -> Result<Value, RpcError> {
-        let value = self
-            .client
-            .execute(DiscordRequest::GetChannel {
-                channel_id: params.thread_id.clone(),
-            })
+        use crate::channel_metadata::{ChannelLookupError, MetadataOrigin};
+        // A fetched thread is cached before the body request: target policy
+        // reads the thread's scope from the cache.
+        let resolved = self
+            .channels
+            .channel(&params.thread_id, discord_api::RequestPriority::Interactive)
             .await
-            .map_err(api_error)?;
-        let thread: Channel = serde_json::from_value(value)
-            .map_err(|e| RpcError::internal(format!("unexpected channel payload: {e}")))?;
-        // Saved before the body request: target policy reads the thread's scope from the cache.
-        let cached = thread.clone();
+            .map_err(|error| match error {
+                ChannelLookupError::Discord(api) => rpc_error_from_api(*api, None),
+                ChannelLookupError::InvalidResponse => {
+                    RpcError::internal("unexpected channel payload")
+                }
+            })?;
+        let thread = resolved.channel;
         let mut tally = CacheWriteTally::default();
-        tally.record(
-            &cache_task::run(&self.store, cache_task::PERSIST_BUDGET, move |store| {
-                store.upsert_channel(&cached)
-            })
-            .await,
-        );
+        if let MetadataOrigin::Discord(saved) = &resolved.origin {
+            tally.record(saved);
+        }
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
         let page = self
             .fetch_page(&params.thread_id, limit, None, None)
@@ -1486,6 +1539,9 @@ impl ReaderApi for DaemonApi {
 
     async fn list_threads(&self, params: ThreadsParams) -> Result<Value, RpcError> {
         use crate::thread_listing::{DiscordThreadListing, ThreadListing, ThreadQuery};
+        let listing_error = |error: crate::thread_listing::ThreadListingError| {
+            RpcError::structured(-32006, json!({"error":error.payload()}))
+        };
         let query = ThreadQuery::new(
             params.channel_id.as_deref(),
             params.guild_id.as_deref(),
@@ -1494,12 +1550,29 @@ impl ReaderApi for DaemonApi {
             params.limit,
             params.cursor.as_deref(),
         )
-        .map_err(|error| RpcError::structured(-32006, json!({"error":error.payload()})))?;
+        .map_err(listing_error)?;
         let omits_active = query.omits_active_threads();
-        let page = DiscordThreadListing::new(Arc::clone(&self.client))
-            .list(&query)
+        let parent = self
+            .channels
+            .channel(
+                query.channel_id(),
+                discord_api::RequestPriority::Interactive,
+            )
             .await
-            .map_err(|error| RpcError::structured(-32006, json!({"error":error.payload()})))?;
+            .map_err(|error| {
+                listing_error(match error {
+                    crate::channel_metadata::ChannelLookupError::Discord(api) => {
+                        query.parent_refused(*api)
+                    }
+                    crate::channel_metadata::ChannelLookupError::InvalidResponse => {
+                        query.parent_malformed()
+                    }
+                })
+            })?;
+        let page = DiscordThreadListing::new(Arc::clone(&self.client))
+            .list(&query, &parent.channel)
+            .await
+            .map_err(listing_error)?;
         let threads = page.threads.clone();
         self.on_cache(cache_task::PERSIST_BUDGET, move |store| {
             threads
@@ -1547,6 +1620,9 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn list_dms(&self) -> Result<Value, RpcError> {
+        if let Some(cached) = self.fresh_cached_dms().await {
+            return Ok(cached);
+        }
         let live = async {
             let value = self
                 .client
@@ -1619,7 +1695,7 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn get_me(&self) -> Result<Value, RpcError> {
-        let (_user, me) = self.fetch_me().await?;
+        let (_id, me) = self.identity().await?;
         Ok(json!({"me": me}))
     }
 
@@ -1719,6 +1795,7 @@ impl ReaderApi for DaemonApi {
             })
         };
         drop(_guard);
+        let stale_after = self.traffic.inventory_refresh_interval;
         let mut response = self.on_cache(cache_task::QUERY_BUDGET, move |store| {
             if let (Some(guild), Some(channel)) =
                 (params.guild_id.as_deref(), params.channel_id.as_deref())
@@ -1788,6 +1865,7 @@ impl ReaderApi for DaemonApi {
                 &user,
                 params.guild_id.as_deref(),
                 params.channel_id.as_deref(),
+                stale_after,
             )
             .map_err(store_error)?;
             if pinned {
@@ -1840,6 +1918,7 @@ impl ReaderApi for DaemonApi {
         let user = self.me_user_id().await?;
         let query = crate::status_query::StatusQuery::new(params, "get_account_coverage", &user)?;
         let unobserved = self.gateway_observation == GatewayObservation::Disabled;
+        let stale_after = self.traffic.inventory_refresh_interval;
         self.on_cache(cache_task::QUERY_BUDGET, move |store| {
             let mut report = if query.details {
                 crate::account_sync::account_coverage_page(
@@ -1849,6 +1928,7 @@ impl ReaderApi for DaemonApi {
                     query.params.channel_id.as_deref(),
                     query.after.as_deref(),
                     query.limit,
+                    stale_after,
                 )
             } else {
                 crate::account_sync::account_coverage_scoped(
@@ -1856,6 +1936,7 @@ impl ReaderApi for DaemonApi {
                     &user,
                     query.params.guild_id.as_deref(),
                     query.params.channel_id.as_deref(),
+                    stale_after,
                 )
             }
             .map_err(store_error)?;
@@ -1872,7 +1953,7 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn start_account_sync(&self, params: AccountSyncParams) -> Result<Value, RpcError> {
-        let mut options = crate::rpc::validate_account_sync(&params)?;
+        let mut options = crate::rpc::account_sync_options(&params, self.traffic)?;
         if params.dry_run != Some(true) {
             crate::credential::ensure_accepted(&self.client, "start_account_sync")
                 .map_err(|api| rpc_error_from_api(api, None))?;
@@ -1940,12 +2021,15 @@ impl ReaderApi for DaemonApi {
             .await?;
         let job = self.account_jobs.start(&id);
         let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
-        let client = Arc::clone(&self.client);
+        let (client, channels) = (Arc::clone(&self.client), Arc::clone(&self.channels));
+        let budgets = options.budgets();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = crate::account_sync::run_account_sync(client, cache, job, user, options).await;
+            let _ =
+                crate::account_sync::run_account_sync(client, channels, cache, job, user, options)
+                    .await;
         });
-        Ok(json!({"job_id":id,"scope":"account","complete":false}))
+        Ok(json!({"job_id":id,"scope":"account","complete":false,"budgets":budgets}))
     }
 
     async fn cancel_sync(&self, params: SyncProgressParams) -> Result<Value, RpcError> {
@@ -2012,10 +2096,13 @@ impl ReaderApi for DaemonApi {
                 store.schema_version().map_err(store_error)
             })
             .await?;
+        let refresh_interval_seconds = self.traffic.inventory_refresh_interval.as_secs();
+        let sync_defaults = crate::account_sync::AccountSyncOptions::default();
         Ok(json!({
             "auth": if user_auth {"user"} else {"bot"},
             "client_profile": profile.name(),
             "gateway_observation": self.gateway_observation.name(),
+            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds},
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
@@ -2026,11 +2113,15 @@ impl ReaderApi for DaemonApi {
             "message_change_detection":{"continuous_coverage":false,"observed_before_deletion_guaranteed":false,"edits":"explicit_refetch_only","deletions":"explicit_evidence_only","reason":"changes_between_observations_and_pre_observation_deletion_not_guaranteed"},
             "methods": {
                 "ping": {"supported": true},
-                "get_me": {"supported": true},
+                "get_me": {"supported": true, "discord_requests": "once_per_process"},
                 "get_capabilities": {"supported": true},
                 "get_read_state":{"supported":user_auth,"source":"discord_gateway_ready","missing_counts":null,"gateway_observation":self.gateway_observation.name()},
                 "get_account_coverage":{"supported":true,"complete":false,"default":"summary","details_page_limit_max":100},
-                "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false},
+                "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false,
+                    "defaults":{"max_targets":sync_defaults.max_targets,"max_discovery_http_requests":sync_defaults.max_discovery_http_requests,"max_duration_seconds":sync_defaults.max_duration_seconds,"refresh_inventory":true},
+                    "ceilings":{"max_targets":crate::traffic_policy::TrafficPolicy::MAX_TARGETS,"max_discovery_http_requests":crate::traffic_policy::TrafficPolicy::MAX_DISCOVERY_HTTP_REQUESTS,"over_ceiling":"lowered_and_reported_in_budgets_clamped"},
+                    "inventory_refresh":{"at_most_once_per_seconds":refresh_interval_seconds,"skipped_field":"inventory_refresh_skipped"},
+                    "thread_discovery":self.traffic.thread_discovery.name()},
                 "cancel_sync":{"supported":true,"scope":"local_account_sync_job","scoped_sync_jobs":true},
                 "record_inbox_state":{"supported":true,"scope":"explicit_local_confirmation","discord_modified":false},
                 "get_inbox_state":{"supported":true,"source":"local_workflow"},
@@ -2040,7 +2131,7 @@ impl ReaderApi for DaemonApi {
                 "notification_outbox":{"supported":true,"delivery":"local_bookkeeping_only","external_send":false},
                 "list_guilds": {"supported": true},
                 "list_channels": {"supported": true},
-                "list_dms": {"supported": true},
+                "list_dms": {"supported": true, "cache_within_seconds": refresh_interval_seconds},
                 "recent_messages": {"supported": true},
                 "messages_before": {"supported": true},
                 "messages_after": {"supported": true, "continuation_argument":"after_message_id", "continuation_field":"next_after_message_id", "boundary":"exclusive", "page_bounds":["covered_from","covered_to"]},
@@ -2053,7 +2144,7 @@ impl ReaderApi for DaemonApi {
                 "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false},
                 "list_replies": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
                 "read_thread": {"supported": true},
-                "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search in the web client's archived-thread form: archived threads only; active, joined and guild-wide scopes unsupported"},
+                "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search in the web client's archived-thread form: archived threads only; parent metadata from the cache, fetched once per process when unknown; active, joined and guild-wide scopes unsupported"},
                 "list_changed_channels": {"supported": true,"source":"cache","live_checked":false,"refresh_method":"list_channels","notes":"never_synced is not recent new activity"},
                 "get_sync_status": {"supported": true,"default":"summary","details_page_limit_max":100},
                 "start_sync": {"supported": true,"scopes":["changed_channels","all","mentions","replies","refetch"],"period_filter_supported":false,
@@ -2061,11 +2152,11 @@ impl ReaderApi for DaemonApi {
                     "recent_scopes":{"page_size":50,"history_complete":false,"notes":"one newest page per cached target; not full backfill or edit/deletion monitoring"},
                     "target_limit":{"argument":"max_channels","default":crate::scoped_sync::DEFAULT_MAX_CHANNELS,"min":1,"max":crate::rpc::MAX_SYNC_CHANNELS},"concurrent_jobs":1,"cancellable":true},
                 "get_sync_progress": {"supported": true},
-                "get_member": {"supported": "partial", "notes": "only self member is fetchable with a user account + GET-only"},
-                "get_message_events": {"supported": true},
+                "get_member": {"supported": "partial", "notes": "only self member is fetchable with a user account + GET-only", "cache_within_seconds": refresh_interval_seconds, "cached_fields": ["roles"]},
+                "get_message_events": {"supported": true, "on_demand_only": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":10,
+            "tool_contract_revision":11,
             "limitations": [
                 "read-only: only GET requests are issued; no write operations exist",
                 "GetGuildActiveThreads is bot-only (20002) for user accounts; list_threads uses per-channel/thread-search endpoints",
@@ -2073,7 +2164,8 @@ impl ReaderApi for DaemonApi {
                 "list_threads lists archived threads only; active threads are not listed",
                 "a live message page holds at most 50 messages",
                 "get_member only returns the current user's membership",
-                "no background crawling; data is fetched on demand and cached in SQLite"
+                "no background crawling; data is fetched on demand and cached in SQLite",
+                "inventory (guilds, channels, DMs) is read from Discord at most once per traffic_policy.inventory_refresh_interval_seconds by start_account_sync and list_dms; list_guilds and list_channels always read live"
             ]
         }))
     }
@@ -2271,6 +2363,7 @@ impl ReaderApi for DaemonApi {
             user.as_deref().unwrap_or("unobserved"),
         )?;
         let metrics = self.client.metrics().snapshot();
+        let stale_after = self.traffic.inventory_refresh_interval;
         let status = cache_task::run(&self.store, STATUS_BUDGET, move |store| {
             let guild=query.params.guild_id.as_deref();
             let channel=query.params.channel_id.as_deref();
@@ -2289,7 +2382,7 @@ impl ReaderApi for DaemonApi {
                     coverage.push(json!({"channel_id":row.channel_id,"covered_from":from,"covered_to":to,"has_gaps":gaps,"backfill":row.backfill,"last_synced_message_id":row.last_synced_message_id,"oldest_synced_message_id":row.oldest_synced_message_id,"last_message_id":row.last_message_id,"last_activity_at":row.last_activity_at,"last_fetched_at":row.last_fetched_at,"metadata_fetched_at":row.metadata_fetched_at,"body_fetch_attempted_at":row.body_fetch_attempted_at,"body_last_success_at":row.body_last_success_at,"body_synced":row.body_last_success_at.is_some()}));
                 }
             }
-            let account=user.as_deref().map(|user|crate::account_sync::account_coverage_scoped(store,user,guild,channel)).transpose()?;
+            let account=user.as_deref().map(|user|crate::account_sync::account_coverage_scoped(store,user,guild,channel,stale_after)).transpose()?;
             Ok(json!({"db_id":format!("discord-cache-{}",std::process::id()),"generated_at":discord_store::sqlite::now_iso(),"cached_messages":counts.message_count,"schema_version":store.schema_version()?,"messages_requiring_refetch":metadata.pending,"checks_truncated":metadata.truncated,"metadata_check":metadata,"channels_tracked":counts.known_channels,"synced":counts.synced,"body_synced":counts.synced,"metadata_fetched":counts.metadata_fetched,"history_complete_targets":counts.history_complete,"unfetched":counts.unfetched,"scope":"cached_targets","target_scope":{"guild_id":guild,"channel_id":channel},"complete":false,"account_coverage":account,"coverage":coverage,"details_included":query.details,"limit":query.limit,"has_more":if query.details {Some(has_more)} else {None},"next_cursor":next_cursor,"deletions_observed":counts.deletion_count,"metrics":metrics}))
         }).await;
         status.map_err(store_error)
@@ -2427,13 +2520,45 @@ impl ReaderApi for DaemonApi {
             }
         }
         let (account, guild) = (me_id.clone(), params.guild_id.clone());
-        let historical =
+        let observation =
             cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
                 store.member_observation(&account, &guild)
             })
             .await
             .map_err(|error| member_cache_error(error, "observation_read", Value::Null))?;
-        let historical = json!(historical);
+        let historical = json!(observation);
+        if let Some(fresh) =
+            observation.filter(|observed| self.traffic.is_fresh(&observed.observed_at, Utc::now()))
+        {
+            let ids = fresh.role_ids;
+            let roles =
+                cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
+                    ids.iter()
+                        .map(|role_id| {
+                            Ok(json!({"id": role_id, "name": store.role_name(role_id)?}))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .map_err(|error| member_cache_error(error, "role_name_read", historical))?;
+            // Only roles are retained, so nick and joined_at are unknown here.
+            return Ok(json!({
+                "member": {
+                    "user_id": me_id,
+                    "guild_id": params.guild_id,
+                    "nick": null,
+                    "roles": roles,
+                    "role_membership_status": "observed",
+                    "role_membership_reason": null,
+                    "observed_at": fresh.observed_at,
+                    "joined_at": null,
+                    "unretained_fields": ["nick", "joined_at"],
+                },
+                "source": "cache",
+                "cache_reason": "within_inventory_refresh_interval",
+                "refresh_interval_seconds": self.traffic.inventory_refresh_interval.as_secs(),
+            }));
+        }
         let value = self
             .client
             .execute_for(&DiscordRequest::GetOwnGuildMember {
@@ -2577,7 +2702,7 @@ mod inbox_deadline_tests;
 mod request_shape_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn recent_mentions_requires_cached_identity_without_discord_requests() {
         let mock = spawn_mock(VecDeque::new()).await;
@@ -2764,6 +2889,305 @@ mod tests {
         }
         assert!(api.account_jobs.is_empty());
         assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn caller_budgets_above_the_daemon_ceilings_are_lowered_and_reported() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let preview = api
+            .start_account_sync(AccountSyncParams {
+                dry_run: Some(true),
+                max_targets: Some(500),
+                max_discovery_http_requests: Some(5000),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let budgets = &preview["budgets"];
+        assert_eq!(budgets["max_targets"], 25, "{preview}");
+        assert_eq!(budgets["max_discovery_http_requests"], 100, "{preview}");
+        assert_eq!(
+            budgets["clamped"],
+            json!([
+                {"budget":"max_targets","requested":500,"effective":25},
+                {"budget":"max_discovery_http_requests","requested":5000,"effective":100}
+            ])
+        );
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_identity_reads_send_one_request() {
+        let mock = spawn_mock(VecDeque::from([(
+            200,
+            r#"{"id":"7","username":"alice"}"#.into(),
+        )]))
+        .await;
+        let (api, _) = api_for(&mock.base);
+        let (first, second) = tokio::join!(api.get_me(), api.get_me());
+        assert_eq!(first.unwrap()["me"]["id"], "7");
+        assert_eq!(second.unwrap()["me"]["id"], "7");
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    }
+
+    /// Answers the account's identity, one guild with one channel, one DM,
+    /// and empty message pages.
+    fn scheduled_discord() -> Route {
+        Arc::new(|line: String| {
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            Box::pin(async move {
+                let body = if path.ends_with("/users/@me") {
+                    r#"{"id":"7","username":"alice"}"#
+                } else if path.contains("/users/@me/guilds") {
+                    r#"[{"id":"10","name":"g"}]"#
+                } else if path.ends_with("/users/@me/channels") {
+                    r#"[{"id":"300","type":1,"recipients":[{"id":"8","username":"bob"}]}]"#
+                } else if path.ends_with("/guilds/10/channels") {
+                    r#"[{"id":"100","guild_id":"10","name":"general","type":0}]"#
+                } else if path.contains("/messages") {
+                    "[]"
+                } else {
+                    return (404, r#"{"message":"not mocked"}"#.to_string());
+                };
+                (200, body.to_string())
+            })
+        })
+    }
+
+    async fn finished_account_sync(api: &DaemonApi) -> Value {
+        let started = api
+            .start_account_sync(AccountSyncParams {
+                max_duration_seconds: Some(600),
+                refresh_inventory: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = started["job_id"].as_str().unwrap().to_owned();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let progress = api
+                    .get_sync_progress(SyncProgressParams { job_id: id.clone() })
+                    .await
+                    .unwrap();
+                if matches!(
+                    progress["progress"]["status"].as_str(),
+                    Some("finished" | "partial" | "failed")
+                ) {
+                    break progress;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_on_a_fresh_inventory_reads_only_messages() {
+        let mock = spawn_routed_mock(scheduled_discord()).await;
+        let (api, _) = api_for(&mock.base);
+        let paths = |mock: &MockServer| -> Vec<String> {
+            std::mem::take(&mut *mock.requests.lock().unwrap())
+                .iter()
+                .map(|line| {
+                    line.split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect()
+        };
+
+        // The first run of the process reads the inventory and the identity once.
+        api.get_capabilities().await.unwrap();
+        let first = finished_account_sync(&api).await;
+        assert_eq!(first["progress"]["status"], "finished", "{first}");
+        let warmup = paths(&mock);
+        assert_eq!(
+            warmup
+                .iter()
+                .filter(|path| path.ends_with("/users/@me"))
+                .count(),
+            1,
+            "{warmup:?}"
+        );
+        assert!(warmup.iter().any(|path| path.contains("/users/@me/guilds")));
+
+        api.get_capabilities().await.unwrap();
+        let second = finished_account_sync(&api).await;
+        assert!(
+            second["progress"]["inventory_refresh_skipped"].is_object(),
+            "{second}"
+        );
+        for _ in 0..2 {
+            let dms = api.list_dms().await.unwrap();
+            assert_eq!(dms["source"], "cache", "{dms}");
+            assert_eq!(dms["dms"][0]["channel_id"], "300");
+        }
+        api.get_me().await.unwrap();
+        let scheduled = paths(&mock);
+        assert!(
+            scheduled.iter().all(|path| path.contains("/messages")),
+            "{scheduled:?}"
+        );
+        assert!(scheduled.len() <= 10, "{scheduled:?}");
+    }
+
+    #[tokio::test]
+    async fn the_account_identity_is_read_from_discord_once_per_process() {
+        let mock = spawn_mock(VecDeque::from([(
+            200,
+            r#"{"id":"7","username":"alice"}"#.into(),
+        )]))
+        .await;
+        let (api, _) = api_for(&mock.base);
+        assert_eq!(api.get_me().await.unwrap()["me"]["id"], "7");
+        assert_eq!(
+            api.get_capabilities().await.unwrap()["authenticated_user_id"],
+            "7"
+        );
+        for _ in 0..2 {
+            assert_eq!(api.get_me().await.unwrap()["me"]["username"], "alice");
+        }
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].contains("/users/@me "), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_own_membership_is_answered_from_the_cache_and_a_stale_one_from_discord() {
+        let mock = spawn_mock(VecDeque::from([
+            (
+                200,
+                r#"{"user":{"id":"7"},"nick":"n","roles":["556"],"joined_at":"2026-01-01T00:00:00Z"}"#
+                    .into(),
+            ),
+            (
+                200,
+                r#"{"user":{"id":"7"},"nick":"live","roles":["558"],"joined_at":"2026-01-01T00:00:00Z"}"#
+                    .into(),
+            ),
+        ]))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let now = discord_store::sqlite::now_iso();
+        store
+            .save_member_observation("7", "42", &["555".into()], &now)
+            .unwrap();
+        let params = || MemberParams {
+            guild_id: "42".into(),
+            user_id: None,
+        };
+        let cached = api.get_member(params()).await.unwrap();
+        assert_eq!(cached["source"], "cache", "{cached}");
+        assert_eq!(cached["member"]["roles"], json!([{"id":"555","name":null}]));
+        assert_eq!(cached["member"]["observed_at"], now.as_str());
+        assert_eq!(cached["member"]["nick"], Value::Null);
+        assert_eq!(
+            cached["member"]["unretained_fields"],
+            json!(["nick", "joined_at"])
+        );
+        assert!(mock.requests.lock().unwrap().is_empty());
+
+        store
+            .save_member_observation("8", "43", &["557".into()], &now)
+            .unwrap();
+        let other_guild = api
+            .get_member(MemberParams {
+                guild_id: "43".into(),
+                user_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(other_guild["member"]["nick"], "n", "{other_guild}");
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+
+        // The same retained observation is stale under a zero interval.
+        let api = api_with_store(&mock.base, Arc::clone(&store)).with_traffic_policy(
+            crate::TrafficPolicy {
+                inventory_refresh_interval: Duration::ZERO,
+                ..crate::TrafficPolicy::default()
+            },
+        );
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let live = api.get_member(params()).await.unwrap();
+        assert_eq!(live["member"]["nick"], "live", "{live}");
+        assert!(
+            live.get("source").is_none_or(|source| source != "cache"),
+            "{live}"
+        );
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].contains("/users/@me/guilds/42/member"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn known_channel_metadata_is_never_fetched_again() {
+        let thread_page = r#"[{"id":"10","channel_id":"300","author":{"id":"7","username":"alice"},"content":"hi","timestamp":"2026-10-05T00:00:00.000000+00:00"}]"#;
+        let search = r#"{"threads":[],"has_more":false}"#;
+        let mock = spawn_mock(VecDeque::from([
+            (200, thread_page.to_string()),
+            (200, search.to_string()),
+        ]))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        for channel in [
+            Channel {
+                id: "200".into(),
+                guild_id: Some("42".into()),
+                kind: 0,
+                ..Channel::default()
+            },
+            Channel {
+                id: "300".into(),
+                guild_id: Some("42".into()),
+                parent_id: Some("200".into()),
+                kind: 11,
+                ..Channel::default()
+            },
+        ] {
+            store.upsert_channel(&channel).unwrap();
+        }
+        let thread = api
+            .read_thread(ThreadParams {
+                thread_id: "300".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(thread["thread"]["id"], "300");
+        assert_eq!(thread["messages"][0]["id"], "10");
+        let listed = api
+            .list_threads(ThreadsParams {
+                channel_id: Some("200".into()),
+                filter: Some("archived".into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed["threads"], json!([]));
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].contains("/channels/300/messages"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[1].contains("/channels/200/threads/search"),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -3448,17 +3872,37 @@ mod tests {
 
     /// Minimal HTTP/1.1 test server: records request lines and replays canned
     /// responses. Used to prove that only GET requests ever leave the client.
-    pub(super) struct MockServer {
-        pub(super) base: String,
-        pub(super) requests: Arc<Mutex<Vec<String>>>,
+    pub(crate) struct MockServer {
+        pub(crate) base: String,
+        pub(crate) requests: Arc<Mutex<Vec<String>>>,
     }
 
-    pub(super) async fn spawn_mock(responses: VecDeque<(u16, String)>) -> MockServer {
+    pub(crate) async fn spawn_mock(responses: VecDeque<(u16, String)>) -> MockServer {
+        let responses = Arc::new(Mutex::new(responses));
+        spawn_routed_mock(Arc::new(move |_| {
+            let response = responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((404, "{\"message\":\"not mocked\"}".to_string()));
+            Box::pin(async move { response })
+        }))
+        .await
+    }
+
+    /// Answers a request line; it may wait before answering.
+    pub(crate) type Route = Arc<
+        dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = (u16, String)> + Send>>
+            + Send
+            + Sync,
+    >;
+
+    /// [`spawn_mock`] answering each request from `route` instead of in order.
+    pub(crate) async fn spawn_routed_mock(route: Route) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let requests_clone = Arc::clone(&requests);
-        let responses = Arc::new(Mutex::new(responses));
 
         tokio::spawn(async move {
             loop {
@@ -3466,7 +3910,7 @@ mod tests {
                     return;
                 };
                 let requests = Arc::clone(&requests_clone);
-                let responses = Arc::clone(&responses);
+                let route = Arc::clone(&route);
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut lines = BufReader::new(read_half).lines();
@@ -3478,12 +3922,8 @@ mod tests {
                             break;
                         }
                     }
-                    requests.lock().unwrap().push(request_line);
-                    let (status, body) = responses
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or((404, "{\"message\":\"not mocked\"}".to_string()));
+                    requests.lock().unwrap().push(request_line.clone());
+                    let (status, body) = route(request_line).await;
                     let reason = if status == 200 { "OK" } else { "Mock" };
                     let response = format!(
                         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -4198,12 +4638,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capabilities_report_the_traffic_policy_and_quiet_defaults() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (api, _) = api_for(&mock.base);
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let value = api.get_capabilities().await.unwrap();
+        assert_eq!(
+            value["traffic_policy"],
+            json!({"thread_discovery":"off","inventory_refresh_interval_seconds":86400})
+        );
+        let sync = &value["methods"]["start_account_sync"];
+        assert_eq!(sync["defaults"]["max_targets"], 10);
+        assert_eq!(sync["defaults"]["max_discovery_http_requests"], 100);
+        assert_eq!(sync["defaults"]["max_duration_seconds"], 60);
+        assert_eq!(
+            sync["ceilings"],
+            json!({"max_targets":25,"max_discovery_http_requests":100,"over_ceiling":"lowered_and_reported_in_budgets_clamped"})
+        );
+        assert_eq!(sync["thread_discovery"], "off");
+        assert_eq!(
+            value["methods"]["get_message_events"]["on_demand_only"],
+            true
+        );
+        assert_eq!(
+            value["methods"]["get_me"]["discord_requests"],
+            "once_per_process"
+        );
+
+        let (api, _) = api_for(&mock.base);
+        let api = api.with_traffic_policy(crate::TrafficPolicy {
+            thread_discovery: crate::ThreadDiscovery::On,
+            inventory_refresh_interval: Duration::from_secs(3600),
+        });
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let value = api.get_capabilities().await.unwrap();
+        assert_eq!(
+            value["traffic_policy"],
+            json!({"thread_discovery":"on","inventory_refresh_interval_seconds":3600})
+        );
+        assert_eq!(value["methods"]["list_dms"]["cache_within_seconds"], 3600);
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn capabilities_publish_current_cursor_and_sync_contracts() {
         let mock = spawn_mock(VecDeque::new()).await;
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 10);
+        assert_eq!(value["tool_contract_revision"], 11);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"
@@ -5996,7 +6479,6 @@ mod tests {
         let mock = spawn_mock(VecDeque::from([
             (200, metadata.into()),
             (200,r#"{"threads":[{"id":"300","type":11,"parent_id":"200","thread_metadata":{"archived":true}}],"has_more":true}"#.into()),
-            (200, metadata.into()),
             (200,r#"{"threads":[{"id":"299","type":11,"parent_id":"200","thread_metadata":{"archived":true}}],"has_more":false}"#.into()),
         ])).await;
         let (api, _) = api_for(&mock.base);
@@ -6023,7 +6505,11 @@ mod tests {
         assert_eq!(first["threads"][0]["id"], "300");
         assert_eq!(second["threads"][0]["id"], "299");
         assert_eq!(second["has_more"], false);
-        assert!(mock.requests.lock().unwrap()[3].contains("offset=1"));
+        // The parent's metadata is fetched for the first page only.
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].contains("/channels/200 "), "{requests:?}");
+        assert!(requests[2].contains("offset=1"), "{requests:?}");
 
         for (status, body, expected) in [
             (403, r#"{"code":20002,"message":"bot only"}"#, "bot_only"),

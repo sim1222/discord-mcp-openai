@@ -272,7 +272,8 @@ impl DiscordReaderTools {
     ///
     /// Returns JSON: `{"events": [...], "fetched_at": ...}` with the event
     /// objects as Discord returned them. A message with no linked events
-    /// returns an empty list (not an error).
+    /// returns an empty list (not an error). Every call sends one Discord
+    /// request; no other tool or background job reads message events.
     #[tool(name = "get_message_events")]
     pub async fn get_message_events(
         &self,

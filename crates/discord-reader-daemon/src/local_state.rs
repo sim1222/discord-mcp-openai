@@ -635,7 +635,12 @@ mod handler_regressions {
         .unwrap();
         assert_eq!(next["has_more"], false);
         assert!(store
-            .due_account_targets("1", "2026-01-03", 10)
+            .due_account_targets(
+                "1",
+                "2026-01-03",
+                crate::traffic_policy::TrafficPolicy::DM_ACTIVE_WINDOW,
+                10
+            )
             .unwrap()
             .is_empty());
     }

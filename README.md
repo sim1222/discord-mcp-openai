@@ -48,7 +48,7 @@ Secure MCP Tunnel → ChatGPT
 リスクがあります。このリポジトリではリスクを増やさないため以下を徹底しています。
 
 - 書き込み API を実装しない (存在させない)
-- 常時巡回は行わない。通常は遅延取得し、明示的な `start_account_sync` の要求時だけ、上限付きのバックフィル・差分取得を進める
+- 常時巡回は行わない。通常は遅延取得し、明示的な `start_account_sync` の要求時だけ、上限付きのバックフィル・差分取得を進める。スレッド検索の巡回は既定で行わず、サーバー・チャンネル・DM 一覧の再取得は既定で 1 日 1 回まで ([通信量の制限](#通信量の制限-traffic-policy))
 - Gateway は明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat に限定し、ACK も presence 更新 (op 3) も送らない。`DISCORD_GATEWAY_OBSERVATION=disabled` で Gateway 接続そのものを止められる ([Gateway 観測の停止](#gateway-観測の停止))
 - 429 を必ず尊重し、同時リクエスト数を小さく保つ
 - 既定のクライアントプロファイル `reader` は User-Agent と IDENTIFY で自動化ツールであることを名乗る。`browser` プロファイルは公式 Web クライアントを模倣するが、規約上のリスクは消えない ([クライアントプロファイル](#クライアントプロファイル))
@@ -321,6 +321,41 @@ docker compose up -d --build
 フィールドが無ければ古いバイナリが動いていて、スイッチは効いていません。変数名を間違えた場合も無視されて既定の `enabled` のままになります。
 詳細は [account reading contract](docs/account-reading-contract.md) の "Gateway observation switch" を参照してください。
 
+### 通信量の制限 (traffic policy)
+
+daemon が自分から Discord に送る要求を、次の 2 つの変数で抑えます。
+どちらも大文字小文字は区別せず、空は未設定と同じです。不正な値は変数名を示して起動失敗になります。
+
+| 変数 | 意味 | 既定値 |
+| --- | --- | --- |
+| `DISCORD_THREAD_DISCOVERY` | `off` (アカウント同期の探索でスレッド検索を巡回しない) か `on` (テキスト・アナウンス・フォーラム・メディアの全チャンネルのスレッド検索を巡回する) | `off` |
+| `DISCORD_INVENTORY_REFRESH_INTERVAL` | サーバー一覧・チャンネル一覧・DM 一覧をキャッシュから答える期間。`<n>[s\|m\|h\|d]` (単位なしは秒)、1 秒〜365 日 | `24h` |
+
+- `off` でも `list_threads` / `read_thread` で 1 チャンネル分のスレッドは要求時に読めます。
+- `start_account_sync(refresh_inventory=true)` は、同じ範囲 (scope key。除外を変えると別の範囲) の前回の探索サイクルの開始がこの期間内なら探索を省き、`inventory_refresh_skipped: {reason, last_refreshed_at, refresh_interval_seconds}` を返します。
+  - サーバー一覧か DM 一覧の取得が恒久的に失敗した場合、取得できた部分は期間いっぱい新しいものとして扱い、失敗した一覧だけを最後の失敗から 1 時間後に単独で取り直します。失敗が続いても要求は 1 時間に 1 回です。待っている間は `reason:"listing_retry_pending"` になり、`listing_retry_at` (取り直す時刻) と `listing_retry_operations` (`guild_inventory` / `dm_inventory`) が付きます。
+  - 探索が複数ラウンドに分かれる間は、レポートが `inventory_refresh_in_progress: true` になります。これは通常の進行です。予算を増やす理由にはなりません。
+  - 開始から 1 期間たっても終わらないサイクルは、サーバー一覧からやり直します。
+- 呼び出し側の予算には上限があります。`max_targets` は 25、`max_discovery_http_requests` は 100 までです。
+  - 超えた値はエラーにせず上限まで下げます。下げた内容は `budgets.clamped` に記録します。
+  - `get_capabilities` は上限を `methods.start_account_sync.ceilings` として返します。
+- `list_dms` は前回 Discord から読んだ DM 一覧がこの期間内なら `source:"cache"` で答え、Discord に要求しません。
+  - 期間内でも、その後の Gateway READY に一覧にない DM があれば Discord に要求します。
+  - Gateway を無効にしている場合、新しい DM チャンネルが一覧に出るのは、期間が過ぎるか在庫の再取得で DM 一覧を読み直したときです。
+- 優先レーンでは、DM とサーバー側の未確認の新着 (unseen activity) が交互に並びます。DM が使えるのは優先枠の半分 (端数は切り上げ) までで、サーバー側の新着がなければ空いた枠も DM が使います。
+  - 優先枠を使う DM は、未確認の新着がある DM (先頭) と、保持している最新メッセージ (まだ読んでいない DM は既知の `last_message_id`) が直近 7 日以内の DM です。後者は試行の古い順に交代で読みます。Gateway を無効にしていても、こうした DM はおよそ「その数 ÷ 1 ラウンドの DM 枠」ラウンドごとに読みます。
+  - 7 日以上動きのない DM は優先枠を使わず、公平レーンの順番で読みます。
+- 在庫更新間隔は、1 サイクル (既定で約 5 ラウンド) より十分長くしてください。短すぎると、サイクルが終わる前にやり直しになり、在庫がいつまでも新しくなりません。
+- `get_member` の自分の member もこの期間内ならキャッシュから答えます (保持しているのはロールだけなので `nick` / `joined_at` は null)。
+- `get_me` の `GET /users/@me` はプロセスごとに 1 回だけです。
+- チャンネル情報 (`GET /channels/{id}`) は、キャッシュにない ID だけ取得してキャッシュに保存します。
+  - 記憶するのは、Discord がそのチャンネルを拒否した場合 (コード 50001 / 50013 / 20002、または 404 とコード 10003) だけです。記憶は 1 期間で消えます。
+  - コードのない 403 や一時的な失敗は記憶しないので、次の呼び出しで取り直します。
+- 起動ログに `thread_discovery` / `inventory_refresh_interval_secs` が出ます。`get_capabilities` は `traffic_policy` として返します。
+
+docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`)。
+詳細と要求数の見積もりは [docs/traffic-policy.md](docs/traffic-policy.md) を参照してください。
+
 ---
 
 ## アカウント全体の読み取り基盤
@@ -353,16 +388,16 @@ docker compose up -d --build
 
 | tool | 引数 | 概要 |
 | --- | --- | --- |
-| `get_me` | — | 自分の ID / ユーザー名 (`{"me":{...}}`) |
+| `get_me` | — | 自分の ID / ユーザー名 (`{"me":{...}}`)。Discord への要求はプロセスごとに 1 回 |
 | `get_capabilities` | — | 認証方式ごとの対応可否・制約の一覧 (`gateway_observation` を含む) |
 | `get_read_state` | `guild_id?`, `channel_id?`, `refresh=true`, `limit=50`, `cursor?` | Discord由来の件数・既読位置・バージョン (最大100対象/ページ)。Gateway 観測停止中の `refresh=true` は保存済みの観測に `refresh_skipped` を付けて返す |
 | `get_account_coverage` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | 台帳の集計。詳細は対象指定・ページング |
-| `start_account_sync` | `max_targets=50`, `page_size=50` (1..=100、送信は最大50), `refresh_inventory=true` | 未確認優先の公平な永続同期ラウンド |
+| `start_account_sync` | `max_targets=10` (上限 25), `page_size=50` (1..=100、送信は最大50), `refresh_inventory=true`, `max_discovery_http_requests=100` (上限 100) | 未確認優先の公平な永続同期ラウンド。在庫の再取得は `DISCORD_INVENTORY_REFRESH_INTERVAL` ごとに最大 1 サイクル、スレッド巡回は `DISCORD_THREAD_DISCOVERY=on` のときだけ |
 | `cancel_sync` | `job_id` | ローカル同期取消 |
 | `record_inbox_state` | `channel_id`, `message_id`, 通知・対応・完了の確認情報 | 既読と独立したローカル記録 |
 | `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}],"cache_write":{...}}`。保存は1トランザクションで、`cache_write` は `ok` / `partial` (`saved`・`failed` 件数付き) / `failed` (保存を確認できない。commit 済みの場合もあり再実行は安全) |
 | `list_channels` | `guild_id` | チャンネル列挙 (活動ID・ID由来の時刻・取得時刻・情報源を含む) |
-| `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id)。一時障害時は最後に観測した一覧を `source:"cache"` で返す |
+| `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id)。前回の取得が在庫更新間隔内なら無通信で `source:"cache"` を返す。一時障害時も最後に観測した一覧を `source:"cache"` で返す |
 | `list_changed_channels` | `guild_id?`, `limit=50`, `cursor?` | 保存済み活動IDと同期カーソルの比較 (未同期・活動更新、HTTPなし) |
 | `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。1 回の取得は live・キャッシュとも最大 50 件で、実際の件数上限を `effective_limit` で返す。保存に失敗しても live のページを返し `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
 | `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング。保存失敗は `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
@@ -371,7 +406,7 @@ docker compose up -d --build
 | `message_context` | `channel_id`, `message_id`, `before=20`, `after=20` (各 0..=50) | 指定メッセージと前後の会話。中心と前後ページの保存結果を `cache_write` で集計。一時障害時はキャッシュ |
 | `get_message_raw` | `channel_id`, `message_id` | 元 API レスポンスの原文 + 正規化結果 (空本文調査用) |
 | `get_attachment` | `channel_id`, `message_id` | 添付ファイルのメタデータと取得 URL |
-| `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント |
+| `get_message_events` | `channel_id`, `message_id` | メッセージに紐づく予定イベント。呼ぶたびに 1 要求 (他のツールや同期からは呼ばない) |
 | `list_mentions` | `guild_id?`, `channel_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | 自分宛てメンション受信箱 (direct / reply / role / everyone を区別)。除外対象はSQLで走査前 (LIMIT前) に除かれる。1リクエスト全体に60秒の絶対期限 (RPC期限80秒より手前) があり、ID解決・`refresh`・走査・カバレッジ・エンリッチ・スナップショット保存が共有する。`refresh=true` は合計20秒まで (期限が近ければ短縮)、未試行チャンネルは `refresh_budget_exhausted` として記録。走査15秒・エンリッチは走査開始から20秒まで、キャッシュが混雑していても期限前に部分結果を返す (`time_budget` / `coverage_time_budget` / `enriched=false`)。スナップショットを期限内に保存できない場合は1ページ目のみ `snapshot_unavailable:true`、`has_more:false`、`next_cursor:null` で返す。切断されたリクエストはスナップショットを書かない。スナップショット最大2 MiB (超過分は古いヒットから落とし `response_truncated` で報告) |
 | `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、除外対象を除いた最大200候補走査 (除外行込みで1ページ最大250,000索引エントリ)、本文プレビュー、JSON最大12 KiB。2秒で SQL を中断して読み取り接続を返し `RECENT_MENTIONS_TIMEOUT`、空き接続がなければ即 `CACHE_BUSY`。MCP待機最大3秒 |
 | `list_replies` | 同上 | 自分への返信の一覧。キャッシュ済み返信先の作者で証明した場合は `classification_evidence.reply_target_author_source="cached_target_row"` (`reply_to.referenced` は観測どおり null のまま) |
@@ -379,7 +414,7 @@ docker compose up -d --build
 | `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (1 チャンネル限定)。`query` は自由文のみで、`from:`・`mentions:`・`has:`・`before:`・`after:`・`during:`・`in:`・`pinned:` を含むと送信前に `invalid_params`。サーバーのチャンネルは guild 検索を `channel_id` で絞り、DM / グループ DM はチャンネル検索。`limit` は送らず 1 ページ 25 件、`next_cursor` は 25 刻み、`offset` (RPC のみ) は 25 の倍数。Discord が索引作成中 (HTTP 202 / code 110000、または件数なし) なら 0 件ではなく retryable な `index_not_ready` (`retry_after_ms` 付き、daemon 内では再試行しない)。ヒットの保存結果は `cache_write` |
 | `read_thread` | `thread_id`, `limit=50` | スレッド読み取り (最大 50 件、`effective_limit` を返す)。スレッド情報とメッセージページの保存結果を `cache_write` で集計 (`partial` は `saved`/`failed` 件数付き)。保存に失敗しても live の結果を返す |
 | `list_threads` | `channel_id`, `guild_id?`, `filter?` (archived/all), `limit=50`, `cursor?` | 親チャンネルのアーカイブ済みスレッド検索 (1ページ25件、active・joined・guild単独は未対応) |
-| `get_member` | `guild_id`, `user_id?` | サーバー内の自分の member / roles |
+| `get_member` | `guild_id`, `user_id?` | サーバー内の自分の member / roles。観測が在庫更新間隔内なら無通信でキャッシュ (ロールのみ) を返す |
 | `get_sync_status` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | キャッシュの集計。詳細は対象指定・ページング |
 | `start_sync` | `scope?`, `guild_id?`, `channel_ids?`, `max_messages?`, `refetch_before?` | 最新ページ取得、または `scope="refetch"` で旧行のメタデータを限定再取得 |
 | `get_sync_progress` | `job_id` | 同期ジョブの進捗 (成功 / 失敗 / 次カーソル) |
@@ -494,6 +529,7 @@ docker compose up -d --build
 `list_threads` は親チャンネルを指定し、種別0/5/15/16の確認後に
 `GET /channels/{id}/threads/search` を Web クライアントのアーカイブ一覧と同じ形
 (`archived=true&sort_by=last_message_time&sort_order=desc&limit=25&offset=N`) で使います。
+親チャンネルの種別はキャッシュから確認し、キャッシュにない場合だけ `GET /channels/{id}` を 1 回送ります。
 このため列挙できるのはアーカイブ済みスレッドだけです。`archived` / `all` を扱い、
 `all` は `active_threads_not_listed` を理由に含めます。`active`・guild単独・`joined`・
 未対応の親種別は専用エラーになります。
@@ -807,8 +843,9 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 
 | メッセージ | レベル | 主なフィールド |
 |---|---|---|
-| `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` |
-| `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` / `cycle_complete` |
+| `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` / `thread_discovery` |
+| `account inventory refresh skipped` | `INFO` | `job_id` / `last_refreshed_at` / `reason` (`refreshed_within_interval` か `listing_retry_pending`) / `listing_retry_at` (一覧の取り直しを待つときだけ)。在庫が新しいため探索を省いた (レポートの `inventory_refresh_skipped`) |
+| `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` (1 操作も実行できなかったときだけ 1) / `cycle_complete` |
 | `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
 | `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
 | `account sync finished` / `paused` / `cancelled` | `INFO` | `status` / `elapsed_ms` / `attempted` / `synced` / `failed`。時間予算切れ (`code=budget_timeout`) は `paused` |

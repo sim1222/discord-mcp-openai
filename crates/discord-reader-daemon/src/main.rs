@@ -18,7 +18,7 @@ use discord_api::{
     BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
     TokenKind,
 };
-use discord_reader_daemon::{rpc, DaemonApi, GatewayObservation};
+use discord_reader_daemon::{rpc, DaemonApi, GatewayObservation, ThreadDiscovery, TrafficPolicy};
 use discord_store::Store;
 use tracing::{info, warn, Level};
 use tracing_subscriber::{
@@ -38,6 +38,8 @@ const BROWSER_USER_AGENT_ENV: &str = "DISCORD_BROWSER_USER_AGENT";
 const CLIENT_LOCALE_ENV: &str = "DISCORD_CLIENT_LOCALE";
 const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
 const GATEWAY_OBSERVATION_ENV: &str = "DISCORD_GATEWAY_OBSERVATION";
+const THREAD_DISCOVERY_ENV: &str = "DISCORD_THREAD_DISCOVERY";
+const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL";
 
 // Browser profile defaults: the Discord web client in Microsoft Edge stable on
 // Linux, the operator's login browser, captured 2026-12-11 (UTC). Edge
@@ -87,7 +89,12 @@ fn usage() -> String {
            {CLIENT_TIMEZONE_ENV}       browser: IANA time zone (default: {DEFAULT_CLIENT_TIMEZONE})\n\
          \n\
          Gateway:\n\
-           {GATEWAY_OBSERVATION_ENV}   enabled (default) or disabled (never open a Gateway session)\n",
+           {GATEWAY_OBSERVATION_ENV}   enabled (default) or disabled (never open a Gateway session)\n\
+         \n\
+         Traffic:\n\
+           {THREAD_DISCOVERY_ENV}      off (default) or on (account sync crawls thread parents)\n\
+           {INVENTORY_REFRESH_INTERVAL_ENV}  guild/channel/DM inventory refresh interval:\n\
+                                       <n>[s|m|h|d], plain <n> is seconds (default: 24h)\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -322,6 +329,54 @@ fn gateway_observation(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<G
     }
 }
 
+/// The daemon's traffic policy. Unset or empty variables take their
+/// defaults; an invalid value fails startup naming its variable.
+fn traffic_policy(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<TrafficPolicy> {
+    let setting = |name: &str| {
+        env(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+    };
+    let thread_discovery = match setting(THREAD_DISCOVERY_ENV).as_deref() {
+        None | Some("off") => ThreadDiscovery::Off,
+        Some("on") => ThreadDiscovery::On,
+        Some(other) => {
+            anyhow::bail!("{THREAD_DISCOVERY_ENV} must be `off` or `on`, got {other:?}")
+        }
+    };
+    let inventory_refresh_interval = match setting(INVENTORY_REFRESH_INTERVAL_ENV) {
+        None => TrafficPolicy::default().inventory_refresh_interval,
+        Some(value) => refresh_interval(&value).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{INVENTORY_REFRESH_INTERVAL_ENV} must be a positive <n>[s|m|h|d] of at most 365d, got {value:?}"
+            )
+        })?,
+    };
+    Ok(TrafficPolicy {
+        thread_discovery,
+        inventory_refresh_interval,
+    })
+}
+
+/// `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`, positive and at most 365 days.
+fn refresh_interval(value: &str) -> Option<Duration> {
+    let (digits, unit) = match value.find(|c: char| !c.is_ascii_digit()) {
+        Some(at) => value.split_at(at),
+        None => (value, "s"),
+    };
+    let unit_seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    let seconds = digits.parse::<u64>().ok()?.checked_mul(unit_seconds)?;
+    (1..=365 * 86_400)
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds))
+}
+
 /// Everything the daemon runs with, except the credential itself.
 struct RuntimeConfig {
     token_kind: TokenKind,
@@ -329,6 +384,7 @@ struct RuntimeConfig {
     credential_source: &'static str,
     max_concurrent_requests: usize,
     gateway_observation: GatewayObservation,
+    traffic: TrafficPolicy,
     server: rpc::ServerConfig,
 }
 
@@ -340,6 +396,8 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         credential_source = config.credential_source,
         max_concurrent_requests = config.max_concurrent_requests,
         gateway_observation = config.gateway_observation.name(),
+        thread_discovery = config.traffic.thread_discovery.name(),
+        inventory_refresh_interval_secs = config.traffic.inventory_refresh_interval.as_secs(),
         database = %options.database.display(),
         socket = %options.socket.display(),
         rpc_deadline_secs = config.server.rpc_deadline.as_secs_f64(),
@@ -443,6 +501,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
             .unwrap_or(4usize)
             .max(1),
         gateway_observation: gateway_observation(|name| std::env::var(name).ok())?,
+        traffic: traffic_policy(|name| std::env::var(name).ok())?,
         server: rpc::ServerConfig {
             rpc_deadline: rpc_deadline(std::env::var(RPC_DEADLINE_ENV).ok().as_deref()),
         },
@@ -472,11 +531,10 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind {}", options.socket.display()))?;
     store.interrupt_account_jobs(&discord_store::sqlite::now_iso())?;
     store.interrupt_account_inventories(&discord_store::sqlite::now_iso())?;
-    let api = Arc::new(DaemonApi::new(
-        client,
-        Arc::new(store),
-        config.gateway_observation,
-    ));
+    let api = Arc::new(
+        DaemonApi::new(client, Arc::new(store), config.gateway_observation)
+            .with_traffic_policy(config.traffic),
+    );
     info!(socket = %options.socket.display(), "read-only rpc listening");
 
     let mut server = tokio::spawn(rpc::serve(listener, api, config.server));
@@ -709,6 +767,7 @@ mod tests {
                     credential_source,
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayObservation::Enabled,
+                    traffic: TrafficPolicy::default(),
                     server: rpc::ServerConfig::default(),
                 },
             );
@@ -895,6 +954,7 @@ mod tests {
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayObservation::Enabled,
+                    traffic: TrafficPolicy::default(),
                     server: rpc::ServerConfig::default(),
                 },
             );
@@ -968,6 +1028,7 @@ mod tests {
                         credential_source: "token-file",
                         max_concurrent_requests: 4,
                         gateway_observation: setting,
+                        traffic: TrafficPolicy::default(),
                         server: rpc::ServerConfig::default(),
                     },
                 );
@@ -977,5 +1038,114 @@ mod tests {
                 "{logs}"
             );
         }
+    }
+
+    #[test]
+    fn traffic_policy_defaults_to_no_thread_crawl_and_a_daily_inventory() {
+        for pairs in [
+            &[][..],
+            &[
+                ("DISCORD_THREAD_DISCOVERY", ""),
+                ("DISCORD_INVENTORY_REFRESH_INTERVAL", "  "),
+            ],
+        ] {
+            let policy = traffic_policy(env(pairs)).unwrap();
+            assert_eq!(policy.thread_discovery, ThreadDiscovery::Off, "{pairs:?}");
+            assert_eq!(
+                policy.inventory_refresh_interval,
+                Duration::from_secs(24 * 3600),
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_discovery_accepts_off_and_on_ignoring_case_and_spaces() {
+        for (value, expected) in [
+            ("off", ThreadDiscovery::Off),
+            (" OFF ", ThreadDiscovery::Off),
+            ("on", ThreadDiscovery::On),
+            ("On", ThreadDiscovery::On),
+        ] {
+            let policy = traffic_policy(env(&[("DISCORD_THREAD_DISCOVERY", value)])).unwrap();
+            assert_eq!(policy.thread_discovery, expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn inventory_refresh_interval_accepts_seconds_minutes_hours_and_days() {
+        for (value, seconds) in [
+            ("90", 90),
+            ("90s", 90),
+            ("15m", 900),
+            ("6H", 6 * 3600),
+            (" 2d ", 2 * 86_400),
+            ("365d", 365 * 86_400),
+        ] {
+            let policy =
+                traffic_policy(env(&[("DISCORD_INVENTORY_REFRESH_INTERVAL", value)])).unwrap();
+            assert_eq!(
+                policy.inventory_refresh_interval,
+                Duration::from_secs(seconds),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_traffic_settings_fail_naming_the_variable() {
+        for value in ["false", "0", "enabled", "yes"] {
+            let error = traffic_policy(env(&[("DISCORD_THREAD_DISCOVERY", value)]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("DISCORD_THREAD_DISCOVERY"), "{error}");
+            assert!(error.contains(value), "{error}");
+        }
+        for value in [
+            "0",
+            "0h",
+            "-5",
+            "1.5h",
+            "24 h",
+            "1w",
+            "h",
+            "366d",
+            "99999999999999999999d",
+        ] {
+            let error = traffic_policy(env(&[("DISCORD_INVENTORY_REFRESH_INTERVAL", value)]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("DISCORD_INVENTORY_REFRESH_INTERVAL"),
+                "{error}"
+            );
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn startup_logs_name_the_traffic_policy() {
+        let logs = CapturedLogs::capture(|| {
+            log_startup(
+                &parse_args_from(std::iter::empty()).unwrap(),
+                &RuntimeConfig {
+                    token_kind: TokenKind::User,
+                    client_profile: ClientProfile::Reader,
+                    credential_source: "token-file",
+                    max_concurrent_requests: 4,
+                    gateway_observation: GatewayObservation::Enabled,
+                    traffic: TrafficPolicy {
+                        thread_discovery: ThreadDiscovery::On,
+                        inventory_refresh_interval: Duration::from_secs(3600),
+                    },
+                    server: rpc::ServerConfig::default(),
+                },
+            );
+        });
+        assert!(logs.contains("thread_discovery=\"on\""), "{logs}");
+        assert!(
+            logs.contains("inventory_refresh_interval_secs=3600"),
+            "{logs}"
+        );
     }
 }

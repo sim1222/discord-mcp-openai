@@ -13,7 +13,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use discord_api::account_observation::AccountObservation;
 use discord_api::types::{DmView, MessageView};
+use discord_store::sqlite::cached_reads::DmListSnapshot;
 use discord_store::sqlite::CoverageRange;
 use discord_store::{Store, StoreError};
 use serde_json::{json, Value};
@@ -314,6 +316,9 @@ pub(crate) struct CachedDms {
     cache_state: &'static str,
     cached_at: Option<String>,
     participants_known: bool,
+    /// Whether an account observation made after the retained list holds a
+    /// DM the list lacks.
+    outdated_by_observation: bool,
 }
 
 /// The last complete `list_dms` answer, else the Gateway READY private channels;
@@ -327,20 +332,30 @@ pub(crate) async fn cached_dms(store: &Arc<Store>, user: &str) -> Result<CachedD
 }
 
 fn read_dms(store: &Store, user: &str) -> Result<CachedDms, StoreError> {
+    let observation = store.load_account_observation(user)?;
     if let Some(snapshot) = store.dm_list_snapshot(user)? {
+        let outdated_by_observation = observation
+            .as_ref()
+            .is_some_and(|observation| observes_unlisted_dms(observation, &snapshot));
+        let mut dms = snapshot.dms;
+        for dm in &mut dms {
+            newer_last_message_id(store, dm)?;
+        }
         return Ok(CachedDms {
-            dms: snapshot.dms,
+            dms,
             cache_state: "list_dms_snapshot",
             cached_at: Some(snapshot.observed_at),
             participants_known: true,
+            outdated_by_observation,
         });
     }
-    let Some(observation) = store.load_account_observation(user)? else {
+    let Some(observation) = observation else {
         return Ok(CachedDms {
             dms: Vec::new(),
             cache_state: "never_observed",
             cached_at: None,
             participants_known: false,
+            outdated_by_observation: false,
         });
     };
     Ok(CachedDms {
@@ -353,12 +368,53 @@ fn read_dms(store: &Store, user: &str) -> Result<CachedDms, StoreError> {
         cache_state: "gateway_observation",
         cached_at: Some(observation.observed_at),
         participants_known: false,
+        outdated_by_observation: false,
     })
+}
+
+/// Whether `observation`, made after `listed` was, holds a DM or group DM
+/// the list lacks. One made earlier proves nothing: the DM may have been
+/// closed since.
+fn observes_unlisted_dms(observation: &AccountObservation, listed: &DmListSnapshot) -> bool {
+    let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+    let (Some(observed), Some(listed_at)) = (at(&observation.observed_at), at(&listed.observed_at))
+    else {
+        return false;
+    };
+    observed > listed_at
+        && observation.channels.iter().any(|channel| {
+            matches!(channel.kind, 1 | 3)
+                && !listed.dms.iter().any(|dm| dm.channel_id == channel.id)
+        })
+}
+
+/// Take a newer `last_message_id` from the channel cache, which a Gateway
+/// READY or a later read may have updated since the DM list was observed.
+fn newer_last_message_id(store: &Store, dm: &mut DmView) -> Result<(), StoreError> {
+    let cached = store
+        .cached_channel(&dm.channel_id)?
+        .and_then(|channel| channel.last_message_id);
+    let id = |value: &Option<String>| value.as_deref().and_then(|id| id.parse::<u64>().ok());
+    if id(&cached) > id(&dm.last_message_id) {
+        dm.last_message_id = cached;
+    }
+    Ok(())
 }
 
 impl CachedDms {
     pub(crate) fn len(&self) -> usize {
         self.dms.len()
+    }
+
+    /// When the retained `list_dms` answer was observed, while no later
+    /// observation holds a DM it lacks; `None` when the answer comes from
+    /// anything else or is known to be outdated.
+    pub(crate) fn complete_list_observed_at(&self) -> Option<&str> {
+        if self.cache_state == "list_dms_snapshot" && !self.outdated_by_observation {
+            self.cached_at.as_deref()
+        } else {
+            None
+        }
     }
 
     /// Render in the live `list_dms` shape plus cache provenance.

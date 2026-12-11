@@ -43,6 +43,13 @@ services:
       # refreshes answer from the retained observation with `refresh_skipped`.
       # Any other value fails startup.
       DISCORD_GATEWAY_OBSERVATION: ${DISCORD_GATEWAY_OBSERVATION:-enabled}
+      # Traffic policy (docs/traffic-policy.md). `off` (default): account sync
+      # never crawls thread search; list_threads still reads one channel's
+      # threads on demand. `on`: discovery crawls every channel's threads.
+      DISCORD_THREAD_DISCOVERY: ${DISCORD_THREAD_DISCOVERY:-off}
+      # How long the guild, channel and DM inventory answers from the cache
+      # before Discord is asked again: <n>[s|m|h|d], 1s..365d.
+      DISCORD_INVENTORY_REFRESH_INTERVAL: ${DISCORD_INVENTORY_REFRESH_INTERVAL:-24h}
       DISCORD_READER_SOCKET: /run/discord-reader/reader.sock
       DATABASE_URL: /data/discord.sqlite3
       RUST_LOG: info

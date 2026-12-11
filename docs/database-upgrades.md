@@ -457,6 +457,23 @@ pages, channel discovery and thread parents can survive bounded rounds and datab
 reopening. It preserves version-4 body timestamps, workflow revisions, gaps, member
 observations and notification records. Checkpoint JSON never contains credentials.
 
+The checkpoint table is also a generic per-account JSON store. Later state uses
+new keys in it instead of new columns, so it needs no version bump:
+
+- `interactive-dm-list-v1`: the retained `list_dms` answer.
+- `activity-checked-v1`: per target, the known activity a page reaching the newest
+  message looked for (`{"checked": {channel_id: message_id}}`), used by the
+  priority lane.
+
+Inventory checkpoints gained `started_at` and `listing_retry` (the failed guild or
+DM listings waiting to be retried, with the time of the last failure), both
+optional. A checkpoint written before them reads as "start unknown" with no
+retry waiting: a completed cycle counts from `completed_at`, and an unfinished
+one starts over once.
+
+An `activity-checked-v1` value that cannot be read is treated as empty and
+rewritten by the next page that records a check; no repair step is needed.
+
 ## Version 7 discovery block repair
 
 Before version 7, an HTTP 401 during discovery was recorded as a permanent resource
@@ -495,7 +512,9 @@ Operational notes:
 - **Released keys are retried with the next cycle.** Blocked tasks were dropped
   from the pending queue when they were blocked. A released key is therefore
   checked again only when the current discovery cycle completes and a new one is
-  seeded, at the earliest fifteen minutes later.
+  seeded, at the earliest one inventory refresh interval after the cycle started
+  (`DISCORD_INVENTORY_REFRESH_INTERVAL`, default 24 hours; fifteen minutes
+  before the traffic policy), or one hour when its guild or DM listing failed.
 - **Stale counts until then.** The inventory summary's
   `blocked_discovery_resources` keeps the old count until the next discovery run
   finishes.

@@ -5,6 +5,30 @@ This document describes, from the daemon's side, every kind of traffic
 it. It is meant to be read next to the description of the official web client,
 so the two can be compared.
 
+> **Stale in parts.** This audit describes `de9e7fe`. Two later changes
+> alter what it reports, and the estimates in §5 are for the code before
+> both of them.
+>
+> - **REST request shapes** were aligned with the web client;
+>   [REST request shapes](rest-request-shapes.md) describes the current ones.
+>   These parts describe the earlier shapes:
+>   - §1.1 and §6.1 item 2: the `/api/v10` base (now `/api/v9`);
+>   - §1.3: the `GetMessages` limits and order, the `ListChannelThreads` and
+>     `SearchChannelMessages` shapes, and `GetReactions` (removed);
+>   - §2: `read_thread`, `list_mentions` / `list_replies` refresh and
+>     `start_account_sync` at 100 messages (now at most 50), and the
+>     `search_server_side` route;
+>   - §3.1–§3.3 and §6.2: `page_size=100`, the discovery thread search, and
+>     the `after=0` request (now a newest page).
+> - **The traffic policy** ([traffic-policy.md](traffic-policy.md)) changes
+>   what the daemon sends by itself:
+>   - it turns off the thread-search crawl of §3.2 by default;
+>   - it removes the per-page `GET /channels/{id}`;
+>   - it refreshes the inventory at most once a day;
+>   - it lowers the §3.1 defaults to `max_targets=10` and
+>     `max_discovery_http_requests=100`, and caps caller values at 25 and
+>     100.
+
 Scope and evidence labels:
 
 - **Code** facts describe commit `de9e7fe`, which has been running since
@@ -18,17 +42,6 @@ Scope and evidence labels:
 - **Log** facts come from `docker logs` of the current containers (Appendix B).
   Logs from earlier containers no longer exist.
 - Statements marked *inference* are not established by the evidence.
-- **Superseded request shapes.** The REST request shapes were later aligned
-  with the web client; [REST request shapes](rest-request-shapes.md) describes
-  the current ones. These parts describe the earlier shapes:
-  - §1.1 and §6.1 item 2: the `/api/v10` base (now `/api/v9`);
-  - §1.3: the `GetMessages` limits and order, the `ListChannelThreads` and
-    `SearchChannelMessages` shapes, and `GetReactions` (removed);
-  - §2: `read_thread`, `list_mentions` / `list_replies` refresh and
-    `start_account_sync` at 100 messages (now at most 50), and the
-    `search_server_side` route;
-  - §3.1–§3.3 and §6.2: `page_size=100`, the discovery thread search, and the
-    `after=0` request (now a newest page).
 
 Crate paths are abbreviated: `api/` = `crates/discord-api/src/`, `d/` =
 `crates/discord-reader-daemon/src/`, `mcp/` = `crates/discord-reader-mcp/src/`,

@@ -2,15 +2,17 @@
 
 use crate::{
     account_jobs::AccountJobHandle,
+    channel_metadata::{ChannelDirectory, ChannelLookupError},
     credential::CredentialFailure,
     job_cache::JobCache,
     message_lookup::parse_message,
     thread_listing::{DiscordThreadListing, ThreadListing, ThreadQuery},
+    traffic_policy::{ThreadDiscovery, TrafficPolicy},
 };
 use chrono::{Duration, Utc};
 use discord_api::{
     endpoints::MAX_MESSAGES_PER_PAGE,
-    types::{Channel, Guild, Message},
+    types::{Channel, DmView, Guild, Message},
     ApiError, DiscordRequest, SharedDiscordClient,
 };
 use discord_store::{
@@ -36,22 +38,50 @@ pub(crate) struct AccountSyncOptions {
     pub(crate) identity_http_reservation: u32,
     pub(crate) execution_timeout: Option<std::time::Duration>,
     pub(crate) execution_deadline: Option<tokio::time::Instant>,
+    /// The daemon's limits on traffic it starts by itself; not a caller's choice.
+    pub(crate) traffic: TrafficPolicy,
+    /// Caller budgets the traffic policy's ceilings lowered.
+    pub(crate) clamped: Vec<ClampedBudget>,
+}
+
+/// A caller budget lowered to the daemon's ceiling.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ClampedBudget {
+    pub(crate) budget: &'static str,
+    pub(crate) requested: u32,
+    pub(crate) effective: u32,
+}
+
+impl AccountSyncOptions {
+    /// The budgets a job runs with, and the caller budgets lowered to the
+    /// daemon's ceilings.
+    pub(crate) fn budgets(&self) -> Value {
+        json!({"max_targets":self.max_targets,"max_discovery_http_requests":self.max_discovery_http_requests,"max_body_http_requests":self.max_body_http_requests,"max_messages":self.max_messages,"max_duration_seconds":self.max_duration_seconds,"concurrency":1,"clamped":self.clamped})
+    }
+
+    /// Targets read per round unless the caller says otherwise.
+    pub(crate) const DEFAULT_MAX_TARGETS: u32 = 10;
+    /// Discovery HTTP attempts reserved per job unless the caller says
+    /// otherwise: 33 requests at the client's 3 attempts per request.
+    pub(crate) const DEFAULT_MAX_DISCOVERY_HTTP_REQUESTS: u32 = 100;
 }
 
 impl Default for AccountSyncOptions {
     fn default() -> Self {
         Self {
-            max_targets: 50,
+            max_targets: Self::DEFAULT_MAX_TARGETS,
             page_size: MAX_MESSAGES_PER_PAGE,
             refresh_inventory: true,
             scope: AccountScope::default(),
-            max_discovery_http_requests: 3000,
+            max_discovery_http_requests: Self::DEFAULT_MAX_DISCOVERY_HTTP_REQUESTS,
             max_body_http_requests: 3000,
             max_messages: 100000,
             max_duration_seconds: 60,
             identity_http_reservation: 0,
             execution_timeout: None,
             execution_deadline: None,
+            traffic: TrafficPolicy::default(),
+            clamped: Vec::new(),
         }
     }
 }
@@ -175,8 +205,10 @@ pub(crate) fn preview_account_sync(
         .iter()
         .filter(|target| options.scope.target(target))
         .collect();
+    let mut budgets = options.budgets();
+    budgets["reservation"] = json!("maximum_client_retry_attempts");
     Ok(
-        json!({"dry_run":true,"job_id":null,"network_requests":0,"state_changes":0,"metadata_reading":"cache_only","scope":options.scope,"known_targets":all.len(),"selected_targets":selected.len(),"excluded_or_out_of_scope":all.len()-selected.len(),"unknown_discovery_targets":null,"permission_status":"unknown","complete":false,"budgets":{"max_targets":options.max_targets,"max_discovery_http_requests":options.max_discovery_http_requests,"max_body_http_requests":options.max_body_http_requests,"max_messages":options.max_messages,"max_duration_seconds":options.max_duration_seconds,"concurrency":1,"reservation":"maximum_client_retry_attempts"}}),
+        json!({"dry_run":true,"job_id":null,"network_requests":0,"state_changes":0,"metadata_reading":"cache_only","scope":options.scope,"known_targets":all.len(),"selected_targets":selected.len(),"excluded_or_out_of_scope":all.len()-selected.len(),"unknown_discovery_targets":null,"permission_status":"unknown","complete":false,"budgets":budgets}),
     )
 }
 
@@ -219,6 +251,17 @@ impl From<ApiError> for PageError {
             crate::credential::discord_failure(&api),
             CredentialFailure::of(&api),
         )
+    }
+}
+
+impl From<ChannelLookupError> for PageError {
+    fn from(error: ChannelLookupError) -> Self {
+        match error {
+            ChannelLookupError::Discord(api) => (*api).into(),
+            ChannelLookupError::InvalidResponse => Self::Target(
+                json!({"code":"invalid_response","retryable":false,"message":"channel metadata does not describe the requested channel"}),
+            ),
+        }
     }
 }
 
@@ -301,7 +344,9 @@ impl AccountSyncState for SqliteAccountState {
         let (user, at, scope) = (user.to_owned(), at.to_owned(), scope.clone());
         self.cache
             .within(budget, move |store| {
-                store.due_account_schedule(&user, &at, |target| scope.target(target))
+                store.due_account_schedule(&user, &at, TrafficPolicy::DM_ACTIVE_WINDOW, |target| {
+                    scope.target(target)
+                })
             })
             .await
     }
@@ -366,6 +411,7 @@ impl AccountSyncState for SqliteAccountState {
 
 struct DiscordAccountSource {
     client: SharedDiscordClient,
+    channels: Arc<ChannelDirectory>,
 }
 
 #[async_trait::async_trait]
@@ -540,6 +586,7 @@ pub(crate) fn create_account_job(store: &Store, id: &str, user: &str) -> Result<
 /// cursor advances past what was persisted.
 pub(crate) async fn run_account_sync(
     client: SharedDiscordClient,
+    channels: Arc<ChannelDirectory>,
     cache: JobCache,
     mut job: AccountJobHandle,
     user: String,
@@ -555,14 +602,16 @@ pub(crate) async fn run_account_sync(
         max_messages = options.max_messages,
         max_duration_seconds = options.max_duration_seconds,
         refresh_inventory = options.refresh_inventory,
+        thread_discovery = options.traffic.thread_discovery.name(),
         "account sync started"
     );
     let budget = options
         .execution_timeout
         .unwrap_or_else(|| std::time::Duration::from_secs(options.max_duration_seconds.into()));
     options.execution_deadline = Some(tokio::time::Instant::now() + budget);
+    let source = DiscordAccountSource { client, channels };
     let result =
-        run_account_sync_inner(client, cache.clone(), id.clone(), user.clone(), options).await;
+        run_account_sync_inner(&source, cache.clone(), id.clone(), user.clone(), options).await;
     job.settle(match &result {
         Ok(report) => report.clone(),
         Err(error) => json!({"job_id":id,"scope":"account","account_user_id":user,"status":if pauses_job(&error.data) {"paused"} else {"failed"},"error":error.data,"complete":false}),
@@ -707,7 +756,7 @@ fn log_account_sync_outcome(
 }
 
 async fn run_account_sync_inner(
-    client: SharedDiscordClient,
+    source: &DiscordAccountSource,
     cache: JobCache,
     id: String,
     user: String,
@@ -733,7 +782,7 @@ async fn run_account_sync_inner(
             job.progress["target_scope"] = json!(options.scope);
             job.progress["identity_http_attempt_upper_bound"] =
                 json!(options.identity_http_reservation);
-            job.progress["budgets"] = json!({"max_discovery_http_requests":options.max_discovery_http_requests,"max_body_http_requests":options.max_body_http_requests,"max_messages":options.max_messages,"max_duration_seconds":options.max_duration_seconds,"concurrency":1});
+            job.progress["budgets"] = options.budgets();
             store.save_account_job(&job)?;
             Ok((job, options))
         })
@@ -741,11 +790,20 @@ async fn run_account_sync_inner(
     let state = SqliteAccountState {
         cache: cache.clone(),
     };
-    if options.refresh_inventory && !state.cancelled(&id).await? {
+    let refresh = options.refresh_inventory && !state.cancelled(&id).await?;
+    let fresh_since = if refresh {
+        fresh_inventory_cycle(&cache, &user, &options).await?
+    } else {
+        None
+    };
+    let mut refresh_in_progress = false;
+    if refresh && fresh_since.is_none() {
         job.status = "running".into();
         job.updated_at = now_iso();
         state.progress(&job).await?;
-        job.generation = refresh_inventory(&client, &cache, &id, &user, &options).await?;
+        let discovery = discover_inventory(source, &cache, &id, &user, &options).await?;
+        job.generation = discovery.generation;
+        refresh_in_progress = discovery.cycle_in_progress;
     } else {
         let owner = user.clone();
         if let Some(inventory) = cache
@@ -755,11 +813,25 @@ async fn run_account_sync_inner(
             job.generation = inventory.generation;
         }
     }
-    let source = DiscordAccountSource { client };
-    let mut report = run_round(&state, &source, job, &options).await?;
-    let owner = user.clone();
+    let refresh_skipped = fresh_since.map(|cycle| {
+        let report = cycle.report();
+        tracing::info!(
+            job_id = id.as_str(),
+            last_refreshed_at = cycle.since.as_str(),
+            reason = report["reason"].as_str(),
+            listing_retry_at = report["listing_retry_at"].as_str(),
+            "account inventory refresh skipped"
+        );
+        report
+    });
+    let mut report = run_round(&state, source, job, &options).await?;
+    report["inventory_refresh_skipped"] = json!(refresh_skipped);
+    // Normal progress of a cycle split across rounds, not a reason to raise budgets.
+    report["inventory_refresh_in_progress"] = json!(refresh_in_progress);
+    report["budgets"] = options.budgets();
+    let (owner, stale_after) = (user.clone(), options.traffic.inventory_refresh_interval);
     report["coverage"] = cache
-        .read(move |store| account_coverage(store, &owner))
+        .read(move |store| account_coverage(store, &owner, stale_after))
         .await?;
     let saved_report = report.clone();
     cache
@@ -869,6 +941,11 @@ async fn run_round(
                 let newest_page = matches!(cursor, PageCursor::Newest);
                 let backfill = newest_page || target.next_direction == "backfill";
                 let exhausted = messages.len() < limit as usize;
+                let reached_newest = match cursor {
+                    PageCursor::Newest => true,
+                    PageCursor::After(_) => exhausted,
+                    PageCursor::Before(_) => false,
+                };
                 let history_pending = newest_page
                     || matches!(target.history_status.as_str(), "unfetched" | "partial");
                 let page_interval = oldest
@@ -936,6 +1013,9 @@ async fn run_round(
                         "incremental"
                     }
                     .into(),
+                    activity_checked_through: reached_newest
+                        .then(|| target.known_activity_id.clone())
+                        .flatten(),
                 };
                 let count = messages.len();
                 state
@@ -1106,13 +1186,6 @@ impl DiscoveryTask {
             Self::Threads { parent, .. } => format!("thread_parent:{}", parent.id),
         }
     }
-    fn requests(&self) -> u32 {
-        if matches!(self, Self::Threads { .. }) {
-            2
-        } else {
-            1
-        }
-    }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiscoveryCheckpoint {
@@ -1121,8 +1194,177 @@ struct DiscoveryCheckpoint {
     failures: Vec<Value>,
     #[serde(default)]
     blocked: Vec<String>,
+    /// When this cycle started; `None` for a cycle saved before it was recorded.
+    #[serde(default)]
+    started_at: Option<String>,
+    /// Guild or DM listings of this cycle that failed for good, waiting to be retried alone.
+    #[serde(default)]
+    listing_retry: Option<ListingRetry>,
 }
+
+/// Failed guild or DM listings, retried alone once the policy's listing retry
+/// interval has passed since the last failure.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ListingRetry {
+    tasks: Vec<DiscoveryTask>,
+    failed_at: String,
+}
+
+impl ListingRetry {
+    fn is_due(&self, policy: &TrafficPolicy, now: chrono::DateTime<Utc>) -> bool {
+        !TrafficPolicy::is_within(&self.failed_at, now, policy.listing_retry_interval())
+    }
+
+    fn due_at(&self, policy: &TrafficPolicy) -> Option<String> {
+        let failed_at = chrono::DateTime::parse_from_rfc3339(&self.failed_at).ok()?;
+        let wait = chrono::Duration::from_std(policy.listing_retry_interval()).ok()?;
+        Some((failed_at + wait).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+
+    fn operations(&self) -> Vec<String> {
+        self.tasks.iter().map(DiscoveryTask::resource_key).collect()
+    }
+}
+
+/// A recent discovery cycle that lets a refresh be skipped.
+struct FreshCycle {
+    /// When the cycle started, or completed for a cycle that did not record its start.
+    since: String,
+    /// How long the cycle skips refreshes.
+    interval: std::time::Duration,
+    /// When the cycle's failed listings are retried, and which, if any wait.
+    listing_retry: Option<(Option<String>, Vec<String>)>,
+}
+
+impl FreshCycle {
+    /// The report's `inventory_refresh_skipped` object.
+    fn report(&self) -> Value {
+        let mut report = json!({
+            "reason": "refreshed_within_interval",
+            "last_refreshed_at": self.since,
+            "refresh_interval_seconds": self.interval.as_secs(),
+        });
+        if let Some((at, operations)) = &self.listing_retry {
+            report["reason"] = json!("listing_retry_pending");
+            report["listing_retry_at"] = json!(at);
+            report["listing_retry_operations"] = json!(operations);
+        }
+        report
+    }
+}
+
+/// What a job does with the retained discovery cycle of its scope.
+enum CycleStep {
+    /// Skip discovery: the cycle completed within the interval and no listing retry is due.
+    Skip(FreshCycle),
+    /// Run the unfinished cycle's pending tasks.
+    Continue,
+    /// Run only the cycle's failed listings, whose retry is due.
+    RetryListings,
+    /// Start a new cycle.
+    Restart,
+}
+
 impl DiscoveryCheckpoint {
+    /// What to do with this cycle under `policy` at `now`.
+    ///
+    /// Freshness counts from the cycle's start, so a cycle that took several
+    /// rounds is no fresher than its first listing. A completed cycle within
+    /// the interval is skipped, except that its failed listings are retried
+    /// alone once due. A cycle starts over:
+    ///
+    /// * once completed and no longer fresh;
+    /// * when unfinished and started an interval ago or longer, or its start is
+    ///   unknown: finishing it would stamp a fresh completion on listings that old;
+    /// * when still crawling thread search after the crawl was turned off:
+    ///   finishing it without its thread pages would claim a fresh inventory
+    ///   its earlier listings do not give.
+    fn step(&self, policy: &TrafficPolicy, now: chrono::DateTime<Utc>) -> CycleStep {
+        let crawl_turned_off = policy.thread_discovery == ThreadDiscovery::Off
+            && self
+                .pending
+                .iter()
+                .any(|task| matches!(task, DiscoveryTask::Threads { .. }));
+        if crawl_turned_off {
+            return CycleStep::Restart;
+        }
+        let since = self.started_at.as_ref().or(self.completed_at.as_ref());
+        match (
+            since,
+            self.completed_at.is_some() && self.pending.is_empty(),
+        ) {
+            (Some(since), _) if !policy.is_fresh(since, now) => CycleStep::Restart,
+            (Some(since), true) => match &self.listing_retry {
+                Some(retry) if retry.is_due(policy, now) => CycleStep::RetryListings,
+                retry => CycleStep::Skip(FreshCycle {
+                    since: since.clone(),
+                    interval: policy.inventory_refresh_interval,
+                    listing_retry: retry
+                        .as_ref()
+                        .map(|retry| (retry.due_at(policy), retry.operations())),
+                }),
+            },
+            (Some(_), false) if self.started_at.is_some() => CycleStep::Continue,
+            _ => CycleStep::Restart,
+        }
+    }
+
+    /// A new cycle keeping this one's failures and blocks. A listing whose
+    /// retry still waits stays deferred to its retry, so a restart never asks
+    /// for it sooner.
+    fn restarted(
+        mut self,
+        scope: &AccountScope,
+        policy: &TrafficPolicy,
+        now: chrono::DateTime<Utc>,
+    ) -> Self {
+        let mut next = Self::initial(scope);
+        next.failures = std::mem::take(&mut self.failures);
+        next.blocked = std::mem::take(&mut self.blocked);
+        if let Some(waiting) = self
+            .listing_retry
+            .filter(|retry| !retry.is_due(policy, now))
+        {
+            let deferred = waiting.operations();
+            let (tasks, pending) = std::mem::take(&mut next.pending)
+                .into_iter()
+                .partition(|task| deferred.contains(&task.resource_key()));
+            next.pending = pending;
+            if !tasks.is_empty() {
+                next.listing_retry = Some(ListingRetry {
+                    tasks: tasks.into(),
+                    failed_at: waiting.failed_at,
+                });
+            }
+        }
+        next
+    }
+
+    /// Queue the failed listings again, reopening the completed cycle.
+    fn reopen_failed_listings(&mut self) {
+        if let Some(retry) = self.listing_retry.take() {
+            self.pending.extend(retry.tasks);
+            self.completed_at = None;
+        }
+    }
+
+    /// Record a listing that failed for good, to be retried alone later.
+    fn defer_listing(&mut self, task: DiscoveryTask) {
+        let failed_at = now_iso();
+        match &mut self.listing_retry {
+            Some(retry) => {
+                retry.tasks.push(task);
+                retry.failed_at = failed_at;
+            }
+            None => {
+                self.listing_retry = Some(ListingRetry {
+                    tasks: vec![task],
+                    failed_at,
+                })
+            }
+        }
+    }
+
     fn initial(scope: &AccountScope) -> Self {
         let mut pending = std::collections::VecDeque::new();
         if let Some(ids) = &scope.channel_ids {
@@ -1152,6 +1394,8 @@ impl DiscoveryCheckpoint {
             completed_at: None,
             failures: vec![],
             blocked: vec![],
+            started_at: Some(now_iso()),
+            listing_retry: None,
         }
     }
 }
@@ -1159,7 +1403,10 @@ impl DiscoveryCheckpoint {
 #[async_trait::async_trait]
 trait InventorySource: Send + Sync {
     async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError>;
+    /// A channel list: the account's DMs or one guild's channels.
     async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError>;
+    /// One channel's metadata, from the cache when it is known there.
+    async fn channel(&self, channel_id: &str) -> Result<Channel, PageError>;
     async fn threads(
         &self,
         parent: &Channel,
@@ -1172,16 +1419,14 @@ impl InventorySource for DiscordAccountSource {
         self.guild_page(after).await
     }
     async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
-        if matches!(request, DiscordRequest::GetChannel { .. }) {
-            let raw = self.client.execute_for_background(&request).await?;
-            serde_json::from_value(raw)
-                .map(|channel| vec![channel])
-                .map_err(|_| {
-                    PageError::Target(json!({"code":"invalid_response","retryable":false}))
-                })
-        } else {
-            fetch_channels(&self.client, request).await
-        }
+        fetch_channels(&self.client, request).await
+    }
+    async fn channel(&self, channel_id: &str) -> Result<Channel, PageError> {
+        Ok(self
+            .channels
+            .channel(channel_id, discord_api::RequestPriority::Background)
+            .await?
+            .channel)
     }
     async fn threads(
         &self,
@@ -1190,7 +1435,7 @@ impl InventorySource for DiscordAccountSource {
     ) -> Result<crate::thread_listing::ThreadPage, PageError> {
         let query = ThreadQuery::discovery(&parent.id, parent.guild_id.as_deref(), cursor)?;
         Ok(DiscordThreadListing::background(Arc::clone(&self.client))
-            .list(&query)
+            .list(&query, parent)
             .await?)
     }
 }
@@ -1209,23 +1454,26 @@ fn discovery_scope_key(scope: &AccountScope) -> String {
     }
     format!("inventory-v1:{value}")
 }
-async fn refresh_inventory(
-    client: &SharedDiscordClient,
+/// The discovery cycle of this job's scope, if it completed recently enough
+/// for the job to skip discovery.
+async fn fresh_inventory_cycle(
     cache: &JobCache,
-    job: &str,
     user: &str,
     options: &AccountSyncOptions,
-) -> Result<String, AccountSyncError> {
-    discover_inventory(
-        &DiscordAccountSource {
-            client: Arc::clone(client),
-        },
-        cache,
-        job,
-        user,
-        options,
-    )
-    .await
+) -> Result<Option<FreshCycle>, AccountSyncError> {
+    let (owner, key) = (user.to_owned(), discovery_scope_key(&options.scope));
+    let Some(persisted) = cache
+        .read(move |store| store.account_discovery_checkpoint(&owner, &key))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let checkpoint = serde_json::from_value::<DiscoveryCheckpoint>(persisted)
+        .map_err(|_| StoreError::Data("invalid persisted discovery checkpoint".into()))?;
+    Ok(match checkpoint.step(&options.traffic, Utc::now()) {
+        CycleStep::Skip(cycle) => Some(cycle),
+        _ => None,
+    })
 }
 /// Whether a failed discovery task is blocked until explicitly resumed.
 ///
@@ -1249,6 +1497,15 @@ fn inventory_generation(job: &str) -> String {
     format!("inventory:{job}")
 }
 
+/// What one job's discovery did.
+#[derive(Debug)]
+struct DiscoveryRun {
+    /// The inventory generation the job wrote.
+    generation: String,
+    /// Whether the cycle still has tasks for later rounds.
+    cycle_in_progress: bool,
+}
+
 /// Run queued discovery tasks within the job's budgets, persisting the
 /// checkpoint after each task; a failed persist propagates before the next one.
 async fn discover_inventory(
@@ -1257,7 +1514,7 @@ async fn discover_inventory(
     job: &str,
     user: &str,
     options: &AccountSyncOptions,
-) -> Result<String, AccountSyncError> {
+) -> Result<DiscoveryRun, AccountSyncError> {
     let deadline = options.execution_deadline.unwrap_or_else(|| {
         tokio::time::Instant::now()
             + options
@@ -1276,17 +1533,13 @@ async fn discover_inventory(
             .map_err(|_| StoreError::Data("invalid persisted discovery checkpoint".into()))?,
         None => DiscoveryCheckpoint::initial(&options.scope),
     };
-    if checkpoint
-        .completed_at
-        .as_deref()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| Utc::now().signed_duration_since(at) > Duration::minutes(15))
-    {
-        let failures = std::mem::take(&mut checkpoint.failures);
-        let blocked = std::mem::take(&mut checkpoint.blocked);
-        checkpoint = DiscoveryCheckpoint::initial(&options.scope);
-        checkpoint.failures = failures;
-        checkpoint.blocked = blocked;
+    let now = Utc::now();
+    match checkpoint.step(&options.traffic, now) {
+        CycleStep::Restart => {
+            checkpoint = checkpoint.restarted(&options.scope, &options.traffic, now);
+        }
+        CycleStep::RetryListings => checkpoint.reopen_failed_listings(),
+        CycleStep::Continue | CycleStep::Skip(_) => {}
     }
     let generation = inventory_generation(job);
     let (owner, started) = (user.to_owned(), generation.clone());
@@ -1352,20 +1605,23 @@ async fn discover_inventory(
             checkpoint.pending.push_front(task);
             break;
         }
+        // A round that ran tasks before stopping is progress; the cycle continues
+        // next round. Only a round that could not run one task is blocked.
         if tokio::time::Instant::now() >= deadline {
             checkpoint.pending.push_front(task);
-            budget_blocked.push(json!({"code":"execution_time_budget_exhausted","retryable":true}));
+            if tasks == 0 {
+                budget_blocked
+                    .push(json!({"code":"execution_time_budget_exhausted","retryable":true}));
+            }
             break;
         }
-        if !budget.reserve(task.requests()) {
-            budget_blocked.push(json!({"code":"insufficient_discovery_budget","required_http_attempt_upper_bound":task.requests()*discord_api::DiscordClient::max_attempts_per_request(),"configured_http_attempt_cap":options.max_discovery_http_requests,"operation":match &task{DiscoveryTask::Threads{..}=>"threads",_=>"inventory"}}));
-            checkpoint.pending.push_back(task);
-            // Rotation is persisted even when the next operation cannot fit this job.
-            if budget.reserved >= budget.limit {
-                break;
-            } else {
-                continue;
+        // Every task is one request, so once one does not fit, none does.
+        if !budget.reserve(1) {
+            if tasks == 0 {
+                budget_blocked.push(json!({"code":"insufficient_discovery_budget","required_http_attempt_upper_bound":discord_api::DiscordClient::max_attempts_per_request(),"configured_http_attempt_cap":options.max_discovery_http_requests,"operation":match &task{DiscoveryTask::Threads{..}=>"threads",_=>"inventory"}}));
             }
+            checkpoint.pending.push_front(task);
+            break;
         }
         tasks += 1;
         let request = async {
@@ -1425,13 +1681,10 @@ async fn discover_inventory(
                         }
                         channels
                     }),
-                DiscoveryTask::Channel { channel_id } => {
-                    source
-                        .channels(DiscordRequest::GetChannel {
-                            channel_id: channel_id.clone(),
-                        })
-                        .await
-                }
+                DiscoveryTask::Channel { channel_id } => source
+                    .channel(channel_id)
+                    .await
+                    .map(|channel| vec![channel]),
                 DiscoveryTask::Threads { parent, cursor } => {
                     let (owner, parent_id) = (user.to_owned(), parent.id.clone());
                     if cache
@@ -1469,9 +1722,18 @@ async fn discover_inventory(
         };
         match result? {
             Ok(mut channels) => {
+                // The whole DM list, as list_dms answers it, before scope filtering.
+                let dm_list: Option<Vec<DmView>> = matches!(task, DiscoveryTask::Dms).then(|| {
+                    channels
+                        .iter()
+                        .filter(|channel| matches!(channel.kind, 1 | 3))
+                        .map(DmView::from)
+                        .collect()
+                });
                 channels.retain(|channel| options.scope.channel(channel));
                 for channel in &channels {
-                    if options.scope.include_threads
+                    if options.traffic.thread_discovery == ThreadDiscovery::On
+                        && options.scope.include_threads
                         && !matches!(task, DiscoveryTask::Threads { .. })
                         && matches!(channel.kind, 0 | 5 | 15 | 16)
                     {
@@ -1487,7 +1749,11 @@ async fn discover_inventory(
                         for channel in &channels {
                             store.upsert_channel(channel)?;
                         }
-                        store.observe_account_targets(&owner, &observed, &channels, &now_iso())
+                        let at = now_iso();
+                        if let Some(dms) = &dm_list {
+                            store.save_dm_list_snapshot(&owner, dms, &at)?;
+                        }
+                        store.observe_account_targets(&owner, &observed, &channels, &at)
                     })
                     .await?;
             }
@@ -1524,10 +1790,18 @@ async fn discover_inventory(
                     _ => (None, None, None),
                 };
                 checkpoint.failures.push(json!({"source":"discovery","guild_id":guild_id,"channel_id":channel_id,"parent_id":parent_id,"resource":resource_key,"task":task,"error":error}));
-                if discovery_requires_explicit_resume(&error) {
+                let retried = if discovery_requires_explicit_resume(&error) {
                     checkpoint.blocked.push(resource_key);
+                    false
                 } else if error["retryable"].as_bool() == Some(true) {
-                    checkpoint.pending.push_back(task);
+                    checkpoint.pending.push_back(task.clone());
+                    true
+                } else {
+                    false
+                };
+                if !retried && matches!(task, DiscoveryTask::GuildPage { .. } | DiscoveryTask::Dms)
+                {
+                    checkpoint.defer_listing(task);
                 }
             }
         }
@@ -1542,7 +1816,7 @@ async fn discover_inventory(
     if checkpoint.pending.is_empty() && checkpoint.completed_at.is_none() {
         checkpoint.completed_at = Some(now_iso());
     }
-    let mut discovery = json!({"scope":"account","complete":false,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]});
+    let mut discovery = json!({"scope":"account","complete":false,"target_scope":options.scope,"discovery_http_attempt_upper_bound":budget.reserved,"budget_accounting":"conservative_maximum_client_retry_reservation","discovery_cycle_completed_at":checkpoint.completed_at,"pending_discovery_operations":checkpoint.pending.len(),"discovery_checkpoint_scope":key,"failures":checkpoint.failures,"budget_blocked":budget_blocked,"inventory_refresh_in_progress":!checkpoint.pending.is_empty(),"reasons":["inventory_discovery_not_proven_exhaustive","thread_search_index_not_exhaustive","history_permissions_not_verified"]});
     let (owner, job_id, finished, saved) = (
         user.to_owned(),
         job.to_owned(),
@@ -1569,7 +1843,10 @@ async fn discover_inventory(
         cycle_complete = checkpoint.completed_at.is_some(),
         "account discovery finished"
     );
-    Ok(generation)
+    Ok(DiscoveryRun {
+        generation,
+        cycle_in_progress: !checkpoint.pending.is_empty(),
+    })
 }
 
 fn failure_summary(failure: &Value) -> Value {
@@ -1603,7 +1880,7 @@ fn inventory_summary(inventory: &AccountInventory) -> Value {
         .filter_map(Value::as_str)
         .map(|s| s.chars().take(256).collect::<String>())
         .collect();
-    json!({"generation":inventory.generation,"account_user_id":inventory.account_user_id,"started_at":inventory.started_at,"refreshed_at":inventory.refreshed_at,"status":inventory.status,"discovery":{"interruption":discovery["interruption"].as_str(),"interrupted_at":discovery["interrupted_at"].as_str(),"source":discovery["source"].as_str(),"partial":discovery["partial"].as_bool(),"inventory_errors":displayed_inventory_errors,"inventory_errors_total":inventory_errors.len(),"inventory_errors_omitted":inventory_errors.len().saturating_sub(20),"complete":false,"cancelled":discovery["cancelled"].as_bool(),"guilds_observed":discovery["guilds_observed"].as_u64(),"guild_inventory_exhausted":discovery["guild_inventory_exhausted"].as_bool(),"failures_total":failures.len(),"failures":displayed,"failures_omitted":failures.len().saturating_sub(20),"pending_discovery_operations":discovery["pending_discovery_operations"].as_u64(),"discovery_cycle_completed_at":discovery["discovery_cycle_completed_at"],"blocked_discovery_resource_count":discovery["blocked_discovery_resources"].as_array().map(Vec::len),"budget_blocked":discovery["budget_blocked"].as_array().map(|entries|entries.iter().take(20).cloned().collect::<Vec<_>>()),"thread_resume_cursor_count":discovery["thread_resume_cursors"].as_object().map(|map|map.len()),"reasons":reasons}})
+    json!({"generation":inventory.generation,"account_user_id":inventory.account_user_id,"started_at":inventory.started_at,"refreshed_at":inventory.refreshed_at,"status":inventory.status,"discovery":{"interruption":discovery["interruption"].as_str(),"interrupted_at":discovery["interrupted_at"].as_str(),"source":discovery["source"].as_str(),"partial":discovery["partial"].as_bool(),"inventory_errors":displayed_inventory_errors,"inventory_errors_total":inventory_errors.len(),"inventory_errors_omitted":inventory_errors.len().saturating_sub(20),"complete":false,"cancelled":discovery["cancelled"].as_bool(),"guilds_observed":discovery["guilds_observed"].as_u64(),"guild_inventory_exhausted":discovery["guild_inventory_exhausted"].as_bool(),"failures_total":failures.len(),"failures":displayed,"failures_omitted":failures.len().saturating_sub(20),"pending_discovery_operations":discovery["pending_discovery_operations"].as_u64(),"discovery_cycle_completed_at":discovery["discovery_cycle_completed_at"],"blocked_discovery_resource_count":discovery["blocked_discovery_resources"].as_array().map(Vec::len),"budget_blocked":discovery["budget_blocked"].as_array().map(|entries|entries.iter().take(20).cloned().collect::<Vec<_>>()),"inventory_refresh_in_progress":discovery["inventory_refresh_in_progress"].as_bool(),"thread_resume_cursor_count":discovery["thread_resume_cursors"].as_object().map(|map|map.len()),"reasons":reasons}})
 }
 
 fn coverage_summary(
@@ -1612,6 +1889,7 @@ fn coverage_summary(
     guild: Option<&str>,
     channel: Option<&str>,
     as_of: &str,
+    stale_after: std::time::Duration,
 ) -> Result<Value, StoreError> {
     let counts = store.account_target_counts(user, guild, channel, as_of)?;
     let (gap_observations, unresolved_gaps) = store.account_gap_counts(user, guild, channel)?;
@@ -1622,8 +1900,7 @@ fn coverage_summary(
         .and_then(|entry| entry.refreshed_at.clone());
     let stale = inventory_at
         .as_deref()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .is_none_or(|at| Utc::now().signed_duration_since(at) > Duration::minutes(15));
+        .is_none_or(|at| !TrafficPolicy::is_within(at, Utc::now(), stale_after));
     let scope = if channel.is_some() {
         "channel"
     } else if guild.is_some() {
@@ -1636,9 +1913,14 @@ fn coverage_summary(
     )
 }
 
-/// Return bounded account summary counts without expanding retained targets.
-pub(crate) fn account_coverage(store: &Store, user: &str) -> Result<Value, StoreError> {
-    coverage_summary(store, user, None, None, &now_iso())
+/// Return bounded account summary counts without expanding retained targets;
+/// inventory older than `stale_after` is reported stale.
+pub(crate) fn account_coverage(
+    store: &Store,
+    user: &str,
+    stale_after: std::time::Duration,
+) -> Result<Value, StoreError> {
+    coverage_summary(store, user, None, None, &now_iso(), stale_after)
 }
 
 /// Return summary counts for the requested guild and channel intersection.
@@ -1647,8 +1929,9 @@ pub(crate) fn account_coverage_scoped(
     user: &str,
     guild: Option<&str>,
     channel: Option<&str>,
+    stale_after: std::time::Duration,
 ) -> Result<Value, StoreError> {
-    coverage_summary(store, user, guild, channel, &now_iso())
+    coverage_summary(store, user, guild, channel, &now_iso(), stale_after)
 }
 
 /// Return scoped retrieval details with a bounded keyset continuation.
@@ -1659,9 +1942,10 @@ pub(crate) fn account_coverage_page(
     channel: Option<&str>,
     after: Option<&str>,
     limit: u32,
+    stale_after: std::time::Duration,
 ) -> Result<Value, StoreError> {
     let limit = limit.clamp(1, 100);
-    let mut report = coverage_summary(store, user, guild, channel, &now_iso())?;
+    let mut report = coverage_summary(store, user, guild, channel, &now_iso(), stale_after)?;
     let generation = report["inventory"]["generation"].as_str();
     let mut page = store.account_target_page(user, guild, channel, after, limit)?;
     let has_more = page.len() > limit as usize;
@@ -1701,6 +1985,26 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Mutex,
     };
+
+    const DAY: std::time::Duration = TrafficPolicy::DEFAULT_INVENTORY_REFRESH_INTERVAL;
+
+    /// `run_account_sync` with a channel directory over `store`.
+    fn run_sync(
+        client: discord_api::DiscordClient,
+        store: &Arc<Store>,
+        cache: JobCache,
+        job: AccountJobHandle,
+        user: String,
+        options: AccountSyncOptions,
+    ) -> impl std::future::Future<Output = Result<Value, AccountSyncError>> {
+        let client: SharedDiscordClient = Arc::new(client);
+        let channels = Arc::new(ChannelDirectory::new(
+            Arc::clone(&client),
+            Arc::clone(store),
+            DAY,
+        ));
+        run_account_sync(client, channels, cache, job, user, options)
+    }
 
     struct Source {
         messages: Vec<Message>,
@@ -1779,6 +2083,7 @@ mod tests {
                 history_status: "unfetched".into(),
                 next_direction: "backfill".into(),
                 last_error: None,
+                known_activity_id: None,
             },
             saved: Mutex::new(vec![]),
             cancelled: AtomicBool::new(cancelled),
@@ -1835,6 +2140,98 @@ mod tests {
             }])
         }
     }
+    /// Answers each channel's page from a fixed map; unknown channels are empty.
+    struct PagesByChannel(std::collections::HashMap<&'static str, Vec<&'static str>>);
+    #[async_trait::async_trait]
+    impl AccountSource for PagesByChannel {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            let ids = self.0.get(target.channel_id.as_str()).cloned();
+            Ok(ids
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| Message {
+                    id: id.into(),
+                    channel_id: target.channel_id.clone(),
+                    guild_id: Some("10".into()),
+                    ..Default::default()
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_page_that_reached_the_newest_message_settles_known_activity() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        // Every channel knows activity its pages will not find.
+        let channels: Vec<_> = [("1", "900"), ("2", "700"), ("3", "800"), ("4", "950")]
+            .into_iter()
+            .map(|(id, last)| Channel {
+                id: id.into(),
+                guild_id: Some("10".into()),
+                kind: 0,
+                last_message_id: Some(last.into()),
+                ..Default::default()
+            })
+            .collect();
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01T00:00:00Z")
+            .unwrap();
+        let held = |direction: &str| TargetCheckpoint {
+            backfill_before: Some("300".into()),
+            increment_after: Some("500".into()),
+            checked_at: "2026-01-01T00:00:00Z".into(),
+            next_check_at: None,
+            history_status: "partial".into(),
+            next_direction: direction.into(),
+            page_interval: None,
+            activity_checked_through: None,
+        };
+        // 1: an empty incremental page. 2: a full incremental page. 3: never
+        // read, its newest page. 4: an empty backfill page.
+        store
+            .advance_account_target("9", "1", &held("incremental"))
+            .unwrap();
+        store
+            .advance_account_target("9", "2", &held("incremental"))
+            .unwrap();
+        store
+            .advance_account_target("9", "4", &held("backfill"))
+            .unwrap();
+        let source = PagesByChannel(
+            [("2", vec!["600"]), ("3", vec!["500"])]
+                .into_iter()
+                .collect(),
+        );
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let options = AccountSyncOptions {
+            max_targets: 4,
+            page_size: 1,
+            refresh_inventory: false,
+            ..Default::default()
+        };
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let report = run_round(&state, &source, job, &options).await.unwrap();
+        assert_eq!(report["synced"], 4, "{report}");
+        let checked = store
+            .account_discovery_checkpoint("9", "activity-checked-v1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            checked["checked"],
+            json!({"1": "900", "3": "800"}),
+            "a full incremental page and a backfill page did not reach the newest message"
+        );
+    }
+
     #[tokio::test]
     async fn fair_round_finds_quiet_old_mention_and_rechecks_initial_empty_target() {
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -1889,6 +2286,7 @@ mod tests {
                 &[],
                 &TargetCheckpoint {
                     page_interval: None,
+                    activity_checked_through: None,
                     backfill_before: None,
                     increment_after: None,
                     checked_at: empty.last_checked_at.unwrap(),
@@ -2287,8 +2685,9 @@ mod tests {
         store
             .begin_account_inventory("9", "g", "2026-01-01")
             .unwrap();
+        // 10 leads the priority lane with the newest known activity.
         let channels: Vec<_> = [
-            ("10", None, Some("900")),
+            ("10", Some("40"), Some("900")),
             ("20", Some("41"), None),
             ("30", Some("41"), None),
         ]
@@ -2433,7 +2832,7 @@ mod tests {
         store
             .record_channel_sync("1", None, None, &now_iso())
             .unwrap();
-        let report = account_coverage_page(&store, "me", None, None, None, 10).unwrap();
+        let report = account_coverage_page(&store, "me", None, None, None, 10, DAY).unwrap();
         assert_eq!(report["synced"], 0);
         assert_eq!(report["targets"][0]["body_synced"], false);
         assert!(report["targets"][0]["last_body_success_at"].is_null());
@@ -2445,6 +2844,7 @@ mod tests {
                 &[],
                 &TargetCheckpoint {
                     page_interval: None,
+                    activity_checked_through: None,
                     backfill_before: None,
                     increment_after: None,
                     checked_at: at.clone(),
@@ -2454,7 +2854,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let report = account_coverage_page(&store, "me", None, None, None, 10).unwrap();
+        let report = account_coverage_page(&store, "me", None, None, None, 10, DAY).unwrap();
         assert_eq!(report["synced"], 1);
         assert_eq!(report["targets"][0]["body_synced"], true);
         assert_eq!(report["targets"][0]["last_body_success_at"], at);
@@ -2904,6 +3304,7 @@ mod tests {
                 &[],
                 &TargetCheckpoint {
                     page_interval: None,
+                    activity_checked_through: None,
                     backfill_before: None,
                     increment_after: None,
                     checked_at: empty.last_checked_at.unwrap(),
@@ -3163,6 +3564,16 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl InventorySource for DiscoveryFixture {
+        async fn channel(&self, channel_id: &str) -> Result<Channel, PageError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("channel:{channel_id}"));
+            Ok(Channel {
+                id: channel_id.into(),
+                ..Default::default()
+            })
+        }
         async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
             self.calls.lock().unwrap().push(format!("guilds:{after:?}"));
             Ok(if after.is_none() {
@@ -3305,6 +3716,16 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl InventorySource for RecoveringInventory {
+            async fn channel(&self, channel_id: &str) -> Result<Channel, PageError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("channel:{channel_id}"));
+                Ok(Channel {
+                    id: channel_id.into(),
+                    ..Default::default()
+                })
+            }
             async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
                 panic!("scoped")
             }
@@ -3348,6 +3769,7 @@ mod tests {
             .account_discovery_checkpoint("9", &key)
             .unwrap()
             .unwrap();
+        saved["started_at"] = json!("2000-01-01T00:00:00Z");
         saved["completed_at"] = json!("2000-01-01T00:00:00Z");
         store
             .save_account_discovery_checkpoint("9", &key, &saved, &now_iso())
@@ -3382,12 +3804,19 @@ mod tests {
         assert_eq!(source.calls.lock().unwrap().len(), 4);
     }
 
+    #[derive(Default)]
     struct ThreadDiscoveryFixture {
+        /// Parents whose thread search was read.
         calls: Mutex<Vec<String>>,
+        /// Guilds whose channel list was read.
+        listings: Mutex<Vec<String>>,
         deny: bool,
     }
     #[async_trait::async_trait]
     impl InventorySource for ThreadDiscoveryFixture {
+        async fn channel(&self, _: &str) -> Result<Channel, PageError> {
+            unreachable!("no explicit channel scope")
+        }
         async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
             panic!("scoped")
         }
@@ -3395,6 +3824,7 @@ mod tests {
             let DiscordRequest::GetGuildChannels { guild_id } = request else {
                 panic!("guild")
             };
+            self.listings.lock().unwrap().push(guild_id.clone());
             Ok(vec![Channel {
                 id: format!("{guild_id}0"),
                 guild_id: Some(guild_id),
@@ -3428,17 +3858,334 @@ mod tests {
             })
         }
     }
+    /// Inventory answers by request, recording each as `guilds`, `dms` or
+    /// `guild:{id}`. Every listed guild has no channels.
+    #[derive(Default)]
+    struct ScriptedInventory {
+        guilds: Vec<String>,
+        dms: Vec<Channel>,
+        dm_error: Option<Value>,
+        guild_page_error: Option<Value>,
+        failing_guild: Option<(String, Value)>,
+        requests: Mutex<Vec<String>>,
+    }
+    impl ScriptedInventory {
+        fn with_guilds(count: u32) -> Self {
+            Self {
+                guilds: (1..=count).map(|id| id.to_string()).collect(),
+                ..Default::default()
+            }
+        }
+        fn take_requests(&self) -> Vec<String> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+    #[async_trait::async_trait]
+    impl InventorySource for ScriptedInventory {
+        async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
+            self.requests.lock().unwrap().push("guilds".into());
+            if let Some(error) = &self.guild_page_error {
+                return Err(PageError::Target(error.clone()));
+            }
+            if after.is_some() {
+                return Ok(vec![]);
+            }
+            Ok(self
+                .guilds
+                .iter()
+                .map(|id| serde_json::from_value(json!({"id":id,"name":"g"})).unwrap())
+                .collect())
+        }
+        async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
+            match request {
+                DiscordRequest::ListUserDmChannels => {
+                    self.requests.lock().unwrap().push("dms".into());
+                    match &self.dm_error {
+                        Some(error) => Err(PageError::Target(error.clone())),
+                        None => Ok(self.dms.clone()),
+                    }
+                }
+                DiscordRequest::GetGuildChannels { guild_id } => {
+                    self.requests
+                        .lock()
+                        .unwrap()
+                        .push(format!("guild:{guild_id}"));
+                    match &self.failing_guild {
+                        Some((failing, error)) if *failing == guild_id => {
+                            Err(PageError::Target(error.clone()))
+                        }
+                        _ => Ok(vec![]),
+                    }
+                }
+                other => panic!("unexpected inventory request {other:?}"),
+            }
+        }
+        async fn channel(&self, _: &str) -> Result<Channel, PageError> {
+            unreachable!("no explicit channel scope")
+        }
+        async fn threads(
+            &self,
+            _: &Channel,
+            _: Option<&str>,
+        ) -> Result<crate::thread_listing::ThreadPage, PageError> {
+            unreachable!("thread discovery is off")
+        }
+    }
+
+    /// One discovery run of job `job` for user 9.
+    async fn discover(
+        store: &Arc<Store>,
+        source: &ScriptedInventory,
+        job: &str,
+        options: &AccountSyncOptions,
+    ) {
+        create_account_job(store, job, "9").unwrap();
+        discover_inventory(source, &JobCache::new(Arc::clone(store)), job, "9", options)
+            .await
+            .unwrap();
+    }
+
+    async fn fresh_since(store: &Arc<Store>, options: &AccountSyncOptions) -> Option<String> {
+        fresh_inventory_cycle(&JobCache::new(Arc::clone(store)), "9", options)
+            .await
+            .unwrap()
+            .map(|cycle| cycle.since)
+    }
+
+    /// Move the retained cycle of `options`' scope, and its waiting listing
+    /// retry, `by` into the past.
+    fn age_cycle(store: &Store, options: &AccountSyncOptions, by: Duration) {
+        let key = discovery_scope_key(&options.scope);
+        let mut state = store
+            .account_discovery_checkpoint("9", &key)
+            .unwrap()
+            .unwrap();
+        for field in ["/started_at", "/completed_at", "/listing_retry/failed_at"] {
+            if let Some(at) = state.pointer_mut(field) {
+                if let Some(text) = at.as_str() {
+                    let shifted = chrono::DateTime::parse_from_rfc3339(text).unwrap() - by;
+                    *at = json!(shifted.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                }
+            }
+        }
+        store
+            .save_account_discovery_checkpoint("9", &key, &state, &now_iso())
+            .unwrap();
+    }
+
+    fn retained_cycle(store: &Store, options: &AccountSyncOptions) -> Value {
+        store
+            .account_discovery_checkpoint("9", &discovery_scope_key(&options.scope))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cycle_larger_than_one_round_continues_where_it_stopped() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let source = ScriptedInventory::with_guilds(34);
+        let options = AccountSyncOptions::default();
+
+        discover(&store, &source, "one", &options).await;
+        let first = source.take_requests();
+        assert_eq!(first.len(), 33, "{first:?}");
+        assert_eq!(first[..2], ["guilds", "dms"]);
+        assert_eq!(first[32], "guild:31");
+        let discovery = store.account_inventory("9").unwrap().unwrap().discovery;
+        assert_eq!(
+            discovery["inventory_refresh_in_progress"], true,
+            "{discovery}"
+        );
+        assert_eq!(discovery["budget_blocked"], json!([]), "{discovery}");
+        assert!(discovery["discovery_cycle_completed_at"].is_null());
+        assert!(fresh_since(&store, &options).await.is_none());
+
+        // A process restart between rounds does not start the cycle over.
+        store.interrupt_account_inventories(&now_iso()).unwrap();
+        discover(&store, &source, "two", &options).await;
+        assert_eq!(source.take_requests(), ["guild:32", "guild:33", "guild:34"]);
+        let discovery = store.account_inventory("9").unwrap().unwrap().discovery;
+        assert_eq!(
+            discovery["inventory_refresh_in_progress"], false,
+            "{discovery}"
+        );
+        assert!(discovery["discovery_cycle_completed_at"].is_string());
+        let since = fresh_since(&store, &options).await.unwrap();
+        assert_eq!(
+            Some(since.as_str()),
+            retained_cycle(&store, &options)["started_at"].as_str()
+        );
+
+        // Another scope is another cycle.
+        let mut excluding = options.clone();
+        excluding.scope.exclude_guild_ids = vec!["5".into()];
+        assert!(fresh_since(&store, &excluding).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_guild_listing_alone_is_retried_after_a_short_backoff() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let options = AccountSyncOptions::default();
+        let failing = ScriptedInventory {
+            guild_page_error: Some(json!({"code":"invalid_response","retryable":false})),
+            ..ScriptedInventory::with_guilds(1)
+        };
+        discover(&store, &failing, "failed", &options).await;
+        assert_eq!(failing.take_requests(), ["guilds", "dms"]);
+        assert!(retained_cycle(&store, &options)["completed_at"].is_string());
+        assert!(
+            fresh_since(&store, &options).await.is_some(),
+            "within the backoff"
+        );
+
+        age_cycle(&store, &options, Duration::hours(2));
+        assert!(
+            fresh_since(&store, &options).await.is_none(),
+            "past the backoff"
+        );
+        let healthy = ScriptedInventory::with_guilds(1);
+        discover(&store, &healthy, "retry", &options).await;
+        assert_eq!(
+            healthy.take_requests(),
+            ["guilds", "guild:1"],
+            "the DM listing that succeeded is not asked again"
+        );
+        let cycle = retained_cycle(&store, &options);
+        assert!(cycle["listing_retry"].is_null(), "{cycle}");
+
+        age_cycle(&store, &options, Duration::hours(2));
+        assert!(
+            fresh_since(&store, &options).await.is_some(),
+            "a complete cycle stays fresh for the whole interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_keeps_failing_costs_at_most_one_request_an_hour() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let options = AccountSyncOptions::default();
+        // The first round lists only the guilds, so the DM listing fails half an
+        // hour into the cycle and its retries fall between the daily restarts.
+        let first_round = AccountSyncOptions {
+            max_discovery_http_requests: 3,
+            ..options.clone()
+        };
+        let source = ScriptedInventory {
+            dm_error: Some(json!({"code":"invalid_response","retryable":false})),
+            ..ScriptedInventory::with_guilds(34)
+        };
+        let mut requests = Vec::new();
+        for round in 0..=56_i64 {
+            let minute = round * 30;
+            let round_options = if round == 0 { &first_round } else { &options };
+            if fresh_since(&store, round_options).await.is_none() {
+                discover(&store, &source, &format!("round-{round}"), round_options).await;
+            }
+            requests.extend(
+                source
+                    .take_requests()
+                    .into_iter()
+                    .map(|request| (minute, request)),
+            );
+            age_cycle(&store, &options, Duration::minutes(30));
+        }
+        let at = |name: &str| -> Vec<i64> {
+            requests
+                .iter()
+                .filter(|(_, request)| request == name)
+                .map(|(minute, _)| *minute)
+                .collect()
+        };
+        assert_eq!(at("guilds"), [0, 1440]);
+        let guild_channels = requests
+            .iter()
+            .filter(|(_, request)| request.starts_with("guild:"))
+            .count();
+        assert_eq!(guild_channels, 68, "two cycles of 34 guilds");
+        let dms = at("dms");
+        assert!(dms.len() >= 20, "retried every hour: {dms:?}");
+        assert!(
+            dms.windows(2).all(|pair| pair[1] - pair[0] >= 60),
+            "{dms:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_cycle_older_than_the_interval_starts_over_keeping_its_failures() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let options = AccountSyncOptions::default();
+        let source = ScriptedInventory {
+            failing_guild: Some((
+                "2".into(),
+                json!({"code":"discord_error","http_status":500,"retryable":true}),
+            )),
+            ..ScriptedInventory::with_guilds(3)
+        };
+        discover(&store, &source, "one", &options).await;
+        assert_eq!(
+            source.take_requests(),
+            ["guilds", "dms", "guild:1", "guild:2", "guild:3"]
+        );
+        discover(&store, &source, "two", &options).await;
+        assert_eq!(
+            source.take_requests(),
+            ["guild:2"],
+            "retried, not restarted"
+        );
+        assert!(fresh_since(&store, &options).await.is_none());
+
+        age_cycle(&store, &options, Duration::hours(25));
+        discover(&store, &source, "three", &options).await;
+        let requests = source.take_requests();
+        assert_eq!(requests[..2], ["guilds", "dms"], "{requests:?}");
+        let cycle = retained_cycle(&store, &options);
+        assert!(
+            cycle["failures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|failure| failure["guild_id"] == "2")
+                .count()
+                >= 3,
+            "{cycle}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_discovered_dm_list_answers_list_dms() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let dm: Channel = serde_json::from_value(json!({
+            "id":"70","type":1,"last_message_id":"700",
+            "recipients":[{"id":"5","username":"alice"}]
+        }))
+        .unwrap();
+        let source = ScriptedInventory {
+            dms: vec![dm],
+            ..Default::default()
+        };
+        discover(&store, &source, "one", &AccountSyncOptions::default()).await;
+        let snapshot = store.dm_list_snapshot("9").unwrap().unwrap();
+        assert_eq!(snapshot.dms.len(), 1);
+        assert_eq!(snapshot.dms[0].channel_id, "70");
+    }
+
+    /// Options that let discovery crawl thread search.
+    fn thread_discovery_on(max_discovery_http_requests: u32) -> AccountSyncOptions {
+        AccountSyncOptions {
+            max_discovery_http_requests,
+            traffic: TrafficPolicy {
+                thread_discovery: ThreadDiscovery::On,
+                ..TrafficPolicy::default()
+            },
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn discovery_resumes_later_thread_parent_and_reports_too_small_budget() {
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let source = ThreadDiscoveryFixture {
-            calls: Mutex::new(vec![]),
-            deny: false,
-        };
-        let mut options = AccountSyncOptions {
-            max_discovery_http_requests: 6,
-            ..Default::default()
-        };
+        let source = ThreadDiscoveryFixture::default();
+        let mut options = thread_discovery_on(6);
         options.scope.guild_ids = Some(vec!["10".into(), "20".into()]);
         create_account_job(&store, "one", "9").unwrap();
         discover_inventory(
@@ -3450,7 +4197,7 @@ mod tests {
         )
         .await
         .unwrap();
-        options.max_discovery_http_requests = 3;
+        options.max_discovery_http_requests = 2;
         create_account_job(&store, "small", "9").unwrap();
         discover_inventory(
             &source,
@@ -3465,9 +4212,9 @@ mod tests {
         assert_eq!(
             store.account_inventory("9").unwrap().unwrap().discovery["budget_blocked"][0]
                 ["required_http_attempt_upper_bound"],
-            6
+            3
         );
-        options.max_discovery_http_requests = 6;
+        options.max_discovery_http_requests = 3;
         for job in ["two", "three"] {
             create_account_job(&store, job, "9").unwrap();
             discover_inventory(
@@ -3488,13 +4235,10 @@ mod tests {
     async fn discovery_denial_is_retained_across_new_scope_and_parent_metadata() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let source = ThreadDiscoveryFixture {
-            calls: Mutex::new(vec![]),
             deny: true,
-        };
-        let mut options = AccountSyncOptions {
-            max_discovery_http_requests: 30,
             ..Default::default()
         };
+        let mut options = thread_discovery_on(30);
         options.scope.guild_ids = Some(vec!["10".into()]);
         for job in ["one", "two"] {
             if job == "two" {
@@ -3512,6 +4256,279 @@ mod tests {
             .unwrap();
         }
         assert_eq!(*source.calls.lock().unwrap(), vec!["100", "200"]);
+    }
+
+    #[tokio::test]
+    async fn turning_thread_discovery_off_restarts_a_cycle_with_pending_thread_searches() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let cache = JobCache::new(Arc::clone(&store));
+        let source = ThreadDiscoveryFixture::default();
+        let mut options = thread_discovery_on(6);
+        options.scope.guild_ids = Some(vec!["10".into(), "20".into()]);
+        create_account_job(&store, "on", "9").unwrap();
+        discover_inventory(&source, &cache, "on", "9", &options)
+            .await
+            .unwrap();
+        assert!(
+            fresh_inventory_cycle(&cache, "9", &options)
+                .await
+                .unwrap()
+                .is_none(),
+            "two thread searches are pending"
+        );
+        options.traffic.thread_discovery = ThreadDiscovery::Off;
+        create_account_job(&store, "off", "9").unwrap();
+        discover_inventory(&source, &cache, "off", "9", &options)
+            .await
+            .unwrap();
+        assert!(source.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *source.listings.lock().unwrap(),
+            vec!["10", "20", "10", "20"],
+            "the guild channel lists are read again"
+        );
+        assert!(fresh_inventory_cycle(&cache, "9", &options)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    const GUILDS: &str = r#"[{"id":"10","name":"g"}]"#;
+    const GUILD_CHANNELS: &str = r#"[{"id":"100","guild_id":"10","name":"general","type":0}]"#;
+
+    /// One account round for user 9 against a fake Discord that answers
+    /// `bodies` in order; the report and the paths Discord was asked for.
+    async fn round_against_discord(
+        store: &Arc<Store>,
+        job: &str,
+        bodies: &[&str],
+        options: AccountSyncOptions,
+    ) -> (Value, Vec<String>) {
+        let mock = crate::api::tests::spawn_mock(
+            bodies.iter().map(|body| (200, body.to_string())).collect(),
+        )
+        .await;
+        create_account_job(store, job, "9").unwrap();
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            mock.base.clone(),
+            1,
+        )
+        .unwrap();
+        let report = run_sync(
+            client,
+            store,
+            JobCache::new(Arc::clone(store)),
+            crate::account_jobs::AccountJobs::new().start(job),
+            "9".into(),
+            options,
+        )
+        .await
+        .unwrap();
+        let paths = mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        (report, paths)
+    }
+
+    #[tokio::test]
+    async fn a_default_round_never_searches_threads_or_reads_channel_metadata() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (report, paths) = round_against_discord(
+            &store,
+            "off",
+            &[GUILDS, "[]", GUILD_CHANNELS, "[]"],
+            AccountSyncOptions::default(),
+        )
+        .await;
+        assert!(report["inventory_refresh_skipped"].is_null(), "{report}");
+        assert_eq!(report["inventory_refresh_in_progress"], false, "{report}");
+        assert_eq!(report["budgets"]["max_targets"], 10, "{report}");
+        assert_eq!(paths.len(), 4, "{paths:?}");
+        assert!(paths[0].contains("/users/@me/guilds"), "{paths:?}");
+        assert!(paths[1].ends_with("/users/@me/channels"), "{paths:?}");
+        assert!(paths[2].ends_with("/guilds/10/channels"), "{paths:?}");
+        assert!(paths[3].contains("/channels/100/messages"), "{paths:?}");
+        assert!(paths.iter().all(|path| !path.contains("/threads")));
+        assert!(paths.iter().all(|path| !path.ends_with("/channels/100")));
+    }
+
+    #[tokio::test]
+    async fn a_round_without_inventory_refresh_reads_only_messages() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let channel: Channel =
+            serde_json::from_value(json!({"id":"100","guild_id":"10","type":0})).unwrap();
+        store.upsert_channel(&channel).unwrap();
+        store
+            .observe_account_targets("9", "g", &[channel], "2026-01-01T00:00:00Z")
+            .unwrap();
+        let options = AccountSyncOptions {
+            refresh_inventory: false,
+            ..Default::default()
+        };
+        let (_, paths) = round_against_discord(&store, "quiet", &["[]"], options).await;
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].contains("/channels/100/messages"), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn explicit_channels_without_thread_discovery_never_search_threads() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut options = AccountSyncOptions::default();
+        options.scope.channel_ids = Some(vec!["100".into()]);
+        let (_, paths) = round_against_discord(
+            &store,
+            "explicit",
+            &[r#"{"id":"100","guild_id":"10","type":0}"#, "[]"],
+            options,
+        )
+        .await;
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].ends_with("/channels/100"), "{paths:?}");
+        assert!(paths[1].contains("/channels/100/messages"), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn thread_discovery_on_searches_each_parent_without_reading_its_metadata() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (_, paths) = round_against_discord(
+            &store,
+            "on",
+            &[
+                GUILDS,
+                "[]",
+                GUILD_CHANNELS,
+                r#"{"threads":[],"has_more":false}"#,
+                "[]",
+            ],
+            thread_discovery_on(AccountSyncOptions::DEFAULT_MAX_DISCOVERY_HTTP_REQUESTS),
+        )
+        .await;
+        assert_eq!(paths.len(), 5, "{paths:?}");
+        assert!(
+            paths[3].contains("/channels/100/threads/search"),
+            "{paths:?}"
+        );
+        assert!(paths.iter().all(|path| !path.ends_with("/channels/100")));
+    }
+
+    #[tokio::test]
+    async fn inventory_is_read_at_most_once_per_refresh_interval() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (first, _) = round_against_discord(
+            &store,
+            "first",
+            &[GUILDS, "[]", GUILD_CHANNELS, "[]"],
+            AccountSyncOptions::default(),
+        )
+        .await;
+        assert!(first["inventory_refresh_skipped"].is_null(), "{first}");
+
+        let (second, paths) =
+            round_against_discord(&store, "second", &["[]"], AccountSyncOptions::default()).await;
+        let skipped = &second["inventory_refresh_skipped"];
+        assert_eq!(skipped["reason"], "refreshed_within_interval", "{second}");
+        assert!(skipped["last_refreshed_at"].is_string(), "{second}");
+        assert_eq!(skipped["refresh_interval_seconds"], 86_400, "{second}");
+        assert!(
+            paths.iter().all(|path| path.contains("/messages")),
+            "{paths:?}"
+        );
+
+        let elapsed = AccountSyncOptions {
+            traffic: TrafficPolicy {
+                inventory_refresh_interval: std::time::Duration::ZERO,
+                ..TrafficPolicy::default()
+            },
+            ..Default::default()
+        };
+        let (third, paths) = round_against_discord(
+            &store,
+            "third",
+            &[GUILDS, "[]", GUILD_CHANNELS, "[]"],
+            elapsed,
+        )
+        .await;
+        assert!(third["inventory_refresh_skipped"].is_null(), "{third}");
+        assert!(paths[0].contains("/users/@me/guilds"), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_dm_listing_reports_its_waiting_retry_and_is_retried_alone() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let options = AccountSyncOptions::default();
+        let (first, _) = round_against_discord(
+            &store,
+            "first",
+            &[GUILDS, r#"{"not":"a list"}"#, GUILD_CHANNELS, "[]"],
+            options.clone(),
+        )
+        .await;
+        assert!(first["inventory_refresh_skipped"].is_null(), "{first}");
+
+        let (second, paths) =
+            round_against_discord(&store, "second", &["[]"], options.clone()).await;
+        let skipped = &second["inventory_refresh_skipped"];
+        assert_eq!(skipped["reason"], "listing_retry_pending", "{second}");
+        assert_eq!(skipped["refresh_interval_seconds"], 86_400, "{second}");
+        assert_eq!(
+            skipped["listing_retry_operations"],
+            json!(["dm_inventory"]),
+            "{second}"
+        );
+        let retry_at = skipped["listing_retry_at"].as_str().unwrap();
+        let wait = chrono::DateTime::parse_from_rfc3339(retry_at)
+            .unwrap()
+            .with_timezone(&Utc)
+            - Utc::now();
+        assert!(
+            wait > Duration::minutes(55) && wait <= Duration::hours(1),
+            "{second}"
+        );
+        assert!(
+            paths.iter().all(|path| path.contains("/messages")),
+            "{paths:?}"
+        );
+        let guild_targets = |store: &Store| {
+            store
+                .account_target_page("9", Some("10"), None, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|target| (target.channel_id, target.generation, target.last_seen_at))
+                .collect::<Vec<_>>()
+        };
+        let listed = guild_targets(&store);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+
+        age_cycle(&store, &options, Duration::minutes(61));
+        let (third, paths) =
+            round_against_discord(&store, "third", &["[]", "[]"], options.clone()).await;
+        assert!(third["inventory_refresh_skipped"].is_null(), "{third}");
+        assert!(paths[0].ends_with("/users/@me/channels"), "{paths:?}");
+        assert!(
+            paths[1..].iter().all(|path| path.contains("/messages")),
+            "only the DM listing is retried: {paths:?}"
+        );
+        assert_eq!(guild_targets(&store), listed);
+
+        let (fourth, _) = round_against_discord(&store, "fourth", &["[]"], options).await;
+        assert_eq!(
+            fourth["inventory_refresh_skipped"]["reason"], "refreshed_within_interval",
+            "{fourth}"
+        );
     }
 
     struct GuildPages {
@@ -3676,12 +4693,12 @@ mod tests {
         store
             .finish_account_inventory("g", "2026-01-01T00:00:00Z", &json!({"failures":failures}))
             .unwrap();
-        let summary = account_coverage(&store, "me").unwrap();
+        let summary = account_coverage(&store, "me", DAY).unwrap();
         assert_eq!(summary["targets_total"], 13000);
         assert!(summary.to_string().len() < 65536);
         assert!(summary["targets"].as_array().unwrap().is_empty());
         assert_eq!(summary["inventory"]["discovery"]["failures_total"], 13000);
-        let page = account_coverage_page(&store, "me", Some("42"), None, None, 2).unwrap();
+        let page = account_coverage_page(&store, "me", Some("42"), None, None, 2, DAY).unwrap();
         assert_eq!(page["targets_total"], 13000);
         assert_eq!(page["targets"].as_array().unwrap().len(), 2);
         assert_eq!(page["has_more"], true);
@@ -3693,13 +4710,14 @@ mod tests {
             None,
             page["next_cursor"].as_str(),
             2,
+            DAY,
         )
         .unwrap();
         assert_ne!(
             page["targets"][1]["channel_id"],
             next["targets"][0]["channel_id"]
         );
-        let empty = account_coverage(&store, "unknown").unwrap();
+        let empty = account_coverage(&store, "unknown", DAY).unwrap();
         assert_eq!(empty["inventory_initialized"], false);
         assert_eq!(empty["scope"], "account");
         assert_eq!(empty["targets_total"], 0);
@@ -3730,8 +4748,9 @@ mod tests {
             ..Default::default()
         };
         let logs = LogCapture::start();
-        let error = run_account_sync(
-            Arc::new(client),
+        let error = run_sync(
+            client,
+            &store,
             JobCache::new(Arc::clone(&store)),
             crate::account_jobs::AccountJobs::new().start("slow"),
             "9".into(),
@@ -3748,10 +4767,11 @@ mod tests {
         let started = logs.line("account sync started");
         for field in [
             "job_id=\"slow\"",
-            "max_targets=50",
-            "max_discovery_http_requests=3000",
+            "max_targets=10",
+            "max_discovery_http_requests=100",
             "max_body_http_requests=3000",
             "max_messages=100000",
+            "thread_discovery=\"off\"",
         ] {
             assert!(started.contains(field), "{field}: {started}");
         }
@@ -3824,6 +4844,9 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl InventorySource for RejectingInventory {
+        async fn channel(&self, _: &str) -> Result<Channel, PageError> {
+            unreachable!("no explicit channel scope")
+        }
         async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
             self.calls.lock().unwrap().push(format!("guilds:{after:?}"));
             Ok(vec![Guild {
@@ -3958,6 +4981,9 @@ mod tests {
     struct SupersededInventory;
     #[async_trait::async_trait]
     impl InventorySource for SupersededInventory {
+        async fn channel(&self, _: &str) -> Result<Channel, PageError> {
+            unreachable!("no explicit channel scope")
+        }
         async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
             Ok(vec![Guild {
                 id: "10".into(),
@@ -4058,8 +5084,9 @@ mod tests {
             .unwrap();
         create_account_job(&store, "rejected", "9").unwrap();
         let logs = LogCapture::start();
-        let error = run_account_sync(
-            Arc::new(client),
+        let error = run_sync(
+            client,
+            &store,
             JobCache::new(Arc::clone(&store)),
             crate::account_jobs::AccountJobs::new().start("rejected"),
             "9".into(),
@@ -4107,8 +5134,9 @@ mod tests {
         )
         .unwrap();
         let logs = LogCapture::start();
-        let error = run_account_sync(
-            Arc::new(client),
+        let error = run_sync(
+            client,
+            &store,
             JobCache::new(Arc::clone(&store)),
             crate::account_jobs::AccountJobs::new().start("mismatch"),
             "8".into(),
@@ -4235,8 +5263,9 @@ mod tests {
         )
         .unwrap();
         let started = std::time::Instant::now();
-        let error = run_account_sync(
-            Arc::new(client),
+        let error = run_sync(
+            client,
+            &store,
             short_budgets(&store, std::time::Duration::from_secs(5)),
             crate::account_jobs::AccountJobs::new().start("busy"),
             "9".into(),
@@ -4427,8 +5456,9 @@ mod tests {
             1,
         )
         .unwrap();
-        let report = run_account_sync(
-            Arc::new(client),
+        let report = run_sync(
+            client,
+            &store,
             JobCache::new(Arc::clone(&store)),
             crate::account_jobs::AccountJobs::new().start("edge"),
             "9".into(),
@@ -4495,8 +5525,9 @@ mod tests {
             )
             .unwrap();
             let started = std::time::Instant::now();
-            let worker = tokio::spawn(run_account_sync(
-                Arc::new(client),
+            let worker = tokio::spawn(run_sync(
+                client,
+                &store,
                 cache,
                 jobs.start("held"),
                 "9".into(),

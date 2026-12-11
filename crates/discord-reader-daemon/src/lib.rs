@@ -10,6 +10,7 @@ pub(crate) mod cache_task;
 pub(crate) mod cache_write;
 pub(crate) mod cached_reads;
 pub(crate) mod cancellation;
+pub(crate) mod channel_metadata;
 pub(crate) mod credential;
 pub(crate) mod gateway_observation;
 pub(crate) mod inbox_coverage;
@@ -26,7 +27,9 @@ pub mod rpc;
 pub(crate) mod scoped_sync;
 pub(crate) mod status_query;
 pub(crate) mod thread_listing;
+pub mod traffic_policy;
 
 pub use api::DaemonApi;
 pub use gateway_observation::GatewayObservation;
 pub use rpc::{ReaderApi, RpcError, RpcRequest, RpcResponse};
+pub use traffic_policy::{ThreadDiscovery, TrafficPolicy};
