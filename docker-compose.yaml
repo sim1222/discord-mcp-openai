@@ -29,13 +29,14 @@ services:
       # DISCORD_TOKEN_KIND=user.
       # Automating a user account breaks Discord's Terms of Service under
       # either profile; mimicking the official client does not make it allowed.
-      # DISCORD_CLIENT_PROFILE: browser
+      # Set these in .env; empty values mean "use the default".
+      DISCORD_CLIENT_PROFILE: ${DISCORD_CLIENT_PROFILE:-reader}
       # Browser-only overrides. The defaults were captured 2026-12-11 and go
       # stale; match the locale and time zone to the browser you log in with.
-      # DISCORD_CLIENT_BUILD_NUMBER: "692354"
-      # DISCORD_BROWSER_USER_AGENT: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
-      # DISCORD_CLIENT_LOCALE: en-US
-      # DISCORD_CLIENT_TIMEZONE: Asia/Tokyo
+      DISCORD_CLIENT_BUILD_NUMBER: ${DISCORD_CLIENT_BUILD_NUMBER:-}
+      DISCORD_BROWSER_USER_AGENT: ${DISCORD_BROWSER_USER_AGENT:-}
+      DISCORD_CLIENT_LOCALE: ${DISCORD_CLIENT_LOCALE:-}
+      DISCORD_CLIENT_TIMEZONE: ${DISCORD_CLIENT_TIMEZONE:-}
       DISCORD_READER_SOCKET: /run/discord-reader/reader.sock
       DATABASE_URL: /data/discord.sqlite3
       RUST_LOG: info
