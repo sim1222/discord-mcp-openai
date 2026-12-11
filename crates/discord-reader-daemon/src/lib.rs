@@ -9,6 +9,7 @@ pub(crate) mod cache_task;
 pub(crate) mod cache_write;
 pub(crate) mod cached_reads;
 pub(crate) mod cancellation;
+pub(crate) mod credential;
 pub(crate) mod inbox_coverage;
 pub(crate) mod inbox_scan;
 pub(crate) mod job_cache;

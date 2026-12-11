@@ -420,10 +420,20 @@ pub(crate) async fn run_scoped_sync(
             progress["channels_failed"].as_array().map_or(0, Vec::len),
         )
     };
+    let error = job.jobs.progress(&job_id).unwrap_or_default()["error"].clone();
     let status = job.finish(status);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if status == JobStatus::Failed {
-        tracing::warn!(job_id, elapsed_ms, done, failed, "scoped sync failed");
+        tracing::warn!(
+            job_id,
+            elapsed_ms,
+            done,
+            failed,
+            code = error["code"].as_str(),
+            http_status = error["http_status"].as_u64(),
+            discord_code = error["discord_code"].as_i64(),
+            "scoped sync failed"
+        );
     } else {
         tracing::info!(
             job_id,
@@ -603,7 +613,14 @@ async fn crawl_recent(
                     };
                     match response {
                         Ok(page) => save_recent_page(cache, channel_id, page).await,
-                        Err(api) => Err(json!(api)),
+                        // Every remaining target would fail the same way: stop, blaming no channel.
+                        Err(api) if api.is_credential_rejected() => {
+                            job.update(|progress| {
+                                progress["error"] = crate::credential::discord_failure(&api);
+                            });
+                            return JobStatus::Failed;
+                        }
+                        Err(api) => Err(crate::credential::discord_failure(&api)),
                     }
                 }
             };
@@ -776,6 +793,126 @@ mod tests {
         );
         assert!(jobs.active_job().is_none());
         drop(readers);
+    }
+
+    /// A client whose every request Discord answers `401`, and the number of
+    /// requests that reached it.
+    async fn rejected_client() -> (SharedDiscordClient, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let body = r#"{"message":"401: Unauthorized","code":0}"#;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            1,
+        )
+        .unwrap();
+        (Arc::new(client), requests)
+    }
+
+    #[tokio::test]
+    async fn rejected_credential_stops_the_crawl_without_blaming_channels() {
+        let (client, requests) = rejected_client().await;
+        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+        let jobs = ScopedSyncJobs::new();
+        let job = jobs
+            .admit("sync-1", json!({"channels_failed": []}))
+            .unwrap();
+        let plan = ScopedSyncPlan {
+            scope: SyncScope::All,
+            targets: vec!["1".into(), "2".into(), "3".into()],
+            execution_user: None,
+            max_messages: 100,
+            refetch_before: HashMap::new(),
+        };
+        run_scoped_sync(client, JobCache::new(store), plan, job).await;
+        let progress = jobs.progress("sync-1").unwrap();
+        assert_eq!(progress["status"], "failed");
+        assert_eq!(progress["error"]["code"], "credential_rejected");
+        assert_eq!(progress["error"]["http_status"], 401);
+        assert_eq!(progress["error"]["action"], crate::credential::ACTION);
+        assert_eq!(progress["channels_failed"], json!([]));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(jobs.active_job().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_credential_fails_refetch_with_a_job_error_and_blames_no_channel() {
+        #[derive(Clone, Default)]
+        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // A permanent level-less global dispatcher keeps tracing's cached max level and
+        // callsite interest from being lowered by other tests' short-lived subscribers.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite3");
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        legacy.execute_batch("CREATE TABLE channels (id TEXT PRIMARY KEY, guild_id TEXT, name TEXT, kind INTEGER NOT NULL, parent_id TEXT, topic TEXT); CREATE TABLE messages (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, guild_id TEXT, author_id TEXT, timestamp TEXT NOT NULL, edited_timestamp TEXT, content TEXT NOT NULL); INSERT INTO messages VALUES ('10','200',NULL,'7','2026-10-07T08:30:00Z',NULL,'retained'),('20','300',NULL,'7','2026-10-07T08:30:00Z',NULL,'retained');").unwrap();
+        drop(legacy);
+        let store = Arc::new(discord_store::Store::open(&path).unwrap());
+        let (client, requests) = rejected_client().await;
+        let jobs = ScopedSyncJobs::new();
+        let job = jobs
+            .admit("refetch-1", json!({"channels_failed": []}))
+            .unwrap();
+        let plan = ScopedSyncPlan {
+            scope: SyncScope::Refetch,
+            targets: vec!["200".into(), "300".into()],
+            execution_user: None,
+            max_messages: 10,
+            refetch_before: HashMap::new(),
+        };
+        run_scoped_sync(client, JobCache::new(store), plan, job).await;
+        let progress = jobs.progress("refetch-1").unwrap();
+        assert_eq!(progress["status"], "failed");
+        assert_eq!(progress["channels_failed"], json!([]));
+        assert_eq!(progress["error"]["code"], "credential_rejected");
+        assert_eq!(progress["error"]["action"], crate::credential::ACTION);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let failed = text
+            .lines()
+            .find(|line| line.contains("scoped sync failed"))
+            .unwrap_or_else(|| panic!("no failure line in {text}"));
+        assert!(failed.contains("code=\"credential_rejected\""), "{failed}");
+        assert!(failed.contains("http_status=401"), "{failed}");
+        assert!(!text.contains("SECRET-TOKEN"));
     }
 
     #[test]

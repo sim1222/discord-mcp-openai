@@ -177,8 +177,9 @@ attempt sequence, so same-second jobs cannot starve quiet channels. Historical a
 incremental lanes alternate while backfill is pending; quiet terminal-unknown
 channels have a five-minute check deadline. Cancellation is checked at page
 boundaries including after an in-flight request, and does not trigger a fallback
-route. Confirmed access denials (403, 404, or bot-only operations) block automatic
-target selection. Other failures preserve the lane and set a retry deadline of at
+route. Confirmed access denials (404, bot-only operations, or 403 with Discord
+code 50001, 50013 or 20002) block automatic target selection. A 403 without a
+resource code and a rejected credential (401) never block a target. Other failures preserve the lane and set a retry deadline of at
 least five minutes or the supplied retry-after interval, whichever is longer.
 Retries never advance a cursor without a successful transaction. Nonempty pages
 record confirmed intervals through their request cursor boundary, bridging page
@@ -431,9 +432,17 @@ thread parents share a rotating queue. Completed cycles can refresh after fiftee
 minutes; pending cycles keep their exact operations and cursors across rounds.
 A thread operation needs capacity for the adapter's two logical HTTP calls; if its
 retry reservation cannot fit, it remains pending with an insufficient-budget reason.
-Observed HTTP 401/403, explicit permission or capability denials, and execution
-withholding retain stable resource blocks across scope changes and parent renaming.
-They are not automatically retried by a new round. Other nonretryable failures,
+Resource-scoped denials (HTTP 403 with Discord code 50001 Missing Access, 50013
+Missing Permissions or 20002 bot-only), explicit permission or capability denials
+(`unsupported_scope`, `unsupported_filter`, `unsupported_channel_kind`) and
+execution withholding retain
+stable resource blocks across scope changes and parent renaming. They are not
+automatically retried by a new round. A 403 without one of those codes (for
+example a Cloudflare or anti-abuse refusal) is not a resource denial and is
+retried by a later cycle. HTTP 401 never creates a block: it rejects the whole
+credential (see "Rejected credential" below). The discovery task that met the
+rejection is put back at the head of the pending queue and the checkpoint records
+no failure or block for it. Other nonretryable failures,
 including invalid response payloads or pagination, remain recorded as failures but
 do not create permanent access prohibitions; a later discovery cycle can retry them. This is a
 bounded discovery cycle, not proof that Discord exposes every private or archived
@@ -629,6 +638,9 @@ error has `retryable:true` and `error_source` `rate_limit`, `transport` or
 `discord` (HTTP 429/5xx), or the local deadline expired
 (`fallback_reason:"live_deadline_exceeded"`). Input errors, 403/404, bot-only,
 withheld or unknown acquisition scope, and cache errors are returned unchanged.
+A rejected credential (`code:"credential_rejected"`) also falls back
+(`fallback_reason:"credential_rejected"`), and the fallback carries the same
+`action` as the error, because no later live call can succeed in this process.
 Before cached rows are served, retained exclusions are re-evaluated from local
 state; when restrictions exist and the account identity has not been resolved in
 this process, the original error is returned instead of cached content.
@@ -723,3 +735,131 @@ missing coverage. Without `error`, null bounds mean no coverage is recorded.
 be read, with `coverage: {ranges:null, gaps:null, has_gaps:null,
 complete:false, error:{code, retryable}}`; its cursor fields come from the live
 page.
+
+## Rejected credential
+
+Discord rejecting the credential is terminal for the daemon process: from then on
+the daemon starts no new Discord request. The credential is rejected by:
+
+- an HTTP 401 from any REST route, including one that follows a 429 retry. The
+  rejection takes effect on the status line, before the body is read, so a slow
+  or unreadable body cannot delay it; or
+- Gateway close code 4004 (authentication failed).
+
+HTTP 403 never rejects the credential, for user and bot tokens alike. Neither does
+any other Gateway close (4000, 4008, 4009 and so on), an invalid session (op 9), a
+reconnect request (op 7), a heartbeat timeout or a refused WebSocket upgrade.
+Those keep their own errors.
+
+Once rejected, no new request starts. That includes requests already waiting on a
+rate limit, 429 retries and new Gateway sessions. A Gateway session that is already
+connecting takes its token right before IDENTIFY, so it does not IDENTIFY with a
+rejected credential either. Requests already on the wire still complete. Nothing
+resets the rejection: replace the token and restart the daemon.
+
+Errors use `error_source:"discord"`, `code:"credential_rejected"` and
+`retryable:false`, plus:
+
+| Field | Meaning |
+|---|---|
+| `http_status` / `discord_code` | The call that tripped the rejection reports its own 401 and Discord code. Calls that were never sent report `null`. |
+| `credential_rejection` | `{at, via}` where `via` is `{kind:"rest", route, http_status, discord_code}` (`route` is the rate-limit bucket key, without IDs; `discord_code` is `null`, because the rejection is recorded before the body is read) or `{kind:"gateway", close_code}` |
+| `action` | `"replace the Discord token and restart discord-reader"` |
+
+### A token replaced while a request was in flight
+
+A REST 401 or a Gateway 4004 answered for a token that a READY has already
+replaced does not judge the current token. A REST request retries with the current
+token. If its final attempt is still answered for a replaced token, it fails with
+`code:"credential_superseded"`: `error_source:"discord"`, `http_status:401`,
+`retryable:true`. Account sync leaves that target due and records no gap or
+failure. Discovery puts the task back at the head of the queue. Cached reads fall
+back to the cache with `fallback_reason:"credential_superseded"`, and scoped sync
+lists it as a retryable channel failure. A 4004 for a replaced token is returned
+as `session_closed` and rejects nothing.
+
+### Gateway errors of `get_read_state`
+
+`get_read_state` maps every Gateway observation failure to its own code with
+`error_source:"gateway"`:
+
+- `session_closed` (with `close_code`). It is retryable, except for close codes
+  4010-4014 (invalid shard, sharding required, invalid API version, invalid or
+  disallowed intents), which a retry cannot fix.
+- `invalid_session`, `reconnect_requested` and `heartbeat_timeout`.
+- `upgrade_rejected` (with `http_status`), retryable only for 429 and 5xx.
+- `timeout`.
+- `observation_failed`: retryable for transport failures, not for invalid
+  payloads.
+- `unsupported` for non-User tokens.
+
+A rejected credential is the Discord error `credential_rejected` described above.
+
+The session runs in its own task. It settles READY and close outcomes before it
+answers, so a caller that stops waiting (a cancelled RPC or a disconnected
+client) loses neither a token rotation nor a 4004 rejection. Until IDENTIFY is
+sent, such a session simply ends; after IDENTIFY it runs to READY, a close or its
+30-second deadline.
+
+### Jobs
+
+Account sync and scoped sync stop at the first rejection, and the job ends
+`failed` with `code:"credential_rejected"`. Nothing is recorded against a target
+or resource:
+
+- no target is failed or blocked;
+- no gap is written;
+- no `last_error_json` changes;
+- no discovery block is recorded.
+
+Recovering the token therefore leaves no false denials behind.
+
+- **Bounded metadata refetch** stops the same way. It keeps its row cursor and
+  reports the rejection as the job's `error`, with `channels_failed` empty.
+- **Attempt counting:** the target whose page met the rejection had its attempt
+  recorded before the request, so its attempt sequence and
+  `body_fetch_attempted_at` advance without a result. It still counts as an
+  attempt for fair ordering.
+- **New jobs:** `start_account_sync` and `start_sync` refuse a rejected
+  credential before creating a job. `dry_run` account planning needs no Discord
+  call and still works.
+
+### Status
+
+`ping` reports `credential` without contacting Discord; the healthcheck result is
+unchanged:
+
+```json
+{"status":"rejected","at":"2026-12-11T00:00:00.000Z",
+ "via":{"kind":"rest","route":"GET /users/@me","http_status":401,"discord_code":null},
+ "rotated":false,"rotated_at":null}
+```
+
+`get_capabilities` still looks up the account identity, and its answer includes
+the same `credential` field.
+
+- If the lookup fails because the credential is rejected, `get_capabilities`
+  still answers. The answer has `authenticated_user_id:null`, and the
+  `credential_rejected` error, with its `action`, in `identity_error`.
+- Any other identity failure (rate limit, transport, Discord 5xx) is returned as
+  an error, as before. The error data carries `credential` beside the
+  structured `error`.
+
+### Token rotation through READY
+
+A Gateway READY can carry a replacement `auth_token`. When it does, and the
+session identified with the token currently in use, the daemon uses the
+replacement for every later REST request and Gateway session in this process.
+`ping` then reports `rotated:true` with `rotated_at`. A READY from a session
+identified with an older token never overwrites a newer one.
+
+- **Logging:** each READY logs `auth_token_present`, `auth_token_rejected` (an
+  `auth_token` that is not a usable token) and `required_action_present`, all as
+  booleans. The replacement token is never logged, serialized or shown in Debug
+  output.
+- **Restarts:** the secret file is not rewritten, so a restart goes back to the
+  superseded token from the file. If `credential_rejected` appears after a
+  restart, update the secret.
+- **Limitation:** a REST 401 for the old token can land before the session
+  processes READY. It rejects the credential terminally, and the replacement is
+  then refused.

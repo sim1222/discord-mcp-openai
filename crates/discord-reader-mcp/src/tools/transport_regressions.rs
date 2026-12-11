@@ -204,3 +204,123 @@ async fn account_tools_handle_large_inventory_optional_arguments_and_errors_in_o
     server.abort();
     daemon.abort();
 }
+
+#[tokio::test]
+async fn credential_rejection_and_its_action_reach_the_mcp_client_verbatim() {
+    const ACTION: &str = "replace the Discord token and restart discord-reader";
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let line = BufReader::new(read)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let rejection = json!({"at":"2026-12-11T00:00:00.000Z","via":{"kind":"rest","route":"GET /users/@me","http_status":401,"discord_code":null}});
+                let error = match request["method"].as_str().unwrap() {
+                    "get_capabilities" => {
+                        let response = json!({"id":request["id"],"error":{"code":-32000,"message":"discord","data":{"error":{"error_source":"discord","code":"discord_error","http_status":503,"retryable":true,"operation":"get_capabilities","message":"Discord request failed (HTTP 503, code unknown)"},"credential":{"status":"ok","at":null,"via":null,"rotated":true,"rotated_at":"2026-12-11T00:00:00.000Z"}}}});
+                        let mut payload = response.to_string();
+                        payload.push('\n');
+                        write.write_all(payload.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    "get_me" => {
+                        json!({"error_source":"discord","code":"credential_rejected","http_status":401,"discord_code":0,"retryable":false,"operation":"GET /users/@me","credential_rejection":rejection,"action":ACTION,"message":"Discord rejected the credential (HTTP 401)"})
+                    }
+                    "start_sync" => {
+                        json!({"error_source":"discord","code":"credential_rejected","http_status":null,"discord_code":null,"retryable":false,"operation":"start_sync","credential_rejection":rejection,"action":ACTION,"message":"request not sent: Discord rejected the credential earlier"})
+                    }
+                    _ => panic!("unexpected synthetic RPC method"),
+                };
+                let response = json!({"id":request["id"],"error":{"code":-32000,"message":"discord","data":{"error":error,"context":null}}});
+                let mut payload = response.to_string();
+                payload.push('\n');
+                write.write_all(payload.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let (sender, incoming) = mpsc::unbounded::<rmcp::model::ClientJsonRpcMessage>();
+    let (outgoing, mut receiver) = mpsc::unbounded::<rmcp::model::ServerJsonRpcMessage>();
+    let tools = DiscordReaderTools::new(Arc::new(RpcClient::new(socket)));
+    let server = tokio::spawn(async move {
+        rmcp::serve_server(tools, (outgoing, incoming))
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap()
+    });
+    sender.unbounded_send(serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"credential-regression","version":"1"}}})).unwrap()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), receiver.next())
+        .await
+        .unwrap()
+        .unwrap();
+    sender
+        .unbounded_send(
+            serde_json::from_value(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .unwrap(),
+        )
+        .unwrap();
+
+    for (id, name, arguments, http_status) in [
+        (2, "get_me", json!({}), json!(401)),
+        (3, "start_sync", json!({"scope":"all"}), Value::Null),
+    ] {
+        sender
+            .unbounded_send(
+                serde_json::from_value(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let response = serde_json::to_value(response).unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let result: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(response["result"]["structuredContent"], result);
+        let error = &result["error"];
+        assert_eq!(error["code"], "credential_rejected", "{name}");
+        assert_eq!(error["error_source"], "discord");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["action"], ACTION, "{name}");
+        assert_eq!(error["http_status"], http_status, "{name}");
+        assert_eq!(error["credential_rejection"]["via"]["http_status"], 401);
+        assert_eq!(error["operation"], name);
+        assert_eq!(error["layer"], "discord_api");
+        assert_eq!(result["error_code"], "credential_rejected");
+        assert_eq!(result["rpc_code"], -32000);
+    }
+
+    sender
+        .unbounded_send(
+            serde_json::from_value(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_capabilities","arguments":{}}}))
+                .unwrap(),
+        )
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let response = serde_json::to_value(response).unwrap();
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let result = &response["result"]["structuredContent"];
+    assert_eq!(result["error"]["code"], "discord_error");
+    assert_eq!(result["error"]["retryable"], true);
+    assert_eq!(result["credential"]["status"], "ok", "{result}");
+    assert_eq!(result["credential"]["rotated"], true);
+    drop(sender);
+    server.abort();
+    daemon.abort();
+}

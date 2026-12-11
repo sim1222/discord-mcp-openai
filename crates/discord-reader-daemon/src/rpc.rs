@@ -94,6 +94,17 @@ impl RpcError {
         .with_operation(operation)
     }
 
+    /// Attach `value` under `key` beside the structured `error`, deriving
+    /// that error from the code and message first when it is missing.
+    pub(crate) fn with_detail(self, operation: &str, key: &str, value: Value) -> Self {
+        let mut error = self.with_operation(operation);
+        if let Some(data) = error.data.as_mut() {
+            data[key] = value;
+            error.message = data.to_string();
+        }
+        error
+    }
+
     fn with_operation(mut self, operation: &str) -> Self {
         if !self
             .data

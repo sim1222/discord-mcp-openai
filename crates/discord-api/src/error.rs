@@ -16,6 +16,22 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::client::DiscordError;
+use crate::credential::CredentialRejection;
+
+/// Discord JSON codes that deny one resource rather than the whole account:
+/// 50001 Missing Access, 50013 Missing Permissions, 20002 bot-only endpoint.
+const RESOURCE_DENIAL_CODES: [i64; 3] = [50001, 50013, 20002];
+
+/// Whether a serialized [`ApiError`] is Discord denying access to one
+/// resource (a Discord error with code 50001, 50013 or 20002), which is
+/// worth remembering instead of asking again. A `403` without such a code
+/// (for example from a proxy) proves nothing about the resource.
+pub fn denies_resource(error: &serde_json::Value) -> bool {
+    error["error_source"] == "discord"
+        && error["discord_code"]
+            .as_i64()
+            .is_some_and(|code| RESOURCE_DENIAL_CODES.contains(&code))
+}
 
 /// Origin of a failure: whose layer produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,10 +53,13 @@ pub struct ApiError {
     /// Which layer failed.
     pub error_source: ErrorSource,
     /// Stable coarse code: `discord_error`, `not_found`, `forbidden`,
-    /// `bot_only`, `rate_limited`, `transport`, `invalid_request`,
-    /// `invalid_response`, `deadline_exceeded`, `write_forbidden`.
+    /// `bot_only`, `credential_rejected`, `credential_superseded`,
+    /// `rate_limited`, `transport`,
+    /// `invalid_request`, `invalid_response`, `deadline_exceeded`,
+    /// `write_forbidden`.
     pub code: &'static str,
-    /// HTTP status when Discord answered, `null` for transport/client errors.
+    /// HTTP status when Discord answered this request, `null` for
+    /// transport/client errors and for requests that were never sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     /// Discord error `code` from the response body (e.g. 50001, 20002).
@@ -61,11 +80,44 @@ pub struct ApiError {
     /// `GET /channels/{channel.id}/messages`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// For `credential_rejected`: the first rejection, which made the
+    /// credential terminal. Present even when this request was never sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_rejection: Option<CredentialRejection>,
     /// Human-readable detail (never contains the credential).
     pub message: String,
 }
 
 impl ApiError {
+    /// A request refused before sending because Discord rejected the
+    /// credential earlier; it claims no HTTP status of its own.
+    pub fn credential_rejected(rejection: CredentialRejection, operation: Option<String>) -> Self {
+        Self {
+            error_source: ErrorSource::Discord,
+            code: "credential_rejected",
+            http_status: None,
+            discord_code: None,
+            discord_message: None,
+            details: None,
+            retryable: false,
+            retry_after_ms: None,
+            operation,
+            credential_rejection: Some(rejection),
+            message: "request not sent: Discord rejected the credential earlier".into(),
+        }
+    }
+
+    /// Whether this failure means Discord rejected the credential.
+    pub fn is_credential_rejected(&self) -> bool {
+        self.credential_rejection.is_some()
+    }
+
+    /// Whether Discord refused a token that had already been replaced: the
+    /// failure is about neither the resource nor the current credential.
+    pub fn is_credential_superseded(&self) -> bool {
+        self.code == "credential_superseded"
+    }
+
     /// Classify a [`DiscordError`] that occurred for `operation`.
     pub fn from_discord_error(error: &DiscordError, operation: Option<String>) -> Self {
         match error {
@@ -93,6 +145,7 @@ impl ApiError {
                     retryable,
                     retry_after_ms: None,
                     operation,
+                    credential_rejection: None,
                     message: format!(
                         "Discord request failed (HTTP {status}, code {})",
                         discord_code
@@ -101,6 +154,41 @@ impl ApiError {
                     ),
                 }
             }
+            DiscordError::CredentialRejected {
+                rejection,
+                http_status: Some(status),
+                discord_code,
+            } => Self {
+                error_source: ErrorSource::Discord,
+                code: "credential_rejected",
+                http_status: Some(*status),
+                discord_code: *discord_code,
+                discord_message: None,
+                details: None,
+                retryable: false,
+                retry_after_ms: None,
+                operation,
+                credential_rejection: Some((**rejection).clone()),
+                message: format!("Discord rejected the credential (HTTP {status})"),
+            },
+            DiscordError::CredentialRejected {
+                rejection,
+                http_status: None,
+                ..
+            } => Self::credential_rejected((**rejection).clone(), operation),
+            DiscordError::CredentialSuperseded { discord_code } => Self {
+                error_source: ErrorSource::Discord,
+                code: "credential_superseded",
+                http_status: Some(401),
+                discord_code: *discord_code,
+                discord_message: None,
+                details: None,
+                retryable: true,
+                retry_after_ms: None,
+                operation,
+                credential_rejection: None,
+                message: error.to_string(),
+            },
             DiscordError::RateLimited { retry_after } => Self {
                 error_source: ErrorSource::RateLimit,
                 code: "rate_limited",
@@ -111,6 +199,7 @@ impl ApiError {
                 retryable: true,
                 retry_after_ms: Some(ceil_millis(*retry_after)),
                 operation,
+                credential_rejection: None,
                 message: error.to_string(),
             },
             DiscordError::RateLimit(inner) => Self {
@@ -123,6 +212,7 @@ impl ApiError {
                 retryable: !matches!(inner, crate::rate_limit::RateLimitError::ShuttingDown),
                 retry_after_ms: inner.retry_after().map(ceil_millis),
                 operation,
+                credential_rejection: None,
                 message: error.to_string(),
             },
             DiscordError::DeadlineExceeded(_) => Self {
@@ -135,6 +225,7 @@ impl ApiError {
                 retryable: true,
                 retry_after_ms: None,
                 operation,
+                credential_rejection: None,
                 message: error.to_string(),
             },
             DiscordError::Transport(_) => Self {
@@ -147,6 +238,7 @@ impl ApiError {
                 retryable: true,
                 retry_after_ms: None,
                 operation,
+                credential_rejection: None,
                 message: error.to_string(),
             },
             DiscordError::InvalidResponse(_) => Self {
@@ -159,6 +251,7 @@ impl ApiError {
                 retryable: false,
                 retry_after_ms: None,
                 operation,
+                credential_rejection: None,
                 message: error.to_string(),
             },
             DiscordError::WriteMethodForbidden(_)
@@ -174,6 +267,7 @@ impl ApiError {
                 retryable: false,
                 retry_after_ms: None,
                 operation,
+                credential_rejection: None,
                 message: error.to_string(),
             },
         }
@@ -247,7 +341,7 @@ fn validation_details(body: &str) -> Option<serde_json::Value> {
 }
 
 /// Parse a Discord error body: `{"message": "...", "code": 50001}`.
-fn parse_discord_error_body(body: &str) -> (Option<i64>, Option<String>) {
+pub(crate) fn parse_discord_error_body(body: &str) -> (Option<i64>, Option<String>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return (None, None);
     };
@@ -363,6 +457,18 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "SECRET-USER-TOKEN-DO-NOT-LEAK";
+
+    #[test]
+    fn only_discord_errors_with_resource_codes_deny_a_resource() {
+        let error = |source: &str, code: Option<i64>| serde_json::json!({"error_source":source,"code":"forbidden","http_status":403,"discord_code":code});
+        for code in [50001, 50013, 20002] {
+            assert!(denies_resource(&error("discord", Some(code))), "{code}");
+            assert!(!denies_resource(&error("cache", Some(code))), "{code}");
+        }
+        for code in [None, Some(0), Some(40002), Some(50035), Some(10003)] {
+            assert!(!denies_resource(&error("discord", code)), "{code:?}");
+        }
+    }
 
     #[test]
     fn bad_request_preserves_bounded_validation_paths_without_raw_response_fields() {

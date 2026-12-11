@@ -1,9 +1,11 @@
-//! Cached answers for interactive reads while Discord is transiently unavailable.
+//! Cached answers for interactive reads while Discord is transiently
+//! unavailable or has rejected the credential.
 //!
 //! A live read runs under a wall-clock deadline. Transient failures (rate
 //! limits, transport errors, retryable Discord statuses, deadline overruns)
-//! become a [`Fallback`] so the caller can answer from the cache, clearly
-//! marked as stale. Every other failure is returned unchanged.
+//! and a rejected credential become a [`Fallback`] so the caller can answer
+//! from the cache, clearly marked as stale. Every other failure is returned
+//! unchanged.
 
 mod replies;
 
@@ -38,27 +40,31 @@ pub(crate) const IDENTITY_DEADLINE: Duration = Duration::from_secs(5);
 pub(crate) struct Fallback {
     reason: String,
     retry_after_ms: Option<u64>,
+    action: Option<String>,
     error: RpcError,
 }
 
 impl Fallback {
-    /// Classify a live failure; non-transient errors are handed back unchanged.
+    /// Classify a live failure. Transient failures and a rejected credential
+    /// fall back; other errors are handed back unchanged.
     pub(crate) fn from_error(error: RpcError) -> Result<Self, RpcError> {
         let detail = error.data.as_ref().map(|data| &data["error"]);
-        let transient = detail.is_some_and(|detail| {
-            detail["retryable"] == true
+        let cacheable = detail.is_some_and(|detail| {
+            let transient = detail["retryable"] == true
                 && matches!(
                     detail["error_source"].as_str(),
                     Some("discord" | "transport" | "rate_limit")
-                )
+                );
+            transient || detail["code"] == "credential_rejected"
         });
-        if !transient {
+        if !cacheable {
             return Err(error);
         }
-        let detail = detail.expect("transient errors carry details");
+        let detail = detail.expect("cacheable errors carry details");
         Ok(Self {
             reason: detail["code"].as_str().unwrap_or("transient").to_owned(),
             retry_after_ms: detail["retry_after_ms"].as_u64(),
+            action: detail["action"].as_str().map(str::to_owned),
             error,
         })
     }
@@ -67,6 +73,7 @@ impl Fallback {
         Self {
             reason: "live_deadline_exceeded".into(),
             retry_after_ms: None,
+            action: None,
             error: RpcError::structured(
                 -32005,
                 json!({"error":{
@@ -91,6 +98,9 @@ impl Fallback {
         response["fallback_reason"] = json!(self.reason);
         if let Some(retry_after_ms) = self.retry_after_ms {
             response["retry_after_ms"] = json!(retry_after_ms);
+        }
+        if let Some(action) = &self.action {
+            response["action"] = json!(action);
         }
         tracing::info!(
             method,
@@ -379,6 +389,7 @@ mod tests {
             ("rate_limit", "rate_limited"),
             ("transport", "transport"),
             ("discord", "discord_error"),
+            ("discord", "credential_superseded"),
         ] {
             let fallback = Fallback::from_error(api_failure(source, code, true)).unwrap();
             assert_eq!(fallback.reason, code);
@@ -411,6 +422,20 @@ mod tests {
             error.data.unwrap()["error"]["code"],
             "INTERACTIVE_READ_TIMEOUT"
         );
+    }
+
+    #[test]
+    fn rejected_credential_falls_back_and_carries_the_action() {
+        let error = RpcError::structured(
+            -32000,
+            json!({"error":{"error_source":"discord","code":"credential_rejected","retryable":false,"http_status":null,"action":"replace the token"}}),
+        );
+        let fallback = Fallback::from_error(error).unwrap();
+        let mut response = json!({"messages": []});
+        fallback.mark("recent_messages", &mut response, 0);
+        assert_eq!(response["fallback_reason"], "credential_rejected");
+        assert_eq!(response["action"], "replace the token");
+        assert!(response.get("retry_after_ms").is_none());
     }
 
     #[test]

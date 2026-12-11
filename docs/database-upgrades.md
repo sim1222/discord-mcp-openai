@@ -10,11 +10,11 @@ log its canonical path, `PRAGMA user_version`, and migration history (version,
 timestamp, backup path). The daemon does not bind its RPC socket until opening,
 migrating, and validating the database succeeds.
 
-Version 6 accepts a fresh database, the original unversioned schema, and the
+Version 7 accepts a fresh database, the original unversioned schema, and the
 previous unversioned v2 schema. Version 1 is also accepted when its shape is
 compatible. Higher versions and incompatible schemas fail startup. Each open
 checks required column types, nullability, defaults, primary keys, declared
-indexes, and the FTS definition against a fresh canonical schema. Version 6
+indexes, and the FTS definition against a fresh canonical schema. Version 7
 must also have its migration history entry; drift is not silently repaired.
 
 Before changing a populated database, SQLite `VACUUM INTO` creates a consistent
@@ -26,7 +26,7 @@ retained for manual recovery and are never overwritten.
 
 Migration runs in an IMMEDIATE transaction, rechecks the version under its
 write lock, adds the three nullable legacy columns, creates the other current tables
-and indexes, validates the complete schema, and records version 6 and its
+and indexes, validates the complete schema, and records version 7 and its
 backup path atomically. Missing FTS is rebuilt from retained message content;
 existing compatible FTS is preserved. Validation failure rolls back the schema
 and history. Reopening a migrated database does not migrate again or create a
@@ -338,7 +338,12 @@ errors use `INVALID_PARAMS` from `client`; unexpected daemon failures use
 `INTERNAL_ERROR`. MCP transport failures use retryable `DAEMON_UNAVAILABLE` or
 `DAEMON_TIMEOUT`; invalid RPC responses use nonretryable `RPC_PROTOCOL_ERROR`.
 Discord bad requests remain nonretryable `invalid_request`, and bounded
-validation details omit submitted values.
+validation details omit submitted values. A rejected credential (HTTP 401 or
+Gateway close 4004) is nonretryable `credential_rejected` from `discord`, with
+`credential_rejection` evidence and an operator `action`; calls refused without
+being sent report `http_status:null`. A final 401 for a token that a Gateway READY
+had already replaced is retryable `credential_superseded`. See "Rejected
+credential" in `account-reading-contract.md`.
 RPC errors do not expose filesystem paths. Coverage writes fail the request
 instead of logging a warning and returning apparent success. Deletion of a
 cached message, its FTS row, and its tombstone update is transactional.
@@ -442,3 +447,70 @@ Version 5 adds account- and scope-bound discovery checkpoints. Remaining guild
 pages, channel discovery and thread parents can survive bounded rounds and database
 reopening. It preserves version-4 body timestamps, workflow revisions, gaps, member
 observations and notification records. Checkpoint JSON never contains credentials.
+
+## Version 7 discovery block repair
+
+Before version 7, an HTTP 401 during discovery was recorded as a permanent resource
+block in `account_discovery_checkpoints.state_json.blocked`. A rejected credential
+could therefore leave guild inventory, DM inventory, guild and channel discovery
+blocked for good after the token was replaced.
+
+Version 7 changes no table. In the same migration transaction, after the backup, it
+removes every `blocked` key that does not start with `thread_parent:` from every
+discovery checkpoint. A later discovery cycle checks those resources again and
+blocks them only if Discord returns a resource-scoped denial (403 with code 50001,
+50013 or 20002). Checkpoints whose JSON cannot be parsed are left unchanged. The
+number of released keys is logged once at `INFO`.
+
+Thread-parent blocks are kept. Most are genuine denials, and releasing them would
+re-check thousands of parents at once. To release them too, stop the daemon, take a
+backup, and run:
+
+```sql
+UPDATE account_discovery_checkpoints
+SET state_json = json_set(state_json, '$.blocked', json('[]'))
+WHERE json_valid(state_json);
+```
+
+This clears every discovery block, so the next cycles re-check every blocked
+thread parent.
+
+Operational notes:
+
+- **No rollback without the backup.** Version 7 only changes data, but an older
+  binary refuses a version 7 database (unsupported `user_version`). To roll back,
+  restore the backup taken by this upgrade.
+- **Backup size.** Each upgrade writes a full-size backup beside the database;
+  allow the disk space, and remove old backups by hand once they are no longer
+  needed.
+- **Released keys are retried with the next cycle.** Blocked tasks were dropped
+  from the pending queue when they were blocked. A released key is therefore
+  checked again only when the current discovery cycle completes and a new one is
+  seeded, at the earliest fifteen minutes later.
+- **Stale counts until then.** The inventory summary's
+  `blocked_discovery_resources` keeps the old count until the next discovery run
+  finishes.
+
+### Targets frozen by a 403 without a resource code
+
+Before version 7, any HTTP 403 suspended an account target
+(`account_targets.history_status='blocked'`), including a 403 without a
+resource-scoped Discord code, such as a proxy or anti-abuse refusal. Version 7
+changes the rule for new failures but does not repair such targets: whether
+any exist in a given database has not been checked. To release them, stop the
+daemon, take a backup, and run:
+
+```sql
+UPDATE account_targets
+SET history_status = 'unfetched', next_check_at = NULL
+WHERE history_status = 'blocked'
+  AND json_valid(last_error_json)
+  AND json_extract(last_error_json, '$.http_status') = 403
+  AND COALESCE(json_extract(last_error_json, '$.discord_code'), 0)
+      NOT IN (50001, 50013, 20002);
+```
+
+The status a target had before it was blocked was not kept, so this sets the
+default `unfetched`; its cursors are unchanged. Targets blocked by a 404, a
+`not_found` or `bot_only` code, or a resource-scoped 403 stay blocked. The
+statement is not part of the automated test suite.

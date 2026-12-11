@@ -613,11 +613,11 @@ mod tests {
             insert(&store, "10", "20", "30", None);
         }
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP INDEX messages_recent_idx; DROP INDEX messages_guild_recent_idx; DROP INDEX messages_channel_recent_idx; DELETE FROM schema_migrations WHERE version=6; INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(5,'2026-01-01'); PRAGMA user_version=5;").unwrap();
+        conn.execute_batch("DROP INDEX messages_recent_idx; DROP INDEX messages_guild_recent_idx; DROP INDEX messages_channel_recent_idx; DELETE FROM schema_migrations WHERE version>=6; INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(5,'2026-01-01'); PRAGMA user_version=5;").unwrap();
         drop(conn);
         for _ in 0..2 {
             let store = Store::open(&path).unwrap();
-            assert_eq!(store.schema_version().unwrap(), 6);
+            assert_eq!(store.schema_version().unwrap(), 7);
             assert_eq!(ids(fetch(&store, &query())), ["10"]);
         }
         let backups = std::fs::read_dir(dir.path())

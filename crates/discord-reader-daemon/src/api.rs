@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use discord_api::account_observation::AccountObserver;
+use discord_api::account_observation::{AccountObserver, ObservationError};
 use discord_api::types::{
     AttachmentView, Channel, ChannelView, DmView, Guild, GuildView, Message, MessageSnapshotView,
     MessageView, User,
@@ -149,8 +149,47 @@ fn rpc_error_from_api(api: ApiError, context: Option<Value>) -> RpcError {
         ErrorSource::RateLimit => -32002,
         ErrorSource::Client => -32003,
     };
-    let payload = json!({"error": api, "context": context});
+    let payload = json!({"error": crate::credential::discord_failure(&api), "context": context});
     RpcError::structured(code, payload)
+}
+
+/// Map a failed Gateway observation of `get_read_state`.
+///
+/// A rejected credential reports like any other: Discord source, code
+/// `credential_rejected`, no HTTP status, and the operator action.
+fn observation_error(error: ObservationError) -> RpcError {
+    let (code, retryable, close_code, http_status) = match &error {
+        ObservationError::CredentialRejected(rejection) => {
+            return rpc_error_from_api(
+                ApiError::credential_rejected((**rejection).clone(), Some("get_read_state".into())),
+                None,
+            )
+        }
+        ObservationError::Unsupported => ("unsupported", false, None, None),
+        ObservationError::Transport => ("observation_failed", true, None, None),
+        ObservationError::Timeout => ("timeout", true, None, None),
+        ObservationError::InvalidPayload => ("observation_failed", false, None, None),
+        // 4010-4014: shard, API version or intents the session cannot change.
+        ObservationError::Closed { code, .. } => (
+            "session_closed",
+            !matches!(code, Some(4010..=4014)),
+            *code,
+            None,
+        ),
+        ObservationError::InvalidSession => ("invalid_session", true, None, None),
+        ObservationError::ReconnectRequested => ("reconnect_requested", true, None, None),
+        ObservationError::HeartbeatTimeout => ("heartbeat_timeout", true, None, None),
+        ObservationError::UpgradeRejected { http_status } => (
+            "upgrade_rejected",
+            matches!(http_status, 429 | 500..=599),
+            None,
+            Some(*http_status),
+        ),
+    };
+    RpcError::structured(
+        -32005,
+        json!({"error":{"error_source":"gateway","code":code,"operation":"get_read_state","retryable":retryable,"close_code":close_code,"http_status":http_status,"message":error.to_string(),"discord_mention_count":null}}),
+    )
 }
 
 impl DaemonApi {
@@ -1025,9 +1064,10 @@ impl ReaderApi for DaemonApi {
     }
     async fn ping(&self) -> Result<Value, RpcError> {
         // Deliberately touches neither Discord nor the cache: this is the
-        // health check for the RPC socket.
+        // health check for the RPC socket. A rejected credential is reported
+        // but does not fail it.
         Ok(
-            json!({"ok": true,"build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"source_revision_source":"build_argument"}}),
+            json!({"ok": true,"build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"source_revision_source":"build_argument"},"credential":self.client.credential_status()}),
         )
     }
 
@@ -1510,7 +1550,11 @@ impl ReaderApi for DaemonApi {
         )?;
         let _guard = self.observation_lock.lock().await;
         let snapshot = if params.refresh {
-            let observation = self.client.observe_account().await.map_err(|error| RpcError::structured(-32005, json!({"error":{"error_source":"gateway","code":match error { discord_api::account_observation::ObservationError::Unsupported => "unsupported", discord_api::account_observation::ObservationError::Timeout => "timeout", discord_api::account_observation::ObservationError::SessionRejected => "session_rejected", _ => "observation_failed" },"operation":"get_read_state","retryable":matches!(error,discord_api::account_observation::ObservationError::Timeout|discord_api::account_observation::ObservationError::Transport),"message":error.to_string(),"discord_mention_count":null}})))?;
+            let observation = self
+                .client
+                .observe_account()
+                .await
+                .map_err(observation_error)?;
             if observation.account_user_id != user {
                 return Err(RpcError::internal("Gateway account identity mismatch"));
             }
@@ -1684,6 +1728,10 @@ impl ReaderApi for DaemonApi {
 
     async fn start_account_sync(&self, params: AccountSyncParams) -> Result<Value, RpcError> {
         let mut options = crate::rpc::validate_account_sync(&params)?;
+        if params.dry_run != Some(true) {
+            crate::credential::ensure_accepted(&self.client, "start_account_sync")
+                .map_err(|api| rpc_error_from_api(api, None))?;
+        }
         if params.dry_run == Some(true) {
             let cached_user = self.me_id.lock().expect("me_id lock").clone();
             return match cached_user {
@@ -1788,7 +1836,27 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn get_capabilities(&self) -> Result<Value, RpcError> {
-        let user = self.me_user_id().await?;
+        // A rejected credential is reported rather than failed, so the caller
+        // learns what to do; any other identity failure stays an error, with
+        // the credential status beside it.
+        let (user, identity_error) = match self.me_user_id().await {
+            Ok(user) => (Some(user), None),
+            Err(error)
+                if error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["error"]["code"] == "credential_rejected") =>
+            {
+                (None, error.data.map(|data| data["error"].clone()))
+            }
+            Err(error) => {
+                return Err(error.with_detail(
+                    "get_capabilities",
+                    "credential",
+                    json!(self.client.credential_status()),
+                ))
+            }
+        };
         let user_auth = self.client.token_kind() == discord_api::TokenKind::User;
         let schema_version = self
             .on_cache(cache_task::INTERACTIVE_BUDGET, |store| {
@@ -1799,6 +1867,8 @@ impl ReaderApi for DaemonApi {
             "auth": if user_auth {"user"} else {"bot"},
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
+            "identity_error":identity_error,
+            "credential":self.client.credential_status(),
             "read_state":{"supported":user_auth,"source":"discord_gateway_ready","discord_mention_count_supported":user_auth,"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":if user_auth{Value::Null}else{json!("user_authentication_required")}},
             "events":{"supported":"partial","mode":"on_demand_ready_snapshot","continuous_subscription":false,"reason":"continuous_event_subscription_not_implemented"},
             "client_afk":{"supported":false,"enabled":false,"reason":"insufficient_session_state","presence_updates_sent":false,"mobile_push_recovery_verified":false,"mobile_call_recovery_verified":false},
@@ -2060,6 +2130,8 @@ impl ReaderApi for DaemonApi {
 
     async fn start_sync(&self, params: SyncStartParams) -> Result<Value, RpcError> {
         crate::rpc::validate_sync_start(&params)?;
+        crate::credential::ensure_accepted(&self.client, "start_sync")
+            .map_err(|api| rpc_error_from_api(api, None))?;
         let scope = SyncScope::parse(params.scope.as_deref().unwrap_or("changed_channels"))
             .ok_or_else(|| RpcError::invalid_params("unknown sync scope"))?;
         let job_id = format!(
@@ -2326,6 +2398,8 @@ fn snowflake_key(id: &str) -> u64 {
 
 #[cfg(test)]
 mod contention_tests;
+#[cfg(test)]
+mod credential_tests;
 #[cfg(test)]
 mod fallback_tests;
 #[cfg(test)]
@@ -3315,7 +3389,7 @@ mod tests {
         assert_eq!(all_channels["checked"]["messages_requiring_refetch"], 1);
         assert_eq!(status["cached_messages"], 1);
         assert_eq!(status["channels_tracked"], 1);
-        assert_eq!(status["schema_version"], 6);
+        assert_eq!(status["schema_version"], 7);
         assert_eq!(status["messages_requiring_refetch"], 1);
         assert!(api
             .list_changed_channels(ChangedChannelsParams {

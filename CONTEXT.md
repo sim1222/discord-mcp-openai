@@ -95,3 +95,9 @@ _Avoid_: error type (too generic)
 Whether retrying the identical request may succeed later. Rate limits and
 transport blips are retryable; permission errors and bot-only endpoints are not.
 _Avoid_: transient
+
+**Rejected credential**:
+Discord refused the credential itself (HTTP 401, or Gateway close 4004), not one
+resource. It is terminal for the process: no new Discord request starts, and it
+never blames, blocks or records a gap for the target being read.
+_Avoid_: unauthorized target, 401 block

@@ -2,6 +2,7 @@
 
 use crate::{
     account_jobs::AccountJobHandle,
+    credential::CredentialFailure,
     job_cache::JobCache,
     message_lookup::parse_message,
     thread_listing::{DiscordThreadListing, ThreadListing, ThreadQuery},
@@ -9,7 +10,7 @@ use crate::{
 use chrono::{Duration, Utc};
 use discord_api::{
     types::{Channel, Guild, Message},
-    DiscordRequest, SharedDiscordClient,
+    ApiError, DiscordRequest, SharedDiscordClient,
 };
 use discord_store::{
     sqlite::{
@@ -197,9 +198,58 @@ impl From<StoreError> for AccountSyncError {
     }
 }
 
+/// Why a page read from Discord (messages, guilds, channels or threads)
+/// could not be used.
+#[derive(Debug)]
+enum PageError {
+    /// Discord rejected the credential. Every later request fails too, so
+    /// the job stops and no target or discovery resource is blamed.
+    CredentialRejected(Value),
+    /// Discord refused a token a Gateway READY had already replaced. The
+    /// target or resource stays due and is blamed for nothing.
+    CredentialSuperseded,
+    /// This target or discovery resource failed; others may still succeed.
+    Target(Value),
+}
+
+impl From<ApiError> for PageError {
+    fn from(api: ApiError) -> Self {
+        Self::new(
+            crate::credential::discord_failure(&api),
+            CredentialFailure::of(&api),
+        )
+    }
+}
+
+impl From<crate::thread_listing::ThreadListingError> for PageError {
+    fn from(error: crate::thread_listing::ThreadListingError) -> Self {
+        Self::new(error.payload(), error.credential_failure())
+    }
+}
+
+impl PageError {
+    fn new(payload: Value, credential: Option<CredentialFailure>) -> Self {
+        match credential {
+            Some(CredentialFailure::Rejected) => Self::CredentialRejected(payload),
+            Some(CredentialFailure::Superseded) => Self::CredentialSuperseded,
+            None => Self::Target(payload),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_payload(self) -> Value {
+        match self {
+            Self::CredentialRejected(payload) | Self::Target(payload) => payload,
+            Self::CredentialSuperseded => {
+                json!({"error_source":"discord","code":"credential_superseded","retryable":true})
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 trait AccountSource: Send + Sync {
-    async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, Value>;
+    async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, PageError>;
 }
 
 /// Job state the round reads and persists; every call may wait on the cache.
@@ -319,23 +369,19 @@ struct DiscordAccountSource {
 
 #[async_trait::async_trait]
 trait GuildInventorySource: Send + Sync {
-    async fn guild_page(&self, after: Option<String>) -> Result<Vec<Guild>, Value>;
+    async fn guild_page(&self, after: Option<String>) -> Result<Vec<Guild>, PageError>;
 }
 
 #[async_trait::async_trait]
 impl GuildInventorySource for DiscordAccountSource {
-    async fn guild_page(&self, after: Option<String>) -> Result<Vec<Guild>, Value> {
+    async fn guild_page(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
         let request = DiscordRequest::ListGuilds {
             limit: 200,
             before: None,
             after,
         };
-        let raw = self
-            .client
-            .execute_for_background(&request)
-            .await
-            .map_err(|error| json!(error))?;
-        serde_json::from_value(raw).map_err(|_|json!({"code":"invalid_response","retryable":false,"operation":request.bucket_key()}))
+        let raw = self.client.execute_for_background(&request).await?;
+        serde_json::from_value(raw).map_err(|_|PageError::Target(json!({"code":"invalid_response","retryable":false,"operation":request.bucket_key()})))
     }
 }
 
@@ -376,7 +422,7 @@ async fn collect_guild_inventory(
         let page = match page {
             Ok(page) => page,
             Err(error) => {
-                result.error = Some(error);
+                result.error = Some(error.into_payload());
                 return Ok(result);
             }
         };
@@ -412,17 +458,16 @@ async fn collect_guild_inventory(
 }
 #[async_trait::async_trait]
 impl AccountSource for DiscordAccountSource {
-    async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, Value> {
+    async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, PageError> {
         let request = message_page_request(target, limit);
-        let raw = self
-            .client
-            .execute_for_background(&request)
-            .await
-            .map_err(|error| json!(error))?;
-        let array=raw.as_array().ok_or_else(||json!({"code":"invalid_response","retryable":false,"message":"message page is not an array"}))?;
+        let raw = self.client.execute_for_background(&request).await?;
+        let array=raw.as_array().ok_or_else(||PageError::Target(json!({"code":"invalid_response","retryable":false,"message":"message page is not an array"})))?;
         let mut messages = Vec::new();
         for value in array {
-            messages.push(parse_message(value.clone()).map_err(|error| error.error_payload())?);
+            messages.push(
+                parse_message(value.clone())
+                    .map_err(|error| PageError::Target(error.error_payload()))?,
+            );
         }
         Ok(messages)
     }
@@ -616,12 +661,16 @@ fn log_account_sync_outcome(
         }
         Err(error) => {
             let code = error.data["code"].as_str().unwrap_or("unknown");
+            let http_status = error.data["http_status"].as_u64();
+            let discord_code = error.data["discord_code"].as_i64();
             if pauses_job(&error.data) {
                 tracing::info!(
                     job_id,
                     status = "paused",
                     elapsed_ms,
                     code,
+                    http_status,
+                    discord_code,
                     "account sync paused"
                 );
             } else {
@@ -630,6 +679,8 @@ fn log_account_sync_outcome(
                     status = "failed",
                     elapsed_ms,
                     code,
+                    http_status,
+                    discord_code,
                     "account sync failed"
                 );
             }
@@ -787,7 +838,10 @@ async fn run_round(
             job.status = "cancelled".into();
             break;
         }
-        match result.and_then(|messages| validate_page(&target, messages, limit)) {
+        let page = result.and_then(|messages| {
+            validate_page(&target, messages, limit).map_err(PageError::Target)
+        });
+        match page {
             Ok(messages) => {
                 let oldest = messages.last().map(|m| m.id.clone());
                 let newest = messages.first().map(|m| m.id.clone());
@@ -884,7 +938,13 @@ async fn run_round(
                 saved += 1;
                 messages_saved += count;
             }
-            Err(error) => {
+            // Not this target's failure: stop the job without recording a gap.
+            Err(PageError::CredentialRejected(error)) => {
+                return Err(AccountSyncError { data: error });
+            }
+            // Answered for a replaced token: the target stays due, unblamed.
+            Err(PageError::CredentialSuperseded) => {}
+            Err(PageError::Target(error)) => {
                 state
                     .fail(
                         &job.account_user_id,
@@ -999,14 +1059,13 @@ fn validate_page(
 async fn fetch_channels(
     client: &SharedDiscordClient,
     request: DiscordRequest,
-) -> Result<Vec<Channel>, Value> {
-    let raw = client
-        .execute_for_background(&request)
-        .await
-        .map_err(|error| json!(error))?;
-    serde_json::from_value(raw).map_err(
-        |_| json!({"code":"invalid_response","retryable":false,"operation":request.bucket_key()}),
-    )
+) -> Result<Vec<Channel>, PageError> {
+    let raw = client.execute_for_background(&request).await?;
+    serde_json::from_value(raw).map_err(|_| {
+        PageError::Target(
+            json!({"code":"invalid_response","retryable":false,"operation":request.bucket_key()}),
+        )
+    })
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1088,29 +1147,27 @@ impl DiscoveryCheckpoint {
 
 #[async_trait::async_trait]
 trait InventorySource: Send + Sync {
-    async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, Value>;
-    async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, Value>;
+    async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError>;
+    async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError>;
     async fn threads(
         &self,
         parent: &Channel,
         cursor: Option<&str>,
-    ) -> Result<crate::thread_listing::ThreadPage, Value>;
+    ) -> Result<crate::thread_listing::ThreadPage, PageError>;
 }
 #[async_trait::async_trait]
 impl InventorySource for DiscordAccountSource {
-    async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, Value> {
+    async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
         self.guild_page(after).await
     }
-    async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, Value> {
+    async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
         if matches!(request, DiscordRequest::GetChannel { .. }) {
-            let raw = self
-                .client
-                .execute_for_background(&request)
-                .await
-                .map_err(|error| json!(error))?;
+            let raw = self.client.execute_for_background(&request).await?;
             serde_json::from_value(raw)
                 .map(|channel| vec![channel])
-                .map_err(|_| json!({"code":"invalid_response","retryable":false}))
+                .map_err(|_| {
+                    PageError::Target(json!({"code":"invalid_response","retryable":false}))
+                })
         } else {
             fetch_channels(&self.client, request).await
         }
@@ -1119,7 +1176,7 @@ impl InventorySource for DiscordAccountSource {
         &self,
         parent: &Channel,
         cursor: Option<&str>,
-    ) -> Result<crate::thread_listing::ThreadPage, Value> {
+    ) -> Result<crate::thread_listing::ThreadPage, PageError> {
         let query = ThreadQuery::new(
             Some(&parent.id),
             parent.guild_id.as_deref(),
@@ -1127,12 +1184,10 @@ impl InventorySource for DiscordAccountSource {
             None,
             25,
             cursor,
-        )
-        .map_err(|error| error.payload())?;
-        DiscordThreadListing::background(Arc::clone(&self.client))
+        )?;
+        Ok(DiscordThreadListing::background(Arc::clone(&self.client))
             .list(&query)
-            .await
-            .map_err(|error| error.payload())
+            .await?)
     }
 }
 fn discovery_scope_key(scope: &AccountScope) -> String {
@@ -1168,21 +1223,21 @@ async fn refresh_inventory(
     )
     .await
 }
+/// Whether a failed discovery task is blocked until explicitly resumed.
+///
+/// Discord denials block only with a resource-scoped Discord code
+/// ([`discord_api::error::denies_resource`]); a `403` without one, such as
+/// a proxy answer, does not. A rejected credential never reaches here.
 fn discovery_requires_explicit_resume(error: &Value) -> bool {
-    matches!(error["http_status"].as_u64(), Some(401 | 403))
-        || matches!(
-            error["code"].as_str(),
-            Some(
-                "execution_withheld"
-                    | "permission_denied"
-                    | "access_denied"
-                    | "unsupported_scope"
-                    | "unsupported_filter"
-                    | "unsupported_channel_kind"
-            )
+    matches!(
+        error["code"].as_str(),
+        Some(
+            "execution_withheld"
+                | "unsupported_scope"
+                | "unsupported_filter"
+                | "unsupported_channel_kind"
         )
-        || (error["error_source"] == "discord"
-            && matches!(error["discord_code"].as_u64(), Some(50001 | 50013 | 20002)))
+    ) || discord_api::error::denies_resource(error)
 }
 
 /// The inventory generation a job's discovery writes; unfinished rows are marked interrupted.
@@ -1310,7 +1365,7 @@ async fn discover_inventory(
         }
         tasks += 1;
         let request = async {
-            Ok::<Result<Vec<Channel>, Value>, AccountSyncError>(match &task {
+            Ok::<Result<Vec<Channel>, PageError>, AccountSyncError>(match &task {
                 DiscoveryTask::GuildPage { after } => match source.guilds(after.clone()).await {
                     Ok(guilds) => {
                         let last = guilds.last().map(|guild| guild.id.clone());
@@ -1333,7 +1388,9 @@ async fn discover_inventory(
                                     <= after.as_deref().and_then(snowflake).unwrap_or(0)
                             }))
                         {
-                            Err(json!({"code":"invalid_guild_pagination","retryable":false}))
+                            Err(PageError::Target(
+                                json!({"code":"invalid_guild_pagination","retryable":false}),
+                            ))
                         } else {
                             for guild in &guilds {
                                 if !options.scope.exclude_guild_ids.contains(&guild.id) {
@@ -1377,7 +1434,9 @@ async fn discover_inventory(
                         .read(move |store| store.target_sync_withheld(&owner, &parent_id))
                         .await?
                     {
-                        Err(json!({"code":"execution_withheld","retryable":false}))
+                        Err(PageError::Target(
+                            json!({"code":"execution_withheld","retryable":false}),
+                        ))
                     } else {
                         match source.threads(parent, cursor.as_deref()).await {
                             Ok(page) => {
@@ -1428,7 +1487,25 @@ async fn discover_inventory(
                     })
                     .await?;
             }
-            Err(error) => {
+            // Not this resource's failure: keep the task first in line and stop.
+            Err(PageError::CredentialRejected(error)) => {
+                checkpoint.pending.push_front(task);
+                let (owner, scope_key, saved) = (user.to_owned(), key.clone(), json!(checkpoint));
+                cache
+                    .write(move |store| {
+                        store.save_account_discovery_checkpoint(
+                            &owner,
+                            &scope_key,
+                            &saved,
+                            &now_iso(),
+                        )
+                    })
+                    .await?;
+                return Err(AccountSyncError { data: error });
+            }
+            // Answered for a replaced token: retried first, blamed for nothing.
+            Err(PageError::CredentialSuperseded) => checkpoint.pending.push_front(task),
+            Err(PageError::Target(error)) => {
                 failed += 1;
                 let (guild_id, channel_id, parent_id) = match &task {
                     DiscoveryTask::GuildChannels { guild_id } => {
@@ -1626,7 +1703,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl AccountSource for Source {
-        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             Ok(self.messages.clone())
         }
     }
@@ -1721,7 +1798,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl AccountSource for FairFixtureSource {
-        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             self.calls.lock().unwrap().push(target.channel_id.clone());
             if target.channel_id == "3" && target.last_checked_at.is_none() {
                 return Ok(vec![]);
@@ -1837,7 +1914,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl AccountSource for RestrictionDuringRoundSource {
-        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             self.calls.lock().unwrap().push(target.channel_id.clone());
             if target.channel_id == "1" {
                 self.store
@@ -1978,7 +2055,7 @@ mod tests {
     struct ObservedSource(Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl AccountSource for ObservedSource {
-        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             self.0.store(true, Ordering::SeqCst);
             Ok(vec![])
         }
@@ -2194,7 +2271,7 @@ mod tests {
     struct RecordingSource(Mutex<Vec<String>>);
     #[async_trait::async_trait]
     impl AccountSource for RecordingSource {
-        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             self.0.lock().unwrap().push(target.channel_id.clone());
             Ok(vec![])
         }
@@ -2518,7 +2595,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl AccountSource for CancelDuringRead<'_> {
-        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             self.state.cancelled.store(true, Ordering::SeqCst);
             Ok(vec![])
         }
@@ -2813,7 +2890,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl InventorySource for DiscoveryFixture {
-        async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, Value> {
+        async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
             self.calls.lock().unwrap().push(format!("guilds:{after:?}"));
             Ok(if after.is_none() {
                 (1..=200)
@@ -2826,7 +2903,7 @@ mod tests {
                 vec![]
             })
         }
-        async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, Value> {
+        async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
             self.calls.lock().unwrap().push(format!("{request:?}"));
             Ok(vec![])
         }
@@ -2834,7 +2911,7 @@ mod tests {
             &self,
             _: &Channel,
             _: Option<&str>,
-        ) -> Result<crate::thread_listing::ThreadPage, Value> {
+        ) -> Result<crate::thread_listing::ThreadPage, PageError> {
             panic!("no parents")
         }
     }
@@ -2910,9 +2987,38 @@ mod tests {
                 &json!({"code":code,"retryable":false})
             ));
         }
-        assert!(discovery_requires_explicit_resume(
-            &json!({"http_status":403,"retryable":false})
-        ));
+        for (error, blocks) in [
+            (
+                json!({"error_source":"discord","code":"forbidden","http_status":403,"retryable":false}),
+                false,
+            ),
+            (
+                json!({"error_source":"discord","code":"forbidden","http_status":403,"discord_code":40333,"retryable":false}),
+                false,
+            ),
+            (
+                json!({"error_source":"discord","code":"discord_error","http_status":401,"discord_code":0,"retryable":false}),
+                false,
+            ),
+            (
+                json!({"error_source":"discord","code":"forbidden","http_status":403,"discord_code":50001,"retryable":false}),
+                true,
+            ),
+            (
+                json!({"error_source":"discord","code":"forbidden","http_status":403,"discord_code":50013,"retryable":false}),
+                true,
+            ),
+            (
+                json!({"error_source":"discord","code":"bot_only","http_status":403,"discord_code":20002,"retryable":false}),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                discovery_requires_explicit_resume(&error),
+                blocks,
+                "{error}"
+            );
+        }
         assert!(discovery_requires_explicit_resume(
             &json!({"code":"execution_withheld","retryable":false})
         ));
@@ -2926,13 +3032,15 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl InventorySource for RecoveringInventory {
-            async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, Value> {
+            async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
                 panic!("scoped")
             }
-            async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, Value> {
+            async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
                 self.calls.lock().unwrap().push(format!("{request:?}"));
                 if self.fail.load(Ordering::SeqCst) {
-                    Err(json!({"code":"invalid_response","retryable":false}))
+                    Err(PageError::Target(
+                        json!({"code":"invalid_response","retryable":false}),
+                    ))
                 } else {
                     Ok(vec![])
                 }
@@ -2941,7 +3049,7 @@ mod tests {
                 &self,
                 _: &Channel,
                 _: Option<&str>,
-            ) -> Result<crate::thread_listing::ThreadPage, Value> {
+            ) -> Result<crate::thread_listing::ThreadPage, PageError> {
                 panic!("no parent")
             }
         }
@@ -3007,10 +3115,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl InventorySource for ThreadDiscoveryFixture {
-        async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, Value> {
+        async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
             panic!("scoped")
         }
-        async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, Value> {
+        async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
             let DiscordRequest::GetGuildChannels { guild_id } = request else {
                 panic!("guild")
             };
@@ -3025,10 +3133,12 @@ mod tests {
             &self,
             parent: &Channel,
             _: Option<&str>,
-        ) -> Result<crate::thread_listing::ThreadPage, Value> {
+        ) -> Result<crate::thread_listing::ThreadPage, PageError> {
             self.calls.lock().unwrap().push(parent.id.clone());
             if self.deny {
-                return Err(json!({"code":50001,"http_status":403,"retryable":false}));
+                return Err(PageError::Target(
+                    json!({"error_source":"discord","code":"forbidden","discord_code":50001,"http_status":403,"retryable":false}),
+                ));
             }
             Ok(crate::thread_listing::ThreadPage {
                 threads: vec![Channel {
@@ -3137,7 +3247,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl GuildInventorySource for GuildPages {
-        async fn guild_page(&self, after: Option<String>) -> Result<Vec<Guild>, Value> {
+        async fn guild_page(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
             self.after.lock().unwrap().push(after);
             Ok(self.pages.lock().unwrap().pop_front().unwrap())
         }
@@ -3195,7 +3305,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl GuildInventorySource for CancelGuildRead<'_> {
-        async fn guild_page(&self, _: Option<String>) -> Result<Vec<Guild>, Value> {
+        async fn guild_page(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
             self.store
                 .request_account_cancel("guilds", &now_iso())
                 .unwrap();
@@ -3379,6 +3489,339 @@ mod tests {
         assert!(!logs.text().contains("SECRET-TOKEN"));
     }
 
+    fn rejected_credential() -> PageError {
+        PageError::CredentialRejected(
+            json!({"error_source":"discord","code":"credential_rejected","retryable":false,"http_status":401,"discord_code":0,"action":crate::credential::ACTION}),
+        )
+    }
+
+    struct RejectingSource {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for RejectingSource {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            self.calls.lock().unwrap().push(target.channel_id.clone());
+            Err(rejected_credential())
+        }
+    }
+
+    #[tokio::test]
+    async fn round_stops_at_the_first_credential_rejection_without_blaming_targets() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|id| Channel {
+                id: id.into(),
+                kind: 1,
+                ..Default::default()
+            })
+            .collect();
+        store
+            .observe_account_targets("me", "g", &channels, "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let source = RejectingSource {
+            calls: Mutex::new(vec![]),
+        };
+        let error = run_round(&state, &source, job(), &AccountSyncOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.data["code"], "credential_rejected");
+        assert_eq!(error.data["retryable"], false);
+        assert_eq!(source.calls.lock().unwrap().len(), 1);
+        assert!(store
+            .account_gap_page("me", None, None, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .account_targets("me")
+            .unwrap()
+            .iter()
+            .all(|target| target.last_error.is_none() && target.history_status != "blocked"));
+    }
+
+    struct RejectingInventory {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl InventorySource for RejectingInventory {
+        async fn guilds(&self, after: Option<String>) -> Result<Vec<Guild>, PageError> {
+            self.calls.lock().unwrap().push(format!("guilds:{after:?}"));
+            Ok(vec![Guild {
+                id: "10".into(),
+                ..Default::default()
+            }])
+        }
+        async fn channels(&self, request: DiscordRequest) -> Result<Vec<Channel>, PageError> {
+            self.calls.lock().unwrap().push(format!("{request:?}"));
+            Err(rejected_credential())
+        }
+        async fn threads(
+            &self,
+            _: &Channel,
+            _: Option<&str>,
+        ) -> Result<crate::thread_listing::ThreadPage, PageError> {
+            panic!("no parents")
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_the_rejected_task_first_and_blocks_nothing() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let source = RejectingInventory {
+            calls: Mutex::new(vec![]),
+        };
+        let mut options = AccountSyncOptions::default();
+        options.scope.include_dms = false;
+        create_account_job(&store, "disc", "9").unwrap();
+        let error = discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "disc",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data["code"], "credential_rejected");
+        assert_eq!(
+            *source.calls.lock().unwrap(),
+            vec![
+                "guilds:None".to_string(),
+                format!(
+                    "{:?}",
+                    DiscordRequest::GetGuildChannels {
+                        guild_id: "10".into()
+                    }
+                )
+            ],
+            "discovery stops at the first rejection"
+        );
+        let checkpoint = store
+            .account_discovery_checkpoint("9", &discovery_scope_key(&options.scope))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint["blocked"], json!([]));
+        assert_eq!(checkpoint["failures"], json!([]));
+        assert_eq!(
+            checkpoint["pending"][0],
+            json!({"GuildChannels":{"guild_id":"10"}})
+        );
+        assert!(store
+            .account_discovery_blocked_operations("9")
+            .unwrap()
+            .is_empty());
+    }
+
+    fn superseded_credential() -> PageError {
+        let api = ApiError::from_discord_error(
+            &discord_api::DiscordError::CredentialSuperseded {
+                discord_code: Some(0),
+            },
+            Some("GET /channels/{channel.id}/messages".into()),
+        );
+        PageError::from(api)
+    }
+
+    struct SupersededSource {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for SupersededSource {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            self.calls.lock().unwrap().push(target.channel_id.clone());
+            Err(superseded_credential())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_for_a_replaced_token_leaves_targets_due_and_unblamed() {
+        assert!(matches!(
+            superseded_credential(),
+            PageError::CredentialSuperseded
+        ));
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = ["1", "2"]
+            .into_iter()
+            .map(|id| Channel {
+                id: id.into(),
+                kind: 1,
+                ..Default::default()
+            })
+            .collect();
+        store
+            .observe_account_targets("me", "g", &channels, "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState {
+            cache: JobCache::new(Arc::clone(&store)),
+        };
+        let source = SupersededSource {
+            calls: Mutex::new(vec![]),
+        };
+        run_round(&state, &source, job(), &AccountSyncOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(source.calls.lock().unwrap().len(), 2, "the round went on");
+        assert!(store
+            .account_gap_page("me", None, None, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .account_targets("me")
+            .unwrap()
+            .iter()
+            .all(|target| target.last_error.is_none() && target.history_status != "blocked"));
+    }
+
+    struct SupersededInventory;
+    #[async_trait::async_trait]
+    impl InventorySource for SupersededInventory {
+        async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
+            Ok(vec![Guild {
+                id: "10".into(),
+                ..Default::default()
+            }])
+        }
+        async fn channels(&self, _: DiscordRequest) -> Result<Vec<Channel>, PageError> {
+            Err(superseded_credential())
+        }
+        async fn threads(
+            &self,
+            _: &Channel,
+            _: Option<&str>,
+        ) -> Result<crate::thread_listing::ThreadPage, PageError> {
+            panic!("no parents")
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_retries_a_task_answered_for_a_replaced_token_and_blames_nothing() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut options = AccountSyncOptions::default();
+        options.scope.include_dms = false;
+        create_account_job(&store, "disc", "9").unwrap();
+        discover_inventory(
+            &SupersededInventory,
+            &JobCache::new(Arc::clone(&store)),
+            "disc",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
+        let checkpoint = store
+            .account_discovery_checkpoint("9", &discovery_scope_key(&options.scope))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint["blocked"], json!([]));
+        assert_eq!(checkpoint["failures"], json!([]));
+        assert_eq!(
+            checkpoint["pending"][0],
+            json!({"GuildChannels":{"guild_id":"10"}})
+        );
+    }
+
+    /// Answers every request with `401`, counting them.
+    async fn unauthorized_discord() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let body = r#"{"message":"401: Unauthorized","code":0}"#;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (base, requests)
+    }
+
+    #[tokio::test]
+    async fn rejected_credential_fails_the_job_without_gaps_or_discovery_blocks() {
+        let (base, requests) = unauthorized_discord().await;
+        let client = discord_api::DiscordClient::with_options(
+            discord_api::Token::new("SECRET-TOKEN").unwrap(),
+            discord_api::TokenKind::User,
+            base,
+            1,
+        )
+        .unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        store
+            .observe_account_targets(
+                "9",
+                "g",
+                &[Channel {
+                    id: "1".into(),
+                    kind: 1,
+                    ..Default::default()
+                }],
+                "2026-01-01",
+            )
+            .unwrap();
+        create_account_job(&store, "rejected", "9").unwrap();
+        let logs = LogCapture::start();
+        let error = run_account_sync(
+            Arc::new(client),
+            JobCache::new(Arc::clone(&store)),
+            crate::account_jobs::AccountJobs::new().start("rejected"),
+            "9".into(),
+            AccountSyncOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data["code"], "credential_rejected");
+        assert_eq!(error.data["http_status"], 401);
+        assert_eq!(error.data["action"], crate::credential::ACTION);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let job = store.account_job("rejected").unwrap().unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.progress["error"]["code"], "credential_rejected");
+        assert!(store
+            .account_gap_page("9", None, None, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.account_targets("9").unwrap()[0].last_error.is_none());
+        assert!(store
+            .account_discovery_blocked_operations("9")
+            .unwrap()
+            .is_empty());
+        let failed = logs.line("account sync failed");
+        for field in [
+            "status=\"failed\"",
+            "code=\"credential_rejected\"",
+            "http_status=401",
+            "discord_code=0",
+        ] {
+            assert!(failed.contains(field), "{field}: {failed}");
+        }
+        assert!(!logs.text().contains("SECRET-TOKEN"));
+    }
+
     #[tokio::test]
     async fn failed_account_sync_warns_with_status_and_elapsed() {
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -3552,7 +3995,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl AccountSource for LockingSource {
-        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
             let external = rusqlite::Connection::open(&self.path).unwrap();
             external.execute_batch("BEGIN IMMEDIATE").unwrap();
             *self.lock.lock().unwrap() = Some(external);
@@ -3632,7 +4075,7 @@ mod tests {
         struct Hanging;
         #[async_trait::async_trait]
         impl AccountSource for Hanging {
-            async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, Value> {
+            async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
                 std::future::pending().await
             }
         }

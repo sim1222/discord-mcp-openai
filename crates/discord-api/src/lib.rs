@@ -9,18 +9,22 @@
 //!   layer before anything is sent.
 //! * The credential ([`client::Token`]) redacts itself in `Debug`, `Display`
 //!   and `Serialize`, and is never written to logs or errors.
+//! * Once Discord rejects the credential, [`credential`] makes that terminal:
+//!   no REST request or Gateway session is started with it again.
 //! * [`rate_limit::RateLimiter`] enforces a small concurrency cap, per-bucket
 //!   and global cooldowns from Discord's rate limit headers / `429` bodies,
 //!   and keeps a permit free for [`RequestPriority::Interactive`] calls.
 
 pub mod account_observation;
 pub mod client;
+pub mod credential;
 pub mod endpoints;
 pub mod error;
 pub mod rate_limit;
 pub mod types;
 
 pub use client::{DiscordClient, DiscordError, SharedDiscordClient, Token, TokenKind};
+pub use credential::{CredentialRejection, CredentialStatus, RejectionEvidence};
 pub use endpoints::DiscordRequest;
 pub use error::{ApiError, BucketWait, ClientMetrics, ErrorSource, MetricsSnapshot};
 pub use rate_limit::RequestPriority;

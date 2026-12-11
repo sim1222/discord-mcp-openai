@@ -199,6 +199,46 @@ LoadCredential=discord-token:/etc/discord-reader/token
 
 daemon は `$CREDENTIALS_DIRECTORY/discord-token` から読みます。
 
+### credential が拒否されたとき
+
+Discord が credential を拒否すると (REST の HTTP 401、または Gateway close 4004)、
+daemon はそのプロセスが終わるまで Discord への新しいリクエストを始めません。
+rate limit 待ちのリクエストや 429 のリトライ、新しい Gateway 接続も含みます。
+接続途中の Gateway セッションも、IDENTIFY の直前に token を確認するため、拒否後に
+IDENTIFY を送りません。すでに送信中のリクエストは完了します。401 はステータス行を
+受け取った時点で拒否として扱い、本文の到着を待ちません。HTTP 403 では拒否扱いに
+なりません。拒否状態は自動では解除されないので、token を差し替えて
+`discord-reader` を再起動してください。
+
+- エラーは `error_source:"discord"`、`code:"credential_rejected"`、`retryable:false`
+  で返ります。拒否の根拠は `credential_rejection` に入り、`action` は
+  `"replace the Discord token and restart discord-reader"` です。
+  拒否後に送られなかった呼び出しの `http_status` は `null` です。
+- account sync / scoped sync は最初の拒否で止まり、ジョブは `failed`
+  (`code=credential_rejected`) で終わります。どのターゲットも失敗扱いや block
+  にならず、gap も記録しません。拒否状態では `start_account_sync` /
+  `start_sync` がジョブを作る前にエラーを返します。
+- キャッシュに切り替えられる読み取りは `fallback_reason:"credential_rejected"`
+  でキャッシュを返します。
+- `ping` は Discord に問い合わせずに `credential`
+  (`status` / `at` / `via` / `rotated` / `rotated_at`) を返します。healthcheck の
+  結果は変わりません。`get_capabilities` もこの値を返します。credential が拒否
+  されてアカウントを確認できない場合は、エラーにせず `identity_error` と
+  `authenticated_user_id:null` を返します。それ以外の理由 (rate limit、通信、
+  Discord の 5xx など) で確認できない場合は従来どおりエラーを返し、エラーの
+  データに `credential` を添えます。
+- READY で token が置き換わった後に、古い token への 401 が最後の試行で返った
+  場合は `credential_superseded` (`retryable:true`) になります。credential は
+  拒否扱いにならず、account sync はそのターゲットを失敗扱いにしません。
+- Gateway READY が新しい `auth_token` を返した場合、daemon はそのプロセスの間
+  新しい token を使い、`ping` の `credential.rotated` が `true` になります。
+  呼び出し元が待つのをやめても (RPC の打ち切りや切断)、置き換えは反映されます。
+  古い token で始まったセッションの READY は、新しい token を上書きしません。
+  secret ファイルは書き換えないため、再起動すると古い token に戻ります。
+  再起動後に `credential_rejected` が出たら secret を更新してください。
+
+詳細は `docs/account-reading-contract.md` の "Rejected credential" を参照してください。
+
 ```bash
 sudo install -d -m 0750 /etc/discord-reader
 sudo install -m 0400 -o root -g root token.txt /etc/discord-reader/token
@@ -679,6 +719,7 @@ daemon は RPC が終わるたびに 1 行 (`rpc completed`) を出します。
 | `elapsed_ms` | dispatch にかかった時間 |
 | `outcome` | `ok` / `error` (通知は `completed`) |
 | `rpc_code` / `error_code` | JSON-RPC の `error.code` と `error.data.error.code` |
+| `http_status` / `discord_code` | Discord のエラー (`error_source=discord`) のときだけ。送信されなかった呼び出しは空 |
 
 レベルは通常 `INFO`、10 秒超またはタイムアウト系エラー (`DAEMON_DEADLINE_EXCEEDED`、
 `*TIMEOUT*`) は `WARN`、`ping` (healthcheck) は `DEBUG` です。
@@ -701,7 +742,28 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 | `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
 | `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
 | `account sync finished` / `paused` / `cancelled` | `INFO` | `status` / `elapsed_ms` / `attempted` / `synced` / `failed`。時間予算切れ (`code=budget_timeout`) は `paused` |
-| `account sync failed` | `WARN` | `status=failed` / `elapsed_ms` / `code` |
+| `account sync failed` | `WARN` | `status=failed` / `elapsed_ms` / `code` / `http_status` / `discord_code` |
+
+scoped sync の失敗 (`scoped sync failed`, `WARN`) も `code` / `http_status` /
+`discord_code` を出します。
+
+### Discord のエラーと credential のログ
+
+ログには route のテンプレート (rate limit の bucket key、ID なし)、ステータス、
+Discord の `code`、200 文字までの `message` だけを出します。本文全体、ID 入りのパス、
+ヘッダ、token、Gateway フレームは出しません。
+
+| メッセージ | レベル | 主なフィールド |
+|---|---|---|
+| `discord answered with an error` | 404 は `DEBUG`、それ以外 (401/403/5xx など) は `WARN` | `route` / `status` / `discord_code` / `discord_message` |
+| `discord answered 429` | `WARN` (試行ごと) | `route` / `wait_ms` / `attempt` / `priority` / `global` |
+| `Discord rejected the credential; ...` | `ERROR` (プロセスで 1 回だけ) | REST: `route` / `http_status` (本文を読む前に記録するため `discord_code` は出ません。直後の `discord answered with an error` に出ます)、Gateway: `close_code` |
+| `discord request not sent: the credential was rejected earlier` | `DEBUG` | `route` |
+| `gateway closed the session` | `WARN` | `close_code` / `reason` (100 文字まで) |
+| `gateway invalidated the session` / `gateway requested a reconnect` / `gateway stopped acknowledging heartbeats` | `WARN` | — |
+| `gateway refused the websocket upgrade` | `WARN` | `http_status` |
+| `gateway READY received` | `WARN` | `auth_token_present` / `auth_token_rejected` (`auth_token` が使える token でない) / `required_action_present` (真偽値のみ) |
+| `Discord issued a replacement token at Gateway READY ...` | `WARN` | — (新しい token に切り替えたとき 1 回) |
 
 ### タイムアウトとキャンセル
 
