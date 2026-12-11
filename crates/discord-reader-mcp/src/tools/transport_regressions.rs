@@ -324,3 +324,103 @@ async fn credential_rejection_and_its_action_reach_the_mcp_client_verbatim() {
     server.abort();
     daemon.abort();
 }
+
+#[tokio::test]
+async fn gateway_switch_marker_and_setting_reach_the_mcp_client_verbatim() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let daemon_observed = Arc::clone(&observed);
+    let daemon = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let observed = Arc::clone(&daemon_observed);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let line = BufReader::new(read)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                observed.lock().unwrap().push(request.clone());
+                let result = match request["method"].as_str().unwrap() {
+                    "get_read_state" => json!({
+                        "read_state":[{"channel_id":"200","discord_mention_count":3,"availability":"available"}],
+                        "complete":false,
+                        "refresh_skipped":{"reason":"gateway_observation_disabled"}
+                    }),
+                    "get_capabilities" => json!({"auth":"user","gateway_observation":"disabled"}),
+                    _ => panic!("unexpected synthetic RPC method"),
+                };
+                let mut payload = json!({"id":request["id"],"result":result}).to_string();
+                payload.push('\n');
+                write.write_all(payload.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let (sender, incoming) = mpsc::unbounded::<rmcp::model::ClientJsonRpcMessage>();
+    let (outgoing, mut receiver) = mpsc::unbounded::<rmcp::model::ServerJsonRpcMessage>();
+    let tools = DiscordReaderTools::new(Arc::new(RpcClient::new(socket)));
+    let server = tokio::spawn(async move {
+        rmcp::serve_server(tools, (outgoing, incoming))
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap()
+    });
+    sender.unbounded_send(serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"gateway-switch-regression","version":"1"}}})).unwrap()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), receiver.next())
+        .await
+        .unwrap()
+        .unwrap();
+    sender
+        .unbounded_send(
+            serde_json::from_value(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .unwrap(),
+        )
+        .unwrap();
+
+    let mut results = Vec::new();
+    for (id, name) in [(2, "get_read_state"), (3, "get_capabilities")] {
+        sender
+            .unbounded_send(
+                serde_json::from_value(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let response = serde_json::to_value(response).unwrap();
+        assert_eq!(response["id"], id);
+        assert!(
+            !response["result"]["isError"].as_bool().unwrap_or(false),
+            "{response}"
+        );
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        results.push(serde_json::from_str::<Value>(text).unwrap());
+    }
+    assert_eq!(
+        results[0]["refresh_skipped"],
+        json!({"reason":"gateway_observation_disabled"})
+    );
+    assert_eq!(results[0]["read_state"][0]["discord_mention_count"], 3);
+    assert_eq!(results[1]["gateway_observation"], "disabled");
+
+    let requests = observed.lock().unwrap();
+    assert_eq!(requests[0]["method"], "get_read_state");
+    assert_eq!(
+        requests[0]["params"]["refresh"], true,
+        "scheduled runs keep asking for a refresh; the daemon decides"
+    );
+    drop(requests);
+    drop(sender);
+    server.abort();
+    daemon.abort();
+}

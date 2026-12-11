@@ -23,7 +23,8 @@ impl DiscordReaderTools {
     /// Returns JSON: `{"auth": "user"|"bot", "credential": {"status":
     /// "ok"|"rejected", "at", "via", "rotated", "rotated_at"},
     /// "authenticated_user_id", "identity_error", "client_profile":
-    /// "reader"|"browser", "client_afk": {"identify_presence": null|{...},
+    /// "reader"|"browser", "gateway_observation": "enabled"|"disabled",
+    /// "client_afk": {"identify_presence": null|{...},
     /// "presence_updates_sent": false, ...}, "methods": {"<tool>":
     /// {"supported": bool|"partial", "notes": ...}}, "limitations": [...]}`.
     /// Discord restricts some endpoints to bot tokens (for example the
@@ -35,6 +36,10 @@ impl DiscordReaderTools {
     /// the `credential_rejected` error (with its `action`) in
     /// `identity_error`. Any other identity failure is returned as an error
     /// that carries `credential` beside it.
+    /// `gateway_observation` is the operator's DISCORD_GATEWAY_OBSERVATION
+    /// switch: when `"disabled"`, `get_read_state` never opens a Gateway
+    /// session and answers refresh requests from retained observations with
+    /// `refresh_skipped`.
     #[tool(name = "get_capabilities")]
     pub async fn get_capabilities(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("get_capabilities", json!({})).await

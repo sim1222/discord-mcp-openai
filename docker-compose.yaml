@@ -37,6 +37,12 @@ services:
       DISCORD_BROWSER_USER_AGENT: ${DISCORD_BROWSER_USER_AGENT:-}
       DISCORD_CLIENT_LOCALE: ${DISCORD_CLIENT_LOCALE:-}
       DISCORD_CLIENT_TIMEZONE: ${DISCORD_CLIENT_TIMEZONE:-}
+      # Gateway switch (docs/account-reading-contract.md, "Gateway observation
+      # switch"). `enabled` (default): get_read_state refresh opens one short
+      # Gateway session. `disabled`: the daemon never opens a Gateway session;
+      # refreshes answer from the retained observation with `refresh_skipped`.
+      # Any other value fails startup.
+      DISCORD_GATEWAY_OBSERVATION: ${DISCORD_GATEWAY_OBSERVATION:-enabled}
       DISCORD_READER_SOCKET: /run/discord-reader/reader.sock
       DATABASE_URL: /data/discord.sqlite3
       RUST_LOG: info

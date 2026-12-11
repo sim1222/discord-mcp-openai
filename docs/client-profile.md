@@ -258,8 +258,9 @@ rest are deliberate omissions or not yet implemented.
     `X-Super-Properties` already is, to keep the web client's key order
     (`token`, `capabilities`, `properties`, `presence`, `compress`,
     `client_state`).
-  - Each `get_read_state` makes one short IDENTIFY, READY and close-1000
-    cycle. The web client keeps one long session and resumes it.
+  - Each `get_read_state` refresh makes one short IDENTIFY, READY and
+    close-1000 cycle; with `DISCORD_GATEWAY_OBSERVATION=disabled` it makes
+    none. The web client keeps one long session and resumes it.
 - **Presence.** The IDENTIFY presence is the daemon's choice, not the web
   client's. The web client's IDENTIFY carries the user's status and
   `afk: false` (evidence §2.6); which status it sends on a fresh page's first

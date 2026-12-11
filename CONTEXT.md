@@ -92,6 +92,13 @@ credential, which can rotate. Its Gateway `capabilities` bitfield is not a
 **Capability**.
 _Avoid_: fingerprint (only the browser profile has one), user-agent mode
 
+**Gateway observation switch**:
+The operator's setting that decides whether the daemon may open a Discord
+Gateway session at all. When it is off, a requested refresh is skipped, not
+failed: the answer comes from the retained observation and says it was not
+refreshed.
+_Avoid_: gateway mode, kill flag
+
 ### Failure
 
 **Error source**:
