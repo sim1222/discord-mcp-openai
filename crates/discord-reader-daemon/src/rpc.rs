@@ -13,6 +13,8 @@
 
 use std::{path::Path, time::Duration};
 
+use discord_api::endpoints::MAX_MESSAGES_PER_PAGE;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::{UnixListener, UnixStream};
@@ -445,7 +447,7 @@ fn default_limit() -> u32 {
 }
 
 fn default_thread_limit() -> u32 {
-    100
+    u32::from(MAX_MESSAGES_PER_PAGE)
 }
 
 fn default_context_window() -> u32 {
@@ -589,7 +591,10 @@ pub(crate) fn validate_account_sync(
     params: &AccountSyncParams,
 ) -> Result<crate::account_sync::AccountSyncOptions, RpcError> {
     check_limit(params.max_targets.unwrap_or(50), 1000)?;
-    check_limit(u32::from(params.page_size.unwrap_or(100)), 100)?;
+    check_limit(
+        u32::from(params.page_size.unwrap_or(MAX_MESSAGES_PER_PAGE)),
+        100,
+    )?;
     let valid = |id: &str| {
         !id.is_empty()
             && id.bytes().all(|b| b.is_ascii_digit())
@@ -651,7 +656,7 @@ pub(crate) fn validate_account_sync(
     }
     Ok(crate::account_sync::AccountSyncOptions {
         max_targets: params.max_targets.unwrap_or(50),
-        page_size: params.page_size.unwrap_or(100),
+        page_size: params.page_size.unwrap_or(MAX_MESSAGES_PER_PAGE),
         refresh_inventory: params.refresh_inventory,
         scope: crate::account_sync::AccountScope {
             guild_ids: params.guild_ids.clone(),
@@ -1122,6 +1127,13 @@ mod tests {
         assert_eq!(options.max_body_http_requests, 0);
         assert_eq!(options.scope.guild_ids, Some(vec!["10".into()]));
         assert!(!options.scope.include_dms);
+        assert_eq!(options.page_size, MAX_MESSAGES_PER_PAGE);
+        assert_eq!(
+            validate_account_sync(&AccountSyncParams::default())
+                .unwrap()
+                .page_size,
+            MAX_MESSAGES_PER_PAGE
+        );
     }
 
     #[tokio::test]

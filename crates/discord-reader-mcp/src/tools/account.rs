@@ -47,7 +47,8 @@ pub struct AccountSyncArgs {
     pub concurrency: Option<u32>,
     /// At most this many targets per fair round, 1..1000, default 50.
     pub max_targets: Option<u32>,
-    /// Messages per target page, 1..100, default 100.
+    /// Messages per target page, 1..100, default 50. At most 50 are requested
+    /// per page.
     pub page_size: Option<u32>,
     /// Refresh account inventory first, default true. False resumes known targets.
     pub refresh_inventory: Option<bool>,
@@ -99,6 +100,8 @@ impl DiscordReaderTools {
     /// Report aggregate account ledger counts, listing freshness, missing history and failures.
     /// Detail rows require include_details=true or channel_id, maximum 100 per page.
     /// complete=false includes unknown inventory and history permissions, even if all known targets were checked.
+    /// With Gateway observation disabled, reasons include `active_threads_unobserved`: active threads
+    /// are then found only from starter messages on fetched parent pages.
     #[tool(name = "get_account_coverage")]
     pub async fn get_account_coverage(
         &self,
@@ -123,7 +126,7 @@ impl DiscordReaderTools {
         Parameters(args): Parameters<AccountSyncArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         limit_or(args.max_targets, 50, 1000)?;
-        limit_or(args.page_size, 100, 100)?;
+        limit_or(args.page_size, 50, 100)?;
         let mut value = serde_json::to_value(&args)
             .map_err(|_| ErrorData::internal_error("invalid sync arguments", None))?;
         value["refresh_inventory"] = json!(args.refresh_inventory.unwrap_or(true));

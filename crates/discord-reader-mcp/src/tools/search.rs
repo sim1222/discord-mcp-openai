@@ -38,17 +38,17 @@ pub struct SearchMessagesArgs {
 /// Arguments for `search_server_side`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SearchServerSideArgs {
-    /// Query string (Discord search syntax: phrases in quotes, `OR`, `from:`,
-    /// `mentions:`, `has:`, `before:`/`after:` and friends).
+    /// Free text to search for. Search operators (`from:`, `mentions:`,
+    /// `has:`, `before:`, `after:`, `during:`, `in:`, `pinned:`) are refused
+    /// with invalid_params before anything is sent.
     pub query: String,
-    /// Channel ID to search within. Required: Discord's message search is
-    /// channel-scoped for user accounts.
+    /// Channel ID to search within. Required: the search covers one channel.
     pub channel_id: String,
-    /// How many results to return, 1-25. Defaults to 25.
+    /// Accepted for compatibility, 1-25. Every page is Discord's 25 results.
     pub limit: Option<u32>,
     /// Sort: `timestamp` (default) or `relevance`.
     pub sort: Option<String>,
-    /// `desc` (newest first, default) or `asc`.
+    /// `desc` (newest first, default) or `asc`. `relevance` takes only `desc`.
     pub sort_order: Option<String>,
     /// Resume cursor from a previous call's `next_cursor`.
     pub next_cursor: Option<String>,
@@ -103,11 +103,17 @@ impl DiscordReaderTools {
     /// Returns JSON: `{"results": [{"message": {...}, "context": [...]}],
     /// "total_results": N, "next_cursor": ..., "has_more": bool, "source":
     /// "discord-search", "uncovered_ranges": []}`. Unlike `search_messages`
-    /// this queries Discord, so it finds messages never fetched locally — but
-    /// Discord's message search is channel-scoped for user accounts, so
-    /// `channel_id` is required and results cannot span servers. Supports
-    /// Discord search syntax (quoted phrases, `OR`, `from:`, `mentions:`,
-    /// `has:`, `before:`/`after:`). `next_cursor`/`has_more` page through
+    /// this queries Discord, so it finds messages never fetched locally. It
+    /// searches one channel, as the Discord web client does: a server channel
+    /// through its server's search restricted to that channel, a DM or group
+    /// DM through the channel's own search. `channel_id` is required and
+    /// results cannot span channels. Pages are Discord's 25 results, and
+    /// `next_cursor` steps by 25. The query is free text only: the web
+    /// client turns operators such as `from:` into parameters of their own,
+    /// which this tool does not send, so a query with one is refused.
+    /// While Discord indexes the server (HTTP 202, code 110000) the answer is
+    /// a retryable `index_not_ready` error with `retry_after_ms`, not zero
+    /// results; retry after that wait. `next_cursor`/`has_more` page through
     /// `total_results`; failures (bot-only, forbidden) are reported as
     /// structured errors rather than an empty result. Hits are returned even
     /// when caching them fails; `cache_write: {status, code, retryable}`

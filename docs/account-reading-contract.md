@@ -1,4 +1,4 @@
-# Account-wide reading contract (tool contract revision 9)
+# Account-wide reading contract (tool contract revision 10)
 
 ## Outcomes and acquisition basis
 
@@ -22,11 +22,19 @@ results. `discord_guild_badge_count` remains null with
 starvation. Exhaustive account completion is not proven.** Discovery refreshes
 all returned guilds, DMs/group DMs and their channels. Guild enumeration pages until
 a confirmed short terminal page and records exhaustion or a remaining cursor;
-parent thread search advances
-one page per parent per refresh and saves continuation offsets. Gateway observation
-also adds returned channels and threads to the ledger. Closed DMs, unlisted/private
-or archived threads, index limits, permission changes and current edits/deletions
-remain explicit gaps. `coverage.complete` stays false for account scope.
+parent thread search lists archived threads only (the web client's form), advances
+one page per parent per refresh and saves continuation offsets; a saved offset from
+the earlier order restarts that parent at offset 0. Active threads come from two
+sources that send no extra request: a saved parent-channel page whose starter
+message carries the thread adds it beside its parent in every ledger holding the
+parent, and Gateway observation adds returned channels and threads. With Gateway
+observation off only starter messages remain: forum and media posts and threads
+whose starter message lies outside the fetched pages stay invisible until archived,
+and `get_account_coverage` and `list_threads` add the reason
+`active_threads_unobserved`. Closed DMs, unlisted/private threads, active threads
+missing from both sources, index limits, permission changes and current
+edits/deletions remain explicit gaps. `coverage.complete` stays false for account
+scope.
 
 [Discord Get Channel Messages](https://docs.discord.com/developers/resources/message#get-channel-messages)
 can return an empty array when READ_MESSAGE_HISTORY is missing. A first empty page
@@ -190,7 +198,18 @@ record confirmed intervals through their request cursor boundary, bridging page
 boundaries without assuming consecutive snowflake IDs. Short or empty history
 pages do not fabricate coverage to the beginning of the channel. Historical pages
 do not skip pending incremental ranges by advancing a previously initialized
-incremental cursor.
+incremental cursor. A target with no cursor in its lane reads the channel's newest
+page, never an oldest-first `after=0` page; a newest page restarts backfill directly
+below its oldest message, as a first page does. Pages hold at most 50 messages
+([REST request shapes](rest-request-shapes.md)).
+Revision 10 records these REST request shapes in `get_capabilities`:
+`search_server_side.page_size` is 25, and `list_threads` lists archived threads
+only (filters `archived` and `all`). Live message reads report the page size used
+as `effective_limit`. `search_server_side` takes free text only: a query with a
+search operator (`from:`, `mentions:`, `has:`, `before:`, `after:`, `during:`,
+`in:`, `pinned:`) is refused with `invalid_params` before any request, and a
+search Discord answers while indexing (HTTP 202, code 110000) is the retryable
+error `index_not_ready` with `retry_after_ms`, never zero results.
 
 ## Bounded status inspection
 

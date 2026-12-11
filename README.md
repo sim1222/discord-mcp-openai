@@ -286,6 +286,11 @@ IDENTIFY をまとめて決めるため、これらが食い違うことはあ�
 
 詳細・根拠・残る差分は [docs/client-profile.md](docs/client-profile.md) を参照してください。
 
+REST は Web クライアントと同じ API v9 を使い、パラメータの形も合わせています
+(メッセージ取得は最大 50 件で最新ページから `before=` で遡る、スレッド検索は
+アーカイブ一覧の形、サーバーのチャンネルの検索は guild 検索)。呼び出し種別ごとの
+件数と失われる機能は [docs/rest-request-shapes.md](docs/rest-request-shapes.md) を参照してください。
+
 ### Gateway 観測の停止
 
 `DISCORD_GATEWAY_OBSERVATION` で、daemon が Discord Gateway に接続してよいかを決めます。
@@ -352,14 +357,14 @@ docker compose up -d --build
 | `get_capabilities` | — | 認証方式ごとの対応可否・制約の一覧 (`gateway_observation` を含む) |
 | `get_read_state` | `guild_id?`, `channel_id?`, `refresh=true`, `limit=50`, `cursor?` | Discord由来の件数・既読位置・バージョン (最大100対象/ページ)。Gateway 観測停止中の `refresh=true` は保存済みの観測に `refresh_skipped` を付けて返す |
 | `get_account_coverage` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | 台帳の集計。詳細は対象指定・ページング |
-| `start_account_sync` | `max_targets=50`, `page_size=100`, `refresh_inventory=true` | 未確認優先の公平な永続同期ラウンド |
+| `start_account_sync` | `max_targets=50`, `page_size=50` (1..=100、送信は最大50), `refresh_inventory=true` | 未確認優先の公平な永続同期ラウンド |
 | `cancel_sync` | `job_id` | ローカル同期取消 |
 | `record_inbox_state` | `channel_id`, `message_id`, 通知・対応・完了の確認情報 | 既読と独立したローカル記録 |
 | `list_guilds` | — | 参加中サーバーの列挙 `{"guilds":[{"id","name"}],"cache_write":{...}}`。保存は1トランザクションで、`cache_write` は `ok` / `partial` (`saved`・`failed` 件数付き) / `failed` (保存を確認できない。commit 済みの場合もあり再実行は安全) |
 | `list_channels` | `guild_id` | チャンネル列挙 (活動ID・ID由来の時刻・取得時刻・情報源を含む) |
 | `list_dms` | — | DM / Group DM の列挙 (channel_id / participants / last_message_id)。一時障害時は最後に観測した一覧を `source:"cache"` で返す |
 | `list_changed_channels` | `guild_id?`, `limit=50`, `cursor?` | 保存済み活動IDと同期カーソルの比較 (未同期・活動更新、HTTPなし) |
-| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。保存に失敗しても live のページを返し `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
+| `recent_messages` | `channel_id`, `limit=50` (1..=100) | 最近のメッセージ取得。1 回の取得は live・キャッシュとも最大 50 件で、実際の件数上限を `effective_limit` で返す。保存に失敗しても live のページを返し `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
 | `messages_before` | `channel_id`, `before_message_id`, `limit=50` | 過去方向ページング。保存失敗は `cache_write` で報告。一時障害時はキャッシュ (`stale:true`) |
 | `messages_after` | `channel_id`, `after_message_id`, `limit=50` | 差分取得 (前回以降の新着)。保存失敗は `cache_write`、保存済み範囲を読めない場合は `coverage.error` で報告し live のページは返す。一時障害時はキャッシュ (`stale:true`、`next_after_message_id` は入力IDのまま、キャッシュ閲覧は `cache_next_after_message_id`) |
 | `get_message` | `channel_id`, `message_id` | メッセージ 1 件 (返信先をキャッシュ優先で解決して内包)。一時障害時は同一チャンネルのキャッシュ |
@@ -371,9 +376,9 @@ docker compose up -d --build
 | `list_recent_mentions` | `since_message_id`, `before_message_id?`, `guild_id?`, `channel_id?`, `limit=20` | 高速なキャッシュ限定確認。直接メンション・返信のみ、除外対象を除いた最大200候補走査 (除外行込みで1ページ最大250,000索引エントリ)、本文プレビュー、JSON最大12 KiB。2秒で SQL を中断して読み取り接続を返し `RECENT_MENTIONS_TIMEOUT`、空き接続がなければ即 `CACHE_BUSY`。MCP待機最大3秒 |
 | `list_replies` | 同上 | 自分への返信の一覧。キャッシュ済み返信先の作者で証明した場合は `classification_evidence.reply_target_author_source="cached_target_row"` (`reply_to.referenced` は観測どおり null のまま) |
 | `search_messages` | `query`, `guild_id?`, `channel_id?`, `author_id?`, `after?`, `before?`, `limit=50`, `refresh?`, `next_cursor?` | SQLite FTS5 による全文検索 (キャッシュ対象)。`coverage` を読めない場合は `coverage.error`。`refresh` で取得したページの保存結果は `cache_write` (refresh なしは `null`)、保存失敗でも既存キャッシュを検索 |
-| `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (user account ではチャンネル限定)。ヒットの保存結果は `cache_write` |
-| `read_thread` | `thread_id`, `limit=100` | スレッド読み取り。スレッド情報とメッセージページの保存結果を `cache_write` で集計 (`partial` は `saved`/`failed` 件数付き)。保存に失敗しても live の結果を返す |
-| `list_threads` | `channel_id`, `guild_id?`, `filter?` (active/archived/all), `limit=50`, `cursor?` | 親チャンネルのスレッド検索 (実効上限25件、joined・guild単独は未対応) |
+| `search_server_side` | `query`, `channel_id`, `offset`, `limit`, `sort?`, `sort_order?`, `next_cursor?` | Discord 検索 (1 チャンネル限定)。`query` は自由文のみで、`from:`・`mentions:`・`has:`・`before:`・`after:`・`during:`・`in:`・`pinned:` を含むと送信前に `invalid_params`。サーバーのチャンネルは guild 検索を `channel_id` で絞り、DM / グループ DM はチャンネル検索。`limit` は送らず 1 ページ 25 件、`next_cursor` は 25 刻み、`offset` (RPC のみ) は 25 の倍数。Discord が索引作成中 (HTTP 202 / code 110000、または件数なし) なら 0 件ではなく retryable な `index_not_ready` (`retry_after_ms` 付き、daemon 内では再試行しない)。ヒットの保存結果は `cache_write` |
+| `read_thread` | `thread_id`, `limit=50` | スレッド読み取り (最大 50 件、`effective_limit` を返す)。スレッド情報とメッセージページの保存結果を `cache_write` で集計 (`partial` は `saved`/`failed` 件数付き)。保存に失敗しても live の結果を返す |
+| `list_threads` | `channel_id`, `guild_id?`, `filter?` (archived/all), `limit=50`, `cursor?` | 親チャンネルのアーカイブ済みスレッド検索 (1ページ25件、active・joined・guild単独は未対応) |
 | `get_member` | `guild_id`, `user_id?` | サーバー内の自分の member / roles |
 | `get_sync_status` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | キャッシュの集計。詳細は対象指定・ページング |
 | `start_sync` | `scope?`, `guild_id?`, `channel_ids?`, `max_messages?`, `refetch_before?` | 最新ページ取得、または `scope="refetch"` で旧行のメタデータを限定再取得 |
@@ -487,10 +492,20 @@ docker compose up -d --build
 ### スレッド列挙の範囲
 
 `list_threads` は親チャンネルを指定し、種別0/5/15/16の確認後に
-`GET /channels/{id}/threads/search` を使います。`active` / `archived` / `all`
-を扱い、guild単独・`joined`・未対応の親種別は専用エラーになります。
-実効上限は25件で `effective_limit` を返し、`next_cursor` は同じ親・フィルタ
-のオフセット継続用です。検索中の変更に対する固定スナップショットではありません。
+`GET /channels/{id}/threads/search` を Web クライアントのアーカイブ一覧と同じ形
+(`archived=true&sort_by=last_message_time&sort_order=desc&limit=25&offset=N`) で使います。
+このため列挙できるのはアーカイブ済みスレッドだけです。`archived` / `all` を扱い、
+`all` は `active_threads_not_listed` を理由に含めます。`active`・guild単独・`joined`・
+未対応の親種別は専用エラーになります。
+1ページは常に25件で `effective_limit` を返し、`next_cursor` は同じ親・フィルタ
+のオフセット継続用です。以前の並び順で数えた旧形式のカーソルは `invalid_cursor` になります。
+
+アクティブなスレッドは、追加のリクエストなしで次の 2 経路から見つかります。
+取得済みの親チャンネルのページにスレッドの開始メッセージがあれば、そのスレッドを
+キャッシュし、親が台帳にあるアカウントの同期対象に加えます。もう 1 つは Gateway
+の観測です。`DISCORD_GATEWAY_OBSERVATION=disabled` のときは `list_threads` と
+`get_account_coverage` の理由に `active_threads_unobserved` が付き、フォーラムの投稿や、
+開始メッセージが取得済みページの外にあるスレッドはアーカイブされるまで見えません。検索中の変更に対する固定スナップショットではありません。
 オフセット上限に達しても最後のページは返し、`has_more=true` /
 `next_cursor=null` / `search_window_exhausted=true` で未取得の続きを示します。
 ルートと上限は [Discord OpenAPI仕様](https://github.com/discord/discord-api-spec/blob/main/specs/openapi.json)
@@ -927,7 +942,7 @@ Discord の `code`、200 文字までの `message` だけを出します。本�
   - metrics: `rate_limit_hits` (429 回数)、`rate_limit_waits` / `rate_limit_wait_ms` (429 後の待機)、
     `rate_limit_pre_waits` / `rate_limit_pre_wait_ms` (送信前の既知 cooldown 待ち)、
     `rate_limit_fast_fails` (予算超過で即失敗)。
-- `search_messages` はローカルキャッシュ検索であり、Discord のサーバーサイド検索
-  (`GET /guilds/{id}/messages/search` は user account で利用不可) は使っていない。
+- `search_messages` はローカルキャッシュ検索であり、Discord のサーバーサイド検索は
+  使っていない (Discord 側の検索は `search_server_side`)。
 - メッセージ ID (snowflake) は時系列順と一致するが、桁数が異なる ID の辞書順比較は
   行わず、数値比較で整列している。

@@ -21,6 +21,8 @@ pub mod outbox;
 pub mod recent;
 #[path = "snapshots.rs"]
 pub mod snapshots;
+#[path = "started_threads.rs"]
+mod started_threads;
 #[path = "workflow.rs"]
 pub mod workflow;
 
@@ -670,32 +672,7 @@ impl Store {
     pub fn upsert_channel(&self, channel: &Channel) -> Result<(), StoreError> {
         let mut conn = self.writer()?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO channels (id, guild_id, name, kind, parent_id, topic, last_message_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                guild_id = COALESCE(excluded.guild_id, channels.guild_id),
-                name = COALESCE(excluded.name, channels.name),
-                kind = excluded.kind,
-                parent_id = COALESCE(excluded.parent_id, channels.parent_id),
-                topic = COALESCE(excluded.topic, channels.topic),
-                last_message_id = COALESCE(excluded.last_message_id, channels.last_message_id)",
-            params![
-                channel.id,
-                channel.guild_id,
-                channel.name,
-                channel.kind,
-                channel.parent_id,
-                channel.topic,
-                channel.last_message_id,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE messages SET guild_id=(SELECT guild_id FROM channels WHERE id=?1)
-             WHERE channel_id=?1 AND guild_id IS NULL
-               AND EXISTS(SELECT 1 FROM channels WHERE id=?1 AND guild_id IS NOT NULL)",
-            [&channel.id],
-        )?;
+        persist_channel(&tx, channel)?;
         tx.commit()?;
         Ok(())
     }
@@ -1042,6 +1019,7 @@ impl Store {
             }
             persist_message(&tx, message, fetched_at)?;
         }
+        started_threads::record_started_threads(&tx, channel, messages, fetched_at)?;
         if let (Some(low), Some(high)) = (
             messages.iter().min_by_key(|m| snowflake_num(&m.id)),
             messages.iter().max_by_key(|m| snowflake_num(&m.id)),
@@ -1603,6 +1581,37 @@ fn upsert_guild_row(conn: &Connection, guild: &Guild) -> Result<(), StoreError> 
         "INSERT INTO guilds (id, name) VALUES (?1, ?2)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name",
         params![guild.id, guild.name.clone().unwrap_or_default()],
+    )?;
+    Ok(())
+}
+
+/// Upsert one channel row and give its guild to cached messages that lack one.
+fn persist_channel(conn: &Connection, channel: &Channel) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO channels (id, guild_id, name, kind, parent_id, topic, last_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            guild_id = COALESCE(excluded.guild_id, channels.guild_id),
+            name = COALESCE(excluded.name, channels.name),
+            kind = excluded.kind,
+            parent_id = COALESCE(excluded.parent_id, channels.parent_id),
+            topic = COALESCE(excluded.topic, channels.topic),
+            last_message_id = COALESCE(excluded.last_message_id, channels.last_message_id)",
+        params![
+            channel.id,
+            channel.guild_id,
+            channel.name,
+            channel.kind,
+            channel.parent_id,
+            channel.topic,
+            channel.last_message_id,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE messages SET guild_id=(SELECT guild_id FROM channels WHERE id=?1)
+         WHERE channel_id=?1 AND guild_id IS NULL
+           AND EXISTS(SELECT 1 FROM channels WHERE id=?1 AND guild_id IS NOT NULL)",
+        [&channel.id],
     )?;
     Ok(())
 }

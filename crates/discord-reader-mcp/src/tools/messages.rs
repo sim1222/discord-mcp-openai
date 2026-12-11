@@ -15,7 +15,8 @@ use super::{limit_or, window_or, DiscordReaderTools};
 pub struct RecentMessagesArgs {
     /// Channel ID (text channel, thread, or DM channel).
     pub channel_id: String,
-    /// How many messages to return, 1-100. Defaults to 50.
+    /// How many messages to return, 1-100. Defaults to 50. One live read
+    /// returns at most 50; page on for more.
     pub limit: Option<u32>,
 }
 
@@ -26,7 +27,8 @@ pub struct MessagesBeforeArgs {
     pub channel_id: String,
     /// Return messages older than this message ID.
     pub before_message_id: String,
-    /// How many messages to return, 1-100. Defaults to 50.
+    /// How many messages to return, 1-100. Defaults to 50. One live read
+    /// returns at most 50; page on for more.
     pub limit: Option<u32>,
 }
 
@@ -59,7 +61,8 @@ pub struct MessagesAfterArgs {
     pub channel_id: String,
     /// Return messages newer than this message ID (exclusive).
     pub after_message_id: String,
-    /// How many messages to return, 1-100. Defaults to 50.
+    /// How many messages to return, 1-100. Defaults to 50. One live read
+    /// returns at most 50; page on for more.
     pub limit: Option<u32>,
 }
 
@@ -94,7 +97,9 @@ pub struct GetMessageEventsArgs {
 impl DiscordReaderTools {
     /// Read the most recent messages of a channel.
     ///
-    /// Returns JSON: `{"channel_id": "...", "messages": [...]}` where each
+    /// Returns JSON: `{"channel_id": "...", "messages": [...],
+    /// "effective_limit": N}` where `effective_limit` is the page size used
+    /// (at most 50, live or cached) and each
     /// message has `id`, `channel_id`, `guild_id`, `author` (`id`, `name`),
     /// `timestamp`, `content`, optional `reply_to`, and minimal
     /// `attachments` / `embeds` metadata. Fetched messages are cached
@@ -119,7 +124,8 @@ impl DiscordReaderTools {
     ///
     /// Returns messages older than `before_message_id`, newest first. Pass
     /// the oldest message ID you have seen to continue deeper into history.
-    /// Live pages carry `cache_write` as in `recent_messages`.
+    /// Live pages carry `cache_write` and `effective_limit` as in
+    /// `recent_messages`.
     #[tool(name = "messages_before")]
     pub async fn messages_before(
         &self,
@@ -191,13 +197,14 @@ impl DiscordReaderTools {
     /// Fetch messages posted after a given message ID (differential sync).
     ///
     /// Returns JSON: `{"channel_id": "...", "messages": [...],
-    /// "next_after_message_id": "...", "has_more": bool,
+    /// "effective_limit": N, "next_after_message_id": "...", "has_more": bool,
     /// "covered_from": ..., "covered_to": ..., "coverage":
     /// {"ranges": [...], "gaps": [...], "has_gaps": bool, "complete": false}}`.
     /// The boundary is exclusive; results are newest first. Continue by
     /// passing `next_after_message_id` as `after_message_id` (not next_cursor).
     /// It is the highest returned ID, or the input ID on an empty page.
-    /// A full page conservatively sets has_more=true; the next may be empty.
+    /// A full page of `effective_limit` (at most 50) conservatively sets
+    /// has_more=true; the next may be empty.
     /// covered_from/to are this page's minimum/maximum observed IDs, null
     /// when empty. Coverage ranges are stored observations, not proof of
     /// complete history; gaps identify unproven intervals between them.

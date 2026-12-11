@@ -819,6 +819,12 @@ impl Store {
             }
             persist_message(&tx, message, &checkpoint.checked_at)?;
         }
+        super::started_threads::record_started_threads(
+            &tx,
+            channel,
+            messages,
+            &checkpoint.checked_at,
+        )?;
         if let (Some(oldest), Some(newest)) = (messages.last(), messages.first()) {
             let (lower, upper) = checkpoint
                 .page_interval

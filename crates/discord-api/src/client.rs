@@ -117,6 +117,8 @@ pub enum DiscordError {
     WriteMethodForbidden(String),
     #[error("invalid discord identifier: {0:?}")]
     InvalidIdentifier(String),
+    #[error("message page of {0} exceeds the {max} messages this client reads at once", max = crate::endpoints::MAX_MESSAGES_PER_PAGE)]
+    MessagePageTooLarge(u8),
     #[error("discord credential is empty")]
     EmptyToken,
     #[error("discord credential is malformed")]

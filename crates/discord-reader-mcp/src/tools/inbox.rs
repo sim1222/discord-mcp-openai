@@ -26,7 +26,7 @@ pub struct InboxFilterArgs {
     pub before: Option<String>,
     /// How many results to return, 1-100. Defaults to 50.
     pub limit: Option<u32>,
-    /// When true, fetch the newest 100 messages of each selected channel
+    /// When true, fetch the newest 50 messages of each selected channel
     /// before classifying. This is not a requested-period backfill.
     pub refresh: Option<bool>,
     /// Resume cursor from a previous call's `next_cursor`.

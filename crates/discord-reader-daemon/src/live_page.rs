@@ -1,7 +1,7 @@
 //! A page of channel history fetched live, validated against the request
 //! that produced it, and the coverage it proves once saved.
 
-use discord_api::types::Message;
+use discord_api::{endpoints::MAX_MESSAGES_PER_PAGE, types::Message};
 use discord_store::{Store, StoreError};
 
 /// Why a live page cannot be trusted as an answer to its request.
@@ -38,7 +38,7 @@ impl LivePage {
         after: Option<u64>,
         limit: u32,
     ) -> Result<Self, InvalidPage> {
-        let requested = limit.min(100) as usize;
+        let requested = limit.min(u32::from(MAX_MESSAGES_PER_PAGE)) as usize;
         if requested > 0 && messages.len() > requested {
             return Err(InvalidPage::TooManyMessages);
         }
