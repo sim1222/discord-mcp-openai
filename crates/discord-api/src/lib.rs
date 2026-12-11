@@ -14,9 +14,13 @@
 //! * [`rate_limit::RateLimiter`] enforces a small concurrency cap, per-bucket
 //!   and global cooldowns from Discord's rate limit headers / `429` bodies,
 //!   and keeps a permit free for [`RequestPriority::Interactive`] calls.
+//! * [`ClientProfile`] decides how the client presents itself: one profile
+//!   drives the REST `User-Agent` and headers, the Gateway handshake and
+//!   IDENTIFY. The crate never reads the environment to choose it.
 
 pub mod account_observation;
 pub mod client;
+pub mod client_profile;
 pub mod credential;
 pub mod endpoints;
 pub mod error;
@@ -24,6 +28,7 @@ pub mod rate_limit;
 pub mod types;
 
 pub use client::{DiscordClient, DiscordError, SharedDiscordClient, Token, TokenKind};
+pub use client_profile::{BrowserFingerprint, ClientProfile, ClientProfileError, LaunchIds};
 pub use credential::{CredentialRejection, CredentialStatus, RejectionEvidence};
 pub use endpoints::DiscordRequest;
 pub use error::{ApiError, BucketWait, ClientMetrics, ErrorSource, MetricsSnapshot};

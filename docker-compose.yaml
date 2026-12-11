@@ -23,6 +23,19 @@ services:
       DISCORD_TOKEN_FILE: /run/secrets/discord_token
       # `user` for a user (self) account token, `bot` for a bot token.
       DISCORD_TOKEN_KIND: user
+      # How the daemon presents itself to Discord (docs/client-profile.md).
+      # `reader` (default) names itself as automation. `browser` mimics the
+      # Discord web client in Edge (default) or Chrome on Linux and needs
+      # DISCORD_TOKEN_KIND=user.
+      # Automating a user account breaks Discord's Terms of Service under
+      # either profile; mimicking the official client does not make it allowed.
+      # DISCORD_CLIENT_PROFILE: browser
+      # Browser-only overrides. The defaults were captured 2026-12-11 and go
+      # stale; match the locale and time zone to the browser you log in with.
+      # DISCORD_CLIENT_BUILD_NUMBER: "692354"
+      # DISCORD_BROWSER_USER_AGENT: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+      # DISCORD_CLIENT_LOCALE: en-US
+      # DISCORD_CLIENT_TIMEZONE: Asia/Tokyo
       DISCORD_READER_SOCKET: /run/discord-reader/reader.sock
       DATABASE_URL: /data/discord.sqlite3
       RUST_LOG: info

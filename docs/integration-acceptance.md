@@ -92,6 +92,12 @@ The review does not replace runtime or mobile-device testing.
 | 41 | No fixed status, settings, artificial activity, read ACK | PASS source and API operation-boundary test | AFK experiment not enabled |
 | 42 | Authorized locked-device DM push and call A/B | NOT RUN | Requires separately authorized people, targets, times and device conditions |
 
+Rows 40 and 41 describe the revision recorded here, which had no client profile;
+they still hold for the default `reader` profile, which sends no presence. The
+[`browser` client profile](client-profile.md), added later, puts one fixed presence
+in IDENTIFY (`status:"unknown"`, `afk:true`). It still sends no OP3, settings
+change, activity or ACK. No acceptance run covers the `browser` profile.
+
 ## Gateway and local workflow boundaries
 
 Gateway connection plus observation has a 30-second budget. Cleanup has its own
@@ -100,7 +106,9 @@ handshake. Dropping or aborting the caller closes its result receiver; the worke
 then ends observation and performs cleanup. Heartbeats run in that worker's read
 loop, with no separately persistent heartbeat task. Cleanup logs only fixed
 operation/outcome categories. Client AFK remains unsupported; no OP3, fixed status,
-REST setting change, fake input, or application activity was added.
+REST setting change, fake input, or application activity was added. The later
+`browser` client profile adds only a fixed IDENTIFY presence and still no OP3 (see
+the note under the table above).
 
 Outbox delivery is local bookkeeping only. `claimed` expires safely before send
 begins; `sending` expiry becomes `ambiguous_delivery`, requiring receipt reconciliation

@@ -49,8 +49,9 @@ Secure MCP Tunnel → ChatGPT
 
 - 書き込み API を実装しない (存在させない)
 - 常時巡回は行わない。通常は遅延取得し、明示的な `start_account_sync` の要求時だけ、上限付きのバックフィル・差分取得を進める
-- Gateway は明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat に限定し、ACK は送らない
+- Gateway は明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat に限定し、ACK も presence 更新 (op 3) も送らない
 - 429 を必ず尊重し、同時リクエスト数を小さく保つ
+- 既定のクライアントプロファイル `reader` は User-Agent と IDENTIFY で自動化ツールであることを名乗る。`browser` プロファイルは公式 Web クライアントを模倣するが、規約上のリスクは消えない ([クライアントプロファイル](#クライアントプロファイル))
 
 利用は自己責任で、Discord の利用規約・アカウント運用ポリシーを確認してください。
 
@@ -261,6 +262,29 @@ unit は `NoNewPrivileges` / `PrivateTmp` / `ProtectSystem=strict` / `ProtectHom
 
 `DISCORD_TOKEN_KIND=user` (デフォルト) で Authorization ヘッダはトークンそのまま、
 `bot` の場合は `Bot ` 付きになります。
+
+### クライアントプロファイル
+
+daemon が Discord に対してどう名乗るかを `DISCORD_CLIENT_PROFILE` で切り替えます。
+1 つのプロファイルが REST の User-Agent・追加ヘッダ、Gateway の URL・handshake ヘッダ・
+IDENTIFY をまとめて決めるため、これらが食い違うことはありません。
+
+| 変数 | 意味 | 既定値 |
+| --- | --- | --- |
+| `DISCORD_CLIENT_PROFILE` | `reader` (自動化ツールとして名乗る、従来どおり) か `browser` (Linux の Edge / Chrome で動く Discord Web クライアントを模倣)。それ以外の値は起動失敗 | `reader` |
+| `DISCORD_CLIENT_BUILD_NUMBER` | browser のみ。Web クライアントの build number (正の整数) | `692354` |
+| `DISCORD_BROWSER_USER_AGENT` | browser のみ。Linux 版 Edge か Chrome の短縮 User-Agent に限る。`browser`・`browser_version`・`Sec-CH-UA` はここから導出 | Linux 版 Edge 159 |
+| `DISCORD_CLIENT_LOCALE` | browser のみ。`ja`・`en-US`・`zh-TW` などの Discord の UI ロケールコード。`X-Discord-Locale` にそのまま送り、`Accept-Language` もここから作る | `en-US` |
+| `DISCORD_CLIENT_TIMEZONE` | browser のみ。`Asia/Tokyo` などの IANA タイムゾーン名 | `UTC` |
+
+- `browser` は `DISCORD_TOKEN_KIND=user` のときだけ使えます。
+- 既定値は 2026-12-11 に採取したもので、build number とブラウザのバージョンは古くなります。
+- locale とタイムゾーンは、ログインに使ったブラウザに合わせてください。
+- `browser` では IDENTIFY に `{"status":"unknown","since":0,"activities":[],"afk":true}` の presence を付けます。これは Web クライアントの再現ではなく daemon 側の選択です。`unknown` なら自分のステータス設定が上書きされず、`afk` ならスマホへの通知が止まらない、という狙いですが、どちらも推測で未検証です。presence 更新 (op 3) はどちらのプロファイルでも送りません。
+- **ユーザーアカウントの自動化は、どのプロファイルでも Discord の利用規約違反です。** 模倣によってセッションが盗用と判定される可能性は下がるかもしれませんが、アカウント停止のリスクはなくなりません。
+- TLS (rustls)、HTTP/1.1、Gateway 圧縮なし、などヘッダでは埋まらない差分が残ります。`Sec-CH-UA` は実測値ではなく UA からの導出値です。
+
+詳細・根拠・残る差分は [docs/client-profile.md](docs/client-profile.md) を参照してください。
 
 ---
 

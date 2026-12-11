@@ -1,6 +1,8 @@
 //! Account read-state observations from Discord's user Gateway.
 
-use crate::{credential::CredentialRejection, types::Channel, Token};
+use crate::{
+    client_profile::ClientProfile, credential::CredentialRejection, types::Channel, Token,
+};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -240,7 +242,10 @@ impl AccountObservation {
 
 // No generic opcode or arbitrary data operation exists at the send boundary.
 enum GatewayReadOperation<'a> {
-    Identify(&'a Token),
+    Identify {
+        token: &'a Token,
+        profile: &'a ClientProfile,
+    },
     Heartbeat(Option<u64>),
 }
 
@@ -248,11 +253,17 @@ impl GatewayReadOperation<'_> {
     fn payload(&self) -> Value {
         match self {
             Self::Heartbeat(seq) => json!({"op":1,"d":seq}),
-            Self::Identify(token) => json!({"op":2,"d":{
-                "token":token.expose(),"capabilities":1734653,
-                "properties":{"os":"linux","browser":"Discord Reader","device":"Discord Reader"},
-                "compress":false,"client_state":{"guild_versions":{}}
-            }}),
+            Self::Identify { token, profile } => {
+                let mut d = json!({
+                    "token":token.expose(),"capabilities":profile.capabilities(),
+                    "properties":profile.identify_properties(),
+                    "compress":false,"client_state":{"guild_versions":{}}
+                });
+                if let Some(presence) = profile.identify_presence() {
+                    d["presence"] = presence;
+                }
+                json!({"op":2,"d":d})
+            }
         }
     }
 }
@@ -260,25 +271,37 @@ impl GatewayReadOperation<'_> {
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Observe the account through one Gateway session identified with `credential`.
+/// Observe the account through one Gateway session identified with
+/// `credential` and presented as `profile`.
 ///
 /// The session runs in its own task and settles READY and close outcomes
 /// through `credential` before answering, so dropping this future never
 /// loses a token rotation or a rejection.
 pub(crate) async fn observe(
     credential: Arc<dyn GatewayCredential>,
+    profile: &ClientProfile,
 ) -> Result<AccountObservation, ObservationError> {
+    let profile = profile.clone();
+    let request = gateway_request(&profile)?;
     let (response, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + OBSERVATION_TIMEOUT;
         let mut response = response;
         let connection = tokio::select! {
             _ = response.closed() => return,
-            result = tokio::time::timeout_at(deadline, tokio_tungstenite::connect_async("wss://gateway.discord.gg/?v=9&encoding=json")) => result,
+            result = tokio::time::timeout_at(deadline, tokio_tungstenite::connect_async(request)) => result,
         };
         match connection {
             Ok(Ok((socket, _))) => {
-                observe_socket(socket, credential, response, deadline, CLEANUP_TIMEOUT).await;
+                observe_socket(
+                    socket,
+                    credential,
+                    profile,
+                    response,
+                    deadline,
+                    CLEANUP_TIMEOUT,
+                )
+                .await;
             }
             Ok(Err(error)) => {
                 let error = upgrade_failure(error);
@@ -292,6 +315,27 @@ pub(crate) async fn observe(
         }
     });
     receiver.await.unwrap_or(Err(ObservationError::Transport))
+}
+
+/// The WebSocket upgrade request for `profile`'s Gateway URL and headers.
+fn gateway_request(
+    profile: &ClientProfile,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ObservationError> {
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::{HeaderName, HeaderValue},
+    };
+    let mut request = profile
+        .gateway_url()
+        .into_client_request()
+        .map_err(|_| ObservationError::Transport)?;
+    for (name, value) in profile.gateway_handshake_headers() {
+        let value = HeaderValue::from_str(&value).map_err(|_| ObservationError::Transport)?;
+        request
+            .headers_mut()
+            .insert(HeaderName::from_static(name), value);
+    }
+    Ok(request)
 }
 
 /// Keep the HTTP status of a refused upgrade; other connect failures are transport.
@@ -358,11 +402,12 @@ impl From<ObservationError> for SessionError {
     }
 }
 
-/// Run one session on a connected socket: settle its outcome through
-/// `credential`, answer the caller, then close the socket.
+/// Run one session on a connected socket, presented as `profile`: settle its
+/// outcome through `credential`, answer the caller, then close the socket.
 async fn observe_socket<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     credential: Arc<dyn GatewayCredential>,
+    profile: ClientProfile,
     mut response: tokio::sync::oneshot::Sender<Result<AccountObservation, ObservationError>>,
     deadline: tokio::time::Instant,
     cleanup_timeout: Duration,
@@ -371,7 +416,7 @@ async fn observe_socket<S>(
 {
     let outcome = {
         let abandoned = std::pin::pin!(response.closed());
-        let session = receive_ready_events(&mut socket, &*credential, abandoned);
+        let session = receive_ready_events(&mut socket, &*credential, &profile, abandoned);
         tokio::time::timeout_at(deadline, session)
             .await
             .unwrap_or(Err(SessionError::Failed(ObservationError::Timeout)))
@@ -472,12 +517,32 @@ pub(crate) mod test_gateway {
         (client, server)
     }
 
-    /// Run one session on `socket` as [`observe`] does once connected.
-    /// Dropping the answer is the caller giving up; the task ends when the
-    /// session, including its cleanup, is over.
+    /// Run one reader-profile session on `socket` as [`observe`] does once
+    /// connected. Dropping the answer is the caller giving up; the task ends
+    /// when the session, including its cleanup, is over.
     pub(crate) fn spawn_session<S>(
         socket: tokio_tungstenite::WebSocketStream<S>,
         credential: Arc<dyn GatewayCredential>,
+        observation_timeout: Duration,
+        cleanup_timeout: Duration,
+    ) -> (Answer, tokio::task::JoinHandle<()>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        spawn_session_as(
+            socket,
+            credential,
+            ClientProfile::Reader,
+            observation_timeout,
+            cleanup_timeout,
+        )
+    }
+
+    /// [`spawn_session`] presented as `profile`.
+    pub(crate) fn spawn_session_as<S>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        credential: Arc<dyn GatewayCredential>,
+        profile: ClientProfile,
         observation_timeout: Duration,
         cleanup_timeout: Duration,
     ) -> (Answer, tokio::task::JoinHandle<()>)
@@ -488,6 +553,7 @@ pub(crate) mod test_gateway {
         let session = tokio::spawn(observe_socket(
             socket,
             credential,
+            profile,
             response,
             tokio::time::Instant::now() + observation_timeout,
             cleanup_timeout,
@@ -498,6 +564,15 @@ pub(crate) mod test_gateway {
     /// Send HELLO; returns the op of the client's next text frame, or
     /// `None` when the client closed instead.
     pub(crate) async fn hello(server: &mut Socket, heartbeat_interval: u64) -> Option<u64> {
+        hello_answer(server, heartbeat_interval).await?["op"].as_u64()
+    }
+
+    /// Send HELLO; returns the client's next text frame, normally IDENTIFY,
+    /// or `None` when the client closed instead.
+    pub(crate) async fn hello_answer(
+        server: &mut Socket,
+        heartbeat_interval: u64,
+    ) -> Option<Value> {
         server
             .send(Frame::Text(
                 json!({"op":10,"d":{"heartbeat_interval":heartbeat_interval}})
@@ -507,7 +582,7 @@ pub(crate) mod test_gateway {
             .await
             .unwrap();
         match server.next().await?.ok()? {
-            Frame::Text(text) => serde_json::from_str::<Value>(&text).ok()?["op"].as_u64(),
+            Frame::Text(text) => serde_json::from_str(&text).ok(),
             _ => None,
         }
     }
@@ -541,6 +616,7 @@ pub(crate) mod test_gateway {
 async fn receive_ready_events<S, A>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     credential: &dyn GatewayCredential,
+    profile: &ClientProfile,
     mut abandoned: Pin<&mut A>,
 ) -> Result<AccountObservation, SessionError>
 where
@@ -596,10 +672,13 @@ where
                 })?;
                 socket
                     .send(Frame::Text(
-                        GatewayReadOperation::Identify(&token)
-                            .payload()
-                            .to_string()
-                            .into(),
+                        GatewayReadOperation::Identify {
+                            token: &token,
+                            profile,
+                        }
+                        .payload()
+                        .to_string()
+                        .into(),
                     ))
                     .await
                     .map_err(|_| ObservationError::Transport)?;
@@ -707,14 +786,205 @@ mod tests {
         assert!(!s.inventory_complete);
     }
 
+    fn browser_profile() -> ClientProfile {
+        ClientProfile::Browser(
+            crate::client_profile::BrowserFingerprint::new(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+                692_354,
+                "en-US",
+                "UTC",
+                crate::client_profile::LaunchIds::generate(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Exhaustive on purpose: a new outbound operation must be added here.
+    fn opcode(operation: &GatewayReadOperation<'_>) -> u64 {
+        match operation {
+            GatewayReadOperation::Identify { .. } => 2,
+            GatewayReadOperation::Heartbeat(_) => 1,
+        }
+    }
+
     #[test]
     fn outbound_operations_cannot_express_ack_or_presence_updates() {
-        assert_eq!(GatewayReadOperation::Heartbeat(None).payload()["op"], 1);
         let token = crate::Token::new("secret-value").unwrap();
-        let payload = GatewayReadOperation::Identify(&token).payload();
-        assert_eq!(payload["op"], 2);
-        assert!(payload["d"].get("presence").is_none());
-        assert!(payload["d"].get("intents").is_none());
+        let away = json!({"status":"unknown","since":0,"activities":[],"afk":true});
+        for (profile, identify_presence) in [
+            (ClientProfile::Reader, None),
+            (browser_profile(), Some(&away)),
+        ] {
+            for operation in [
+                GatewayReadOperation::Heartbeat(None),
+                GatewayReadOperation::Identify {
+                    token: &token,
+                    profile: &profile,
+                },
+            ] {
+                let payload = operation.payload();
+                assert_eq!(payload["op"], opcode(&operation));
+                assert!(payload["d"].get("intents").is_none());
+                let expected_presence = match operation {
+                    GatewayReadOperation::Identify { .. } => identify_presence,
+                    GatewayReadOperation::Heartbeat(_) => None,
+                };
+                assert_eq!(payload["d"].get("presence"), expected_presence);
+            }
+        }
+    }
+
+    #[test]
+    fn reader_identify_is_pinned_byte_for_byte() {
+        let token = crate::Token::new("secret-value").unwrap();
+        let identify = GatewayReadOperation::Identify {
+            token: &token,
+            profile: &ClientProfile::Reader,
+        };
+        assert_eq!(
+            identify.payload().to_string(),
+            r#"{"d":{"capabilities":1734653,"client_state":{"guild_versions":{}},"compress":false,"properties":{"browser":"Discord Reader","device":"Discord Reader","os":"linux"},"token":"secret-value"},"op":2}"#
+        );
+    }
+
+    #[test]
+    fn browser_identify_declares_away_presence_and_profile_properties() {
+        let token = crate::Token::new("secret-value").unwrap();
+        let profile = browser_profile();
+        let payload = GatewayReadOperation::Identify {
+            token: &token,
+            profile: &profile,
+        }
+        .payload();
+        assert_eq!(
+            payload["d"]["presence"],
+            json!({"status":"unknown","since":0,"activities":[],"afk":true})
+        );
+        assert_eq!(payload["d"]["properties"], profile.identify_properties());
+        assert_eq!(payload["d"]["capabilities"], profile.capabilities());
+        assert_eq!(payload["d"]["compress"], false);
+        assert_eq!(payload["d"]["client_state"], json!({"guild_versions":{}}));
+        assert_eq!(payload["d"]["token"], "secret-value");
+        assert_eq!(
+            payload["d"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "capabilities",
+                "client_state",
+                "compress",
+                "presence",
+                "properties",
+                "token"
+            ]
+        );
+    }
+
+    /// Path, query and headers of the upgrade request `profile` puts on the wire.
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
+    async fn handshake_on_the_wire(
+        profile: &ClientProfile,
+    ) -> (String, std::collections::BTreeMap<String, String>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (seen, captured) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let callback = |request: &Request, response: Response| {
+                let headers = request
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+                    .collect();
+                let _ = seen.send((request.uri().to_string(), headers));
+                Ok(response)
+            };
+            tokio_tungstenite::accept_hdr_async(server_io, callback)
+                .await
+                .unwrap()
+        });
+        let request = gateway_request(profile).unwrap();
+        let (_client, _) = tokio_tungstenite::client_async(request, client_io)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        captured.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reader_handshake_is_unchanged() {
+        let (uri, headers) = handshake_on_the_wire(&ClientProfile::Reader).await;
+        assert_eq!(uri, "/?v=9&encoding=json");
+        assert_eq!(headers["host"], "gateway.discord.gg");
+        assert_eq!(
+            headers.keys().collect::<Vec<_>>(),
+            [
+                "connection",
+                "host",
+                "sec-websocket-key",
+                "sec-websocket-version",
+                "upgrade"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_handshake_carries_user_agent_and_origin() {
+        let profile = browser_profile();
+        let (uri, headers) = handshake_on_the_wire(&profile).await;
+        assert_eq!(uri, "/?encoding=json&v=9");
+        assert_eq!(
+            headers.keys().collect::<Vec<_>>(),
+            [
+                "accept-encoding",
+                "accept-language",
+                "cache-control",
+                "connection",
+                "host",
+                "origin",
+                "pragma",
+                "sec-websocket-key",
+                "sec-websocket-version",
+                "upgrade",
+                "user-agent"
+            ]
+        );
+        assert_eq!(headers["user-agent"], profile.user_agent());
+        assert_eq!(headers["origin"], "https://discord.com");
+        assert_eq!(headers["pragma"], "no-cache");
+        assert_eq!(headers["cache-control"], "no-cache");
+        assert_eq!(headers["accept-language"], "en-US,en;q=0.9");
+        assert_eq!(headers["accept-encoding"], "gzip, deflate, br, zstd");
+    }
+
+    #[tokio::test]
+    async fn browser_identify_reaches_the_socket() {
+        let (client, mut server) = test_gateway::connection().await;
+        let profile = browser_profile();
+        let credential = Arc::new(crate::credential::Credential::new(
+            Token::new("test-token").unwrap(),
+            crate::TokenKind::User,
+        ));
+        let (_answer, _session) = test_gateway::spawn_session_as(
+            client,
+            credential,
+            profile.clone(),
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        );
+        server
+            .send(Frame::Text(
+                json!({"op":10,"d":{"heartbeat_interval":10000}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let identify = server.next().await.unwrap().unwrap();
+        let identify: Value = serde_json::from_str(identify.to_text().unwrap()).unwrap();
+        assert_eq!(identify["op"], 2);
+        assert_eq!(
+            identify["d"]["presence"],
+            profile.identify_presence().unwrap()
+        );
+        assert_eq!(identify["d"]["properties"], profile.identify_properties());
     }
 
     #[test]

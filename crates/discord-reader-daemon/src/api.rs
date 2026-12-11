@@ -1858,6 +1858,10 @@ impl ReaderApi for DaemonApi {
             }
         };
         let user_auth = self.client.token_kind() == discord_api::TokenKind::User;
+        let profile = self.client.client_profile();
+        // No profile sends a presence update operation; the browser profile
+        // declares a fixed away presence inside IDENTIFY only.
+        let identify_presence = profile.identify_presence();
         let schema_version = self
             .on_cache(cache_task::INTERACTIVE_BUDGET, |store| {
                 store.schema_version().map_err(store_error)
@@ -1865,13 +1869,14 @@ impl ReaderApi for DaemonApi {
             .await?;
         Ok(json!({
             "auth": if user_auth {"user"} else {"bot"},
+            "client_profile": profile.name(),
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
             "credential":self.client.credential_status(),
             "read_state":{"supported":user_auth,"source":"discord_gateway_ready","discord_mention_count_supported":user_auth,"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":if user_auth{Value::Null}else{json!("user_authentication_required")}},
             "events":{"supported":"partial","mode":"on_demand_ready_snapshot","continuous_subscription":false,"reason":"continuous_event_subscription_not_implemented"},
-            "client_afk":{"supported":false,"enabled":false,"reason":"insufficient_session_state","presence_updates_sent":false,"mobile_push_recovery_verified":false,"mobile_call_recovery_verified":false},
+            "client_afk":{"supported":false,"enabled":false,"reason":"insufficient_session_state","presence_updates_sent":false,"identify_presence":identify_presence,"mobile_push_recovery_verified":false,"mobile_call_recovery_verified":false},
             "message_change_detection":{"continuous_coverage":false,"observed_before_deletion_guaranteed":false,"edits":"explicit_refetch_only","deletions":"explicit_evidence_only","reason":"changes_between_observations_and_pre_observation_deletion_not_guaranteed"},
             "methods": {
                 "ping": {"supported": true},
@@ -4038,6 +4043,50 @@ mod tests {
             "refetch_before"
         );
         assert_eq!(value["methods"]["list_threads"]["requires"], "channel_id");
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn capabilities_state_the_presence_each_client_profile_declares() {
+        let mock = spawn_mock(VecDeque::new()).await;
+        let (reader, store) = api_for(&mock.base);
+        *reader.me_id.lock().unwrap() = Some("7".into());
+        let value = reader.get_capabilities().await.unwrap();
+        assert_eq!(value["client_profile"], "reader");
+        assert_eq!(value["client_afk"]["presence_updates_sent"], false);
+        assert_eq!(value["client_afk"]["identify_presence"], Value::Null);
+
+        let fingerprint = discord_api::BrowserFingerprint::new(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+            692_354,
+            "en-US",
+            "UTC",
+            discord_api::LaunchIds::generate(),
+        )
+        .unwrap();
+        let client = DiscordClient::with_options(
+            Token::new(SECRET).unwrap(),
+            TokenKind::User,
+            mock.base.clone(),
+            2,
+        )
+        .unwrap()
+        .with_client_profile(discord_api::ClientProfile::Browser(fingerprint))
+        .unwrap();
+        let browser = DaemonApi::new(Arc::new(client), store);
+        *browser.me_id.lock().unwrap() = Some("7".into());
+        let value = browser.get_capabilities().await.unwrap();
+        assert_eq!(value["client_profile"], "browser");
+        assert_eq!(value["client_afk"]["presence_updates_sent"], false);
+        assert!(value["client_afk"]
+            .get("presence_sent_only_in_identify")
+            .is_none());
+        assert_eq!(
+            value["client_afk"]["identify_presence"],
+            json!({"status":"unknown","since":0,"activities":[],"afk":true})
+        );
+        assert_eq!(value["client_afk"]["mobile_push_recovery_verified"], false);
+        assert!(!value.to_string().contains(SECRET));
         assert!(mock.requests.lock().unwrap().is_empty());
     }
 
