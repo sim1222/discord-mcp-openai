@@ -1,0 +1,287 @@
+# Client profile
+
+The client profile decides how the daemon presents itself to Discord. One
+profile drives four surfaces together, so they cannot disagree:
+
+- the REST `User-Agent` and extra headers;
+- the Gateway URL;
+- the WebSocket handshake headers;
+- the Gateway IDENTIFY payload.
+
+The evidence behind the browser values is in
+[client-profile-evidence.md](client-profile-evidence.md). Labels such as
+[L], [S] and [I] below refer to that document: live first-party, third-party,
+and inferred.
+
+## Choosing a profile
+
+| Variable | Profile | Meaning | Default |
+|---|---|---|---|
+| `DISCORD_CLIENT_PROFILE` | both | `reader` or `browser`, case-insensitive. An empty value counts as unset. Any other value stops startup. | `reader` |
+| `DISCORD_CLIENT_BUILD_NUMBER` | browser | The web client's build number. It must be a positive integer. | `692354` |
+| `DISCORD_BROWSER_USER_AGENT` | browser | The browser User-Agent: the reduced Edge or Chrome on Linux form (see below). Other browsers and platforms are refused. | Edge 159 on Linux |
+| `DISCORD_CLIENT_LOCALE` | browser | A Discord UI locale code such as `ja`, `en-US` or `zh-TW`. It is sent unchanged as `X-Discord-Locale` and `system_locale`, and it drives `Accept-Language`. Only the language-tag shape is checked, not whether Discord offers that locale. | `en-US` |
+| `DISCORD_CLIENT_TIMEZONE` | browser | An IANA time zone name such as `Asia/Tokyo`. | `UTC` |
+
+The daemon parses these variables. The `discord-api` crate never reads the
+environment.
+
+- `browser` requires `DISCORD_TOKEN_KIND=user`. With a bot token, startup stops.
+- An invalid value stops startup, and the error names the variable.
+- The `reader` profile ignores the four browser settings. It logs a warning
+  when any of them is set.
+- Startup logs `client_profile="reader"` or `client_profile="browser"`. For
+  `browser`, a second line logs the browser name, the User-Agent, the build
+  number, the locale and the time zone. Neither line contains the credential or the encoded
+  `X-Super-Properties`.
+- `get_capabilities` reports `client_profile`, and under `client_afk` the
+  presence that IDENTIFY declares as `identify_presence` (`null` for
+  `reader`). `client_afk.presence_updates_sent` stays `false` for both
+  profiles: it reports presence updates (op 3), and no profile sends one.
+
+Set the locale and the time zone to match the browser you log in with. The
+operator capture step in §6 of the evidence document shows how to read the
+real values from that browser.
+
+`DISCORD_BROWSER_USER_AGENT` accepts exactly two forms. In both, the two
+`<major>` values must be equal, and Edge's `Edg/` token is checked before
+`Chrome/`, because an Edge UA contains both:
+
+```text
+Edge:   Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/<major>.0.0.0 Safari/537.36 Edg/<major>.0.0.0
+Chrome: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/<major>.0.0.0 Safari/537.36
+```
+
+## What each profile sends
+
+| Surface | `reader` | `browser` |
+|---|---|---|
+| REST `User-Agent` | `discord-reader/<version> (read-only; +https://github.com/openai/discord-reader)` | the browser User-Agent |
+| Extra REST headers | none | `X-Super-Properties`, `X-Discord-Locale`, `X-Discord-Timezone`, `X-Debug-Options: bugReporterEnabled`, `Accept-Language` (see below), `Referer: https://discord.com/channels/@me`, `Sec-CH-UA`, `Sec-CH-UA-Mobile: ?0`, `Sec-CH-UA-Platform: "Linux"`, `Sec-Fetch-Dest: empty`, `Sec-Fetch-Mode: cors`, `Sec-Fetch-Site: same-origin` |
+| REST `Accept` | `*/*`, reqwest's default | the same |
+| REST `Origin` | none | none: a browser sends no `Origin` on a same-origin GET [L] |
+| Gateway URL | `wss://gateway.discord.gg/?v=9&encoding=json` | `wss://gateway.discord.gg/?encoding=json&v=9` |
+| Extra handshake headers | none | `User-Agent` (the same string), `Origin: https://discord.com`, `Pragma: no-cache`, `Cache-Control: no-cache`, `Accept-Language` (as on REST), `Accept-Encoding: gzip, deflate, br, zstd` |
+| IDENTIFY `properties` | `{"os":"linux","browser":"Discord Reader","device":"Discord Reader"}` | the super properties plus `is_fast_connect: false` and `gateway_connect_reasons: "AppSkeleton"` |
+| IDENTIFY `capabilities` | `1734653` | `1734653` (see below) |
+| IDENTIFY `presence` | absent | `{"status":"unknown","since":0,"activities":[],"afk":true}` |
+| IDENTIFY `compress`, `client_state` | `false`, `{"guild_versions":{}}` | the same |
+
+The `reader` profile is byte-for-byte what the daemon sent before profiles
+existed. Tests pin its User-Agent, its full REST header set, its IDENTIFY JSON
+and its handshake headers. Tests also pin the exact REST and handshake header
+sets of the `browser` profile.
+
+`Accept-Language` follows one fixed rule. A locale with a region or script
+subtag is followed by its bare language at `q=0.9`; a bare language is sent
+alone:
+
+| Locale | `Accept-Language` |
+|---|---|
+| `en-US` | `en-US,en;q=0.9` |
+| `zh-TW` | `zh-TW,zh;q=0.9` |
+| `ja` | `ja` |
+
+The header itself is [L]; `en-US,en;q=0.9` for `en-US` is [S]. The web client
+builds it from the browser's language list, which may hold more languages, so
+the rule is an approximation [I].
+
+`Referer` is the constant `https://discord.com/channels/@me` [S]. A real
+browser sends the URL of the page that made the request, which changes as the
+user navigates [I]. The `Sec-Fetch-*` values are those of a same-origin
+`fetch()` [S].
+
+The handshake's `Accept-Encoding` lists codings the daemon cannot decode. That
+is harmless there: a successful upgrade (101) carries no body, and any other
+answer fails the connection anyway. REST sends no `Accept-Encoding` (see the
+residual mismatches).
+
+### One source of truth
+
+The browser profile builds one set of super properties. Their fields and key
+order follow the web client (evidence §2.3):
+
+1. `os`, `browser`, `device`, `device_model_name`;
+2. `system_locale`, `has_client_mods`;
+3. `browser_user_agent`, `browser_version`, `os_version`;
+4. `referrer`, `referring_domain`, `referrer_current`, `referring_domain_current`;
+5. `release_channel`, `client_build_number`, `client_event_source`;
+6. `client_launch_id`, `launch_signature`, `client_heartbeat_session_id`, `client_app_state`.
+
+`X-Super-Properties` is the base64 of that JSON, with the keys in this order.
+IDENTIFY `properties` is the same set plus the two Gateway-only keys. A test
+checks that every super property appears in IDENTIFY with the same value.
+
+One parsed browser release (brand and major version) produces every
+browser-specific value:
+
+- the REST and handshake `User-Agent`, and `browser_user_agent`;
+- `browser_version`, `<major>.0.0.0`;
+- `browser`, and the brand in `Sec-CH-UA`.
+
+Edge names itself three ways: `Edg/` in the UA, `"Edge"` in `browser`
+(evidence §4.4) and `"Microsoft Edge"` in `Sec-CH-UA`. Chrome uses `Chrome/`,
+`"Chrome"` and `"Google Chrome"`. All three come from the one brand value, so
+an Edge UA override cannot produce a profile that says Chrome anywhere. The
+template also fixes `os: "Linux"` and `os_version: ""`.
+
+`Sec-CH-UA` is derived, not captured [I]. It ports Chromium's GREASE brand
+list and its permutation by major version, as discord.py-self does. A test
+pins the derivation to these values:
+
+- Microsoft's published Edge 120 example [L] (evidence §4.4);
+- the derived Edge 159 value from evidence §4.4,
+  `"Microsoft Edge";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`;
+- Chrome 124 and 131 values commonly seen from real browsers. These were not
+  re-fetched for this change, so treat them as unsourced.
+
+The daemon creates the three launch identifiers once per process:
+
+- `client_launch_id`;
+- `launch_signature`, with the client-mod bits cleared as discord.py-self
+  does;
+- `client_heartbeat_session_id`.
+
+`client_app_state` is always `unfocused`.
+
+### Presence
+
+The browser profile declares an away state inside IDENTIFY:
+`{"status":"unknown","since":0,"activities":[],"afk":true}`. This is the
+daemon's choice, not a copy of the web client (see the residual mismatches).
+
+- Status `unknown` is what third-party clients send at IDENTIFY [S]. That it
+  leaves the user's saved status in charge, so nothing is overwritten, is
+  inferred [I] (evidence §5.2).
+- `afk: true` tells Discord the client is away. Discord uses `afk` to decide
+  whether to dispatch mobile push notifications [S]; that this keeps them
+  flowing while the daemon is connected is inferred [I] (evidence §5.2).
+
+The `reader` profile sends no presence. No profile ever sends a presence
+update (op 3) or any operation other than Identify and Heartbeat. Tests enforce
+this with an exhaustive match over the outbound operations.
+
+### Capabilities
+
+The live web client sends `1767421` [L], which is `1734653` plus bit 15,
+`CHANNEL_OBFUSCATION`. With that bit set:
+
+- channels the user cannot view arrive marked with channel flag `1 << 17`;
+- their name and topic read `___hidden___` [S];
+- Gateway op 38 may need their identifiers to resync them.
+
+The READY channel inventory feeds sync targets, and how it would treat such
+entries has not been captured. The browser profile therefore keeps `1734653`.
+The constant `BROWSER_CAPABILITIES` in `crates/discord-api/src/client_profile.rs`
+is the single place to change it.
+
+Both values set bit 8, `AUTH_TOKEN_REFRESH`. That bit is what makes Discord
+put a replacement `auth_token` in READY, which the daemon adopts (see the
+residual mismatches). A compile-time check keeps bit 8 set in both profiles.
+
+## Defaults and where they come from
+
+All defaults were captured on 2026-12-11 (UTC). They are named constants in
+`crates/discord-reader-daemon/src/main.rs`.
+
+| Value | Default | Source |
+|---|---|---|
+| Browser | Microsoft Edge 159 on Linux, the operator's login browser | Microsoft's Edge update feed: 159.0.4402.55 for Linux, published 2026-12-10 [L] (evidence §4.4) |
+| User-Agent | `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0` | composed: the reduced `Edg/` form is from Microsoft's documentation [L]; the Linux segment is [S] (evidence §4.4) |
+| `browser` / `browser_version` | `Edge` / `159.0.0.0` | the web client's brand check, read statically [L] (evidence §4.4) |
+| `client_build_number` | 692354 | `BUILD_NUMBER` in `https://discord.com/login` [L] (evidence §2.1) |
+| Locale | `en-US` | inferred [I]; set it to match the login browser |
+| Time zone | `UTC` | inferred [I]; set it to match the login browser |
+| Super property fields and order | see above | the first-party web bundle, read statically [L] (evidence §2.3) |
+| Launch-signature mask | — | discord.py-self `tracking.py` `generate_launch_signature`, commit `f3301d9a` [S] |
+
+The build number and the browser version go stale. The build number moves by
+roughly 555 builds a day, and Edge and Chrome ship a new major about every
+four weeks. Edge 159 for Linux was published only hours before the capture, so
+an installed Edge may still report 158. To refresh them:
+
+- read the build number from the `"BUILD_NUMBER":"<digits>"` field of
+  `https://discord.com/login`;
+- copy the User-Agent from the browser you log in with (evidence §6);
+- set the variables above, or update the constants together with this table.
+
+## Risk
+
+Automating a user account is against Discord's Terms of Service, whatever the
+fingerprint. The browser profile mimics the official web client. It may lower
+the chance that the account's own session looks stolen, but it does not make
+automation permitted. Discord can still take action against the account,
+including termination, and mimicking the official client can itself count
+against it.
+
+The default stays `reader`, which identifies the daemon honestly. Choose
+`browser` only if you accept that risk for your own account.
+
+## Residual mismatches
+
+The browser profile still differs from a real Edge or Chrome in the following ways.
+No header can fix the TLS, HTTP-version and Gateway-compression items; the
+rest are deliberate omissions or not yet implemented.
+
+- **TLS.** rustls sends a different ClientHello from Chromium's BoringSSL,
+  including its JA3/JA4 fingerprint. This applies to both REST and the
+  Gateway.
+- **HTTP version.** reqwest is built without HTTP/2, so REST uses HTTP/1.1.
+  The browser uses HTTP/2 or HTTP/3 to `discord.com`. Header order and casing
+  also differ.
+  Follow-up: enable reqwest's `http2` feature for the browser profile and
+  keep the reader profile on `http1_only`.
+- **Compression.** reqwest is built without decoders, so REST sends no
+  `Accept-Encoding`. The browser sends `gzip, deflate, br, zstd`. Follow-up:
+  enable reqwest's decoders for the browser profile only, and keep them off
+  for the reader profile, whose headers are pinned.
+- **Browser-added headers that are not sent.** `Priority` is not sent: the
+  sources disagree on its value (evidence §2.4).
+- **Approximated headers.** `Accept-Language` uses the fixed rule above, not
+  the browser's language list. `Referer` is a constant, not the current page.
+- **Client hints.** `Sec-CH-UA` is derived, not captured. The handshake
+  carries no client hints; whether the browser sends them on a WebSocket
+  upgrade was not checked.
+- **Gateway transport.**
+  - The browser asks for `compress=zlib-stream`. The daemon does not implement
+    it, so its URL lacks that parameter.
+  - The handshake offers no `permessage-deflate`.
+  - The handshake headers are [I] Chrome behaviour (evidence §2.5).
+    tungstenite writes every header name in lower case and in its own order;
+    Chrome's casing and order differ.
+- **Gateway behaviour.**
+  - The daemon heartbeats with op 1; the web client uses op 40 (QoS heartbeat).
+  - IDENTIFY carries no `qos_token` and no `installation_id`.
+  - IDENTIFY keys are serialized in alphabetical order. They always were in
+    the reader profile. Only the REST header keeps the web client's key order.
+    Follow-up: build the browser IDENTIFY from a typed struct, as
+    `X-Super-Properties` already is, to keep the web client's key order
+    (`token`, `capabilities`, `properties`, `presence`, `compress`,
+    `client_state`).
+  - Each `get_read_state` makes one short IDENTIFY, READY and close-1000
+    cycle. The web client keeps one long session and resumes it.
+- **Presence.** The IDENTIFY presence is the daemon's choice, not the web
+  client's. The web client's IDENTIFY carries the user's status and
+  `afk: false` (evidence §2.6); which status it sends on a fresh page's first
+  connect could not be determined. A browser reaches `afk: true` only after
+  its idle timeout (evidence §5.2), so a session that is away from its first
+  IDENTIFY differs from a browser.
+- **Super properties.**
+  - `client_heartbeat_session_id` stays the same for the life of the process.
+    The web client rotates it every 30 minutes. Follow-up: compute
+    `X-Super-Properties` per request so the identifier can rotate.
+  - `client_app_state` stays `unfocused`.
+- **Capabilities.** Bit 15 is not set (see above), while the live client at
+  the same build sends `1767421`, so the server can correlate the two.
+  Follow-up: have `AccountObservation::from_ready` drop channels whose flags
+  carry `1 << 17` and record an `inventory_errors` entry such as
+  `channel_obfuscated`; then `BROWSER_CAPABILITIES` can become `1767421`.
+- **READY `auth_token`.** Like the web client, the daemon adopts a
+  replacement token from READY under either profile (evidence §2.6). It keeps
+  the replacement in memory only: a READY from a session that identified with
+  an older token never overwrites a newer one, and a restart goes back to the
+  token in the secret file
+  ([account-reading-contract.md](account-reading-contract.md)). Credential
+  management owns this, not the client profile. The browser headers stay the
+  same across a rotation, because only `Authorization` changes; a test checks
+  this.

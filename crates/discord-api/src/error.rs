@@ -257,7 +257,8 @@ impl ApiError {
             DiscordError::WriteMethodForbidden(_)
             | DiscordError::InvalidIdentifier(_)
             | DiscordError::EmptyToken
-            | DiscordError::MalformedToken => Self {
+            | DiscordError::MalformedToken
+            | DiscordError::ProfileRequiresUserToken => Self {
                 error_source: ErrorSource::Client,
                 code: "invalid_request",
                 http_status: None,

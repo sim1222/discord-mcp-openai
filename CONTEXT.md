@@ -84,6 +84,14 @@ Declared support and limitations of a reader operation under a credential
 kind. A capability does not prove current permissions or successful live acceptance.
 _Avoid_: feature flag
 
+**Client profile**:
+How the daemon presents itself to Discord: `reader` names the daemon openly,
+`browser` mimics the Discord web client. One profile sets the REST headers, the
+Gateway handshake and IDENTIFY for the whole process. It is separate from the
+credential, which can rotate. Its Gateway `capabilities` bitfield is not a
+**Capability**.
+_Avoid_: fingerprint (only the browser profile has one), user-agent mode
+
 ### Failure
 
 **Error source**:

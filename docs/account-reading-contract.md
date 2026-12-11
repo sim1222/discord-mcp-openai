@@ -227,6 +227,10 @@ failure becomes a structured tool error rather than fabricated empty data.
 REST remains a typed GET operation allowlist. The separate Gateway transport has
 only Identify and Heartbeat application operations. There is no arbitrary payload,
 presence update, ACK, bulk ACK, notification-setting update, send or reaction API.
+The [client profile](client-profile.md) decides the User-Agent, headers and
+IDENTIFY properties. Only the `browser` profile puts a presence in IDENTIFY: a
+fixed `status:"unknown"`, `afk:true`, chosen so that the user's saved status
+stays in effect (inferred, not verified).
 Normal Discord browser initialization is not used: its stores contain automatic
 ACK and read-state deletion paths. Protocol handshake/close frames are connection
 lifecycle, not message acknowledgements.
@@ -361,7 +365,13 @@ for at most one cleanup second, independently of the observation deadline. Dropp
 callers notify the socket-owning worker; no heartbeat task or permanent connection
 is added. Forced process kill or a disconnected socket cannot guarantee a close
 frame. `client_afk` stays disabled/unsupported (`insufficient_session_state`); no
-OP3, fixed account status, settings, synthetic activity or message ACK is sent.
+OP3, settings, synthetic activity or message ACK is sent. The `reader` client
+profile sends no presence at all. The `browser` profile declares only the IDENTIFY
+presence `{"status":"unknown","since":0,"activities":[],"afk":true}`; status
+`unknown` is expected, not verified, to leave the user's saved status in effect.
+Capabilities report it as `client_afk.identify_presence` (`null` for `reader`).
+`client_afk.presence_updates_sent` stays `false` for both profiles, because no
+OP3 is ever sent.
 Official [Gateway disconnect documentation](https://docs.discord.com/developers/events/gateway#initiating-a-disconnect)
 is the protocol basis, not proof of mobile push/call behavior. Production lock-screen
 DM, mention and call A/B tests remain NOT RUN.

@@ -20,6 +20,7 @@ use crate::{
     account_observation::{
         AccountObservation, AccountObserver, GatewayCredential, ObservationError,
     },
+    client_profile::ClientProfile,
     credential::{Credential, CredentialRejection, CredentialStatus, RejectionEvidence},
     endpoints::{DiscordRequest, API_BASE, READ_ONLY_METHOD},
     error::{parse_discord_error_body, ApiError, ClientMetrics},
@@ -120,6 +121,8 @@ pub enum DiscordError {
     EmptyToken,
     #[error("discord credential is malformed")]
     MalformedToken,
+    #[error("the browser client profile requires a user token")]
+    ProfileRequiresUserToken,
     #[error("discord api error: status {status}, body: {body}")]
     Api { status: u16, body: String },
     /// Discord rejected the credential. `http_status` and `discord_code` are
@@ -179,6 +182,7 @@ pub struct DiscordClient {
     base: String,
     rate: RateLimiter,
     metrics: ClientMetrics,
+    profile: ClientProfile,
 }
 
 impl fmt::Debug for DiscordClient {
@@ -186,6 +190,7 @@ impl fmt::Debug for DiscordClient {
         f.debug_struct("DiscordClient")
             .field("credential", &self.credential)
             .field("base", &self.base)
+            .field("client_profile", &self.profile.name())
             .finish_non_exhaustive()
     }
 }
@@ -223,22 +228,34 @@ impl DiscordClient {
         base: String,
         max_concurrent_requests: usize,
     ) -> Result<Self, DiscordError> {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!(
-                "discord-reader/",
-                env!("CARGO_PKG_VERSION"),
-                " (read-only; +https://github.com/openai/discord-reader)"
-            ))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| DiscordError::Transport(e.to_string()))?;
+        let profile = ClientProfile::default();
         Ok(Self {
-            http,
+            http: http_client(&profile)?,
             credential: Arc::new(Credential::new(token, token_kind)),
             base,
             rate: RateLimiter::new(max_concurrent_requests),
             metrics: ClientMetrics::default(),
+            profile,
         })
+    }
+
+    /// Present `profile` on every later REST request and Gateway observation.
+    ///
+    /// The browser profile is refused for a bot token: a bot cannot be the
+    /// web client.
+    pub fn with_client_profile(mut self, profile: ClientProfile) -> Result<Self, DiscordError> {
+        if matches!(profile, ClientProfile::Browser(_)) && self.credential.kind() == TokenKind::Bot
+        {
+            return Err(DiscordError::ProfileRequiresUserToken);
+        }
+        self.http = http_client(&profile)?;
+        self.profile = profile;
+        Ok(self)
+    }
+
+    /// How this client presents itself to Discord.
+    pub fn client_profile(&self) -> &ClientProfile {
+        &self.profile
     }
 
     /// Request / rate-limit counters for diagnostics and tool output.
@@ -562,6 +579,24 @@ impl RateLimitHit {
     }
 }
 
+/// HTTP client sending `profile`'s User-Agent and headers on every request.
+fn http_client(profile: &ClientProfile) -> Result<reqwest::Client, DiscordError> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    let mut headers = HeaderMap::new();
+    for (name, value) in profile.rest_headers() {
+        let value = HeaderValue::from_str(&value).map_err(|_| {
+            DiscordError::Transport(format!("client profile header {name} has an invalid value"))
+        })?;
+        headers.insert(HeaderName::from_static(name), value);
+    }
+    reqwest::Client::builder()
+        .user_agent(profile.user_agent())
+        .default_headers(headers)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| DiscordError::Transport(e.to_string()))
+}
+
 fn truncate(s: String, max: usize) -> String {
     if s.len() <= max {
         s
@@ -652,7 +687,7 @@ impl AccountObserver for DiscordClient {
             )));
         }
         let credential: Arc<dyn GatewayCredential> = Arc::clone(&self.credential) as _;
-        crate::account_observation::observe(credential).await
+        crate::account_observation::observe(credential, &self.profile).await
     }
 }
 
@@ -735,7 +770,7 @@ mod tests {
     mod rate_limited_requests {
         use super::*;
         use crate::account_observation::test_gateway;
-        use std::sync::Mutex;
+        use std::{collections::BTreeMap, sync::Mutex};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -753,6 +788,8 @@ mod tests {
             base: String,
             paths: Arc<Mutex<Vec<String>>>,
             authorizations: Arc<Mutex<Vec<String>>>,
+            /// Every request's headers, keyed by lower-case name.
+            headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
         }
 
         impl MockDiscord {
@@ -769,19 +806,23 @@ mod tests {
                 let base = format!("http://{}", listener.local_addr().unwrap());
                 let paths = Arc::new(Mutex::new(Vec::new()));
                 let authorizations = Arc::new(Mutex::new(Vec::new()));
+                let headers = Arc::new(Mutex::new(Vec::new()));
                 let recorded = Arc::clone(&paths);
                 let recorded_auth = Arc::clone(&authorizations);
+                let recorded_headers = Arc::clone(&headers);
                 let respond: Arc<Responder> = Arc::new(respond);
                 tokio::spawn(async move {
                     loop {
                         let (stream, _) = listener.accept().await.unwrap();
                         let recorded = Arc::clone(&recorded);
                         let recorded_auth = Arc::clone(&recorded_auth);
+                        let recorded_headers = Arc::clone(&recorded_headers);
                         let respond = Arc::clone(&respond);
                         tokio::spawn(async move {
                             let (read, mut write) = stream.into_split();
                             let mut lines = BufReader::new(read).lines();
                             let request_line = lines.next_line().await.unwrap().unwrap();
+                            let mut request_headers = BTreeMap::new();
                             while let Some(line) = lines.next_line().await.unwrap() {
                                 if line.is_empty() {
                                     break;
@@ -793,8 +834,13 @@ mod tests {
                                             .unwrap()
                                             .push(value.trim().to_string());
                                     }
+                                    request_headers.insert(
+                                        name.to_ascii_lowercase(),
+                                        value.trim().to_string(),
+                                    );
                                 }
                             }
+                            recorded_headers.lock().unwrap().push(request_headers);
                             let target = request_line.split(' ').nth(1).unwrap_or_default();
                             let path = target.split('?').next().unwrap_or_default().to_string();
                             let reply = respond(&path);
@@ -819,6 +865,7 @@ mod tests {
                     base,
                     paths,
                     authorizations,
+                    headers,
                 }
             }
 
@@ -1402,6 +1449,64 @@ mod tests {
             assert!(text.contains("auth_token_present=true"));
             assert!(text.contains("auth_token_rejected=false"));
             assert!(text.contains("superseded"));
+        }
+
+        #[tokio::test]
+        async fn ready_auth_token_rotates_under_the_browser_profile_and_keeps_its_headers() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            let browser = mock
+                .client_as(TokenKind::User)
+                .with_client_profile(ClientProfile::Browser(
+                    crate::client_profile::BrowserFingerprint::new(
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0",
+                        692_354,
+                        "ja",
+                        "Asia/Tokyo",
+                        crate::client_profile::LaunchIds::generate(),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            let profile = browser.client_profile().clone();
+            browser.execute(messages("1")).await.unwrap();
+
+            let (client, mut server) = test_gateway::connection().await;
+            let (answer, session) = test_gateway::spawn_session_as(
+                client,
+                Arc::clone(&browser.credential) as _,
+                profile.clone(),
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+            );
+            let identify = test_gateway::hello_answer(&mut server, 10_000)
+                .await
+                .unwrap();
+            assert_eq!(identify["op"], 2);
+            assert!(identify["d"]["token"] == SECRET);
+            assert_eq!(identify["d"]["properties"], profile.identify_properties());
+            assert_eq!(
+                identify["d"]["presence"],
+                profile.identify_presence().unwrap()
+            );
+            test_gateway::ready(&mut server, Some(REPLACEMENT)).await;
+            answer.await.unwrap().unwrap();
+            session.await.unwrap();
+
+            browser.execute(messages("2")).await.unwrap();
+            let sent = mock.headers.lock().unwrap().clone();
+            assert_eq!(sent.len(), 2);
+            for (request, token) in sent.iter().zip([SECRET, REPLACEMENT]) {
+                assert!(
+                    request["authorization"] == token,
+                    "the wrong token was sent"
+                );
+                assert_eq!(request["user-agent"], profile.user_agent());
+                for (name, value) in profile.rest_headers() {
+                    assert_eq!(request[name], value, "{name}");
+                }
+            }
+            assert!(browser.credential_status().rotated_at.is_some());
+            assert!(mock.client.credential_status().rotated_at.is_none());
         }
 
         #[tokio::test]

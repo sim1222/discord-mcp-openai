@@ -13,7 +13,10 @@
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use discord_api::{DiscordClient, Token, TokenKind};
+use discord_api::{
+    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
+    TokenKind,
+};
 use discord_reader_daemon::{rpc, DaemonApi};
 use discord_store::Store;
 use tracing::{info, warn, Level};
@@ -27,6 +30,27 @@ use tracing_subscriber::{
 const DEFAULT_SOCKET: &str = "/run/discord-reader/reader.sock";
 const DEFAULT_DATABASE: &str = "/data/discord.sqlite3";
 const RPC_DEADLINE_ENV: &str = "DISCORD_READER_RPC_DEADLINE_SECS";
+
+const CLIENT_PROFILE_ENV: &str = "DISCORD_CLIENT_PROFILE";
+const CLIENT_BUILD_NUMBER_ENV: &str = "DISCORD_CLIENT_BUILD_NUMBER";
+const BROWSER_USER_AGENT_ENV: &str = "DISCORD_BROWSER_USER_AGENT";
+const CLIENT_LOCALE_ENV: &str = "DISCORD_CLIENT_LOCALE";
+const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
+
+// Browser profile defaults: the Discord web client in Microsoft Edge stable on
+// Linux, the operator's login browser, captured 2026-12-11 (UTC). Edge
+// 159.0.4402.55 for Linux was published 2026-12-10 (Microsoft's Edge update
+// feed); its reduced UA reports 159.0.0.0. 692354 is `BUILD_NUMBER` in
+// https://discord.com/login. See docs/client-profile-evidence.md §2.1 and §4.4.
+// Both go stale: override them with DISCORD_BROWSER_USER_AGENT and
+// DISCORD_CLIENT_BUILD_NUMBER. The UA alone decides `browser`,
+// `browser_version` and `Sec-CH-UA`.
+const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+const DEFAULT_CLIENT_BUILD_NUMBER: u32 = 692_354;
+// Deployment-specific (docs/client-profile-evidence.md §4.2): set them to match
+// the browser used to log in.
+const DEFAULT_CLIENT_LOCALE: &str = "en-US";
+const DEFAULT_CLIENT_TIMEZONE: &str = "UTC";
 
 #[derive(Debug)]
 struct Options {
@@ -51,7 +75,14 @@ fn usage() -> String {
          Credential sources (checked in order):\n\
            1. DISCORD_TOKEN_FILE        path to a file containing the token\n\
            2. $CREDENTIALS_DIRECTORY/discord-token   (systemd LoadCredential)\n\
-           3. DISCORD_TOKEN             environment variable (development only)\n",
+           3. DISCORD_TOKEN             environment variable (development only)\n\
+         \n\
+         Client profile (how the daemon presents itself to Discord):\n\
+           {CLIENT_PROFILE_ENV}        reader (default) or browser\n\
+           {CLIENT_BUILD_NUMBER_ENV}   browser: web client build (default: {DEFAULT_CLIENT_BUILD_NUMBER})\n\
+           {BROWSER_USER_AGENT_ENV}    browser: Edge or Chrome on Linux User-Agent (default: Edge 159)\n\
+           {CLIENT_LOCALE_ENV}         browser: locale (default: {DEFAULT_CLIENT_LOCALE})\n\
+           {CLIENT_TIMEZONE_ENV}       browser: IANA time zone (default: {DEFAULT_CLIENT_TIMEZONE})\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -196,9 +227,85 @@ fn rpc_deadline(raw: Option<&str>) -> Duration {
     }
 }
 
+/// The client profile the environment selects. Every browser setting is
+/// validated here, so a bad value fails startup.
+fn client_profile(
+    env: impl Fn(&str) -> Option<String>,
+    token_kind: TokenKind,
+) -> anyhow::Result<ClientProfile> {
+    let setting = |name: &str| {
+        env(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let browser_settings = [
+        CLIENT_BUILD_NUMBER_ENV,
+        BROWSER_USER_AGENT_ENV,
+        CLIENT_LOCALE_ENV,
+        CLIENT_TIMEZONE_ENV,
+    ];
+    match setting(CLIENT_PROFILE_ENV)
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("reader") => {
+            let ignored: Vec<_> = browser_settings
+                .into_iter()
+                .filter(|name| setting(name).is_some())
+                .collect();
+            if !ignored.is_empty() {
+                warn!(
+                    ?ignored,
+                    "the reader client profile ignores browser settings"
+                );
+            }
+            Ok(ClientProfile::Reader)
+        }
+        Some("browser") => {
+            anyhow::ensure!(
+                token_kind == TokenKind::User,
+                "{CLIENT_PROFILE_ENV}=browser requires DISCORD_TOKEN_KIND=user"
+            );
+            let build_number = match setting(CLIENT_BUILD_NUMBER_ENV) {
+                None => DEFAULT_CLIENT_BUILD_NUMBER,
+                Some(raw) => raw.parse().with_context(|| {
+                    format!("{CLIENT_BUILD_NUMBER_ENV} must be a positive integer, got {raw:?}")
+                })?,
+            };
+            let user_agent = setting(BROWSER_USER_AGENT_ENV)
+                .unwrap_or_else(|| DEFAULT_BROWSER_USER_AGENT.to_string());
+            let locale =
+                setting(CLIENT_LOCALE_ENV).unwrap_or_else(|| DEFAULT_CLIENT_LOCALE.to_string());
+            let timezone =
+                setting(CLIENT_TIMEZONE_ENV).unwrap_or_else(|| DEFAULT_CLIENT_TIMEZONE.to_string());
+            BrowserFingerprint::new(
+                &user_agent,
+                build_number,
+                &locale,
+                &timezone,
+                LaunchIds::generate(),
+            )
+            .map(ClientProfile::Browser)
+            .map_err(|error| {
+                let variable = match error {
+                    ClientProfileError::UnsupportedUserAgent => BROWSER_USER_AGENT_ENV,
+                    ClientProfileError::InvalidBuildNumber => CLIENT_BUILD_NUMBER_ENV,
+                    ClientProfileError::InvalidLocale => CLIENT_LOCALE_ENV,
+                    ClientProfileError::InvalidTimezone => CLIENT_TIMEZONE_ENV,
+                };
+                anyhow::anyhow!("invalid {variable}: {error}")
+            })
+        }
+        Some(other) => {
+            anyhow::bail!("{CLIENT_PROFILE_ENV} must be `reader` or `browser`, got {other:?}")
+        }
+    }
+}
+
 /// Everything the daemon runs with, except the credential itself.
 struct RuntimeConfig {
     token_kind: TokenKind,
+    client_profile: ClientProfile,
     credential_source: &'static str,
     max_concurrent_requests: usize,
     server: rpc::ServerConfig,
@@ -208,6 +315,7 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
     info!(
         version = env!("CARGO_PKG_VERSION"),
         token_kind = ?config.token_kind,
+        client_profile = config.client_profile.name(),
         credential_source = config.credential_source,
         max_concurrent_requests = config.max_concurrent_requests,
         database = %options.database.display(),
@@ -215,6 +323,17 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         rpc_deadline_secs = config.server.rpc_deadline.as_secs_f64(),
         "starting discord-reader-daemon"
     );
+    if let ClientProfile::Browser(fingerprint) = &config.client_profile {
+        info!(
+            client_profile = config.client_profile.name(),
+            browser = fingerprint.browser(),
+            browser_user_agent = %fingerprint.user_agent(),
+            client_build_number = fingerprint.client_build_number(),
+            client_locale = fingerprint.locale(),
+            client_timezone = fingerprint.timezone(),
+            "presenting as the Discord web client in a browser on Linux"
+        );
+    }
 }
 
 async fn run_healthcheck(socket: &std::path::Path) -> ExitCode {
@@ -283,15 +402,17 @@ async fn main() -> ExitCode {
 async fn run(options: Options) -> anyhow::Result<()> {
     let (raw_token, credential_source) = load_credential()?;
     let token = Token::new(raw_token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let token_kind = match std::env::var("DISCORD_TOKEN_KIND")
+        .unwrap_or_else(|_| "user".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "bot" => TokenKind::Bot,
+        _ => TokenKind::User,
+    };
     let config = RuntimeConfig {
-        token_kind: match std::env::var("DISCORD_TOKEN_KIND")
-            .unwrap_or_else(|_| "user".to_string())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "bot" => TokenKind::Bot,
-            _ => TokenKind::User,
-        },
+        token_kind,
+        client_profile: client_profile(|name| std::env::var(name).ok(), token_kind)?,
         credential_source,
         // The rate limiter admits at least one request at a time.
         max_concurrent_requests: std::env::var("DISCORD_MAX_CONCURRENT_REQUESTS")
@@ -311,6 +432,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
         discord_api::endpoints::API_BASE.to_string(),
         config.max_concurrent_requests,
     )
+    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let client: Arc<DiscordClient> = Arc::new(client);
 
@@ -556,6 +678,7 @@ mod tests {
                 &options,
                 &RuntimeConfig {
                     token_kind: TokenKind::User,
+                    client_profile: ClientProfile::Reader,
                     credential_source,
                     max_concurrent_requests: 4,
                     server: rpc::ServerConfig::default(),
@@ -566,6 +689,7 @@ mod tests {
         assert!(!logs.contains("MTIzNDU2"), "{logs}");
         assert!(logs.contains("starting discord-reader-daemon"), "{logs}");
         assert!(logs.contains("token_kind=User"), "{logs}");
+        assert!(logs.contains("client_profile=\"reader\""), "{logs}");
         assert!(logs.contains("credential_source=\"environment\""), "{logs}");
         assert!(logs.contains("rpc_deadline_secs=80"), "{logs}");
         assert!(logs.contains("max_concurrent_requests=4"), "{logs}");
@@ -578,5 +702,186 @@ mod tests {
         for invalid in ["0", "-5", "abc", "1.5", ""] {
             assert_eq!(rpc_deadline(Some(invalid)), Duration::from_secs(80));
         }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        move |name| pairs.get(name).cloned()
+    }
+
+    fn browser_fingerprint(pairs: &[(&str, &str)]) -> discord_api::BrowserFingerprint {
+        let mut pairs = pairs.to_vec();
+        pairs.push(("DISCORD_CLIENT_PROFILE", "browser"));
+        match client_profile(env(&pairs), TokenKind::User).unwrap() {
+            ClientProfile::Browser(fingerprint) => fingerprint,
+            other => panic!("expected the browser profile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn client_profile_defaults_to_reader() {
+        for pairs in [
+            &[][..],
+            &[("DISCORD_CLIENT_PROFILE", "")],
+            &[("DISCORD_CLIENT_PROFILE", " Reader ")],
+            &[
+                ("DISCORD_CLIENT_PROFILE", "reader"),
+                ("DISCORD_CLIENT_BUILD_NUMBER", "not-even-read"),
+            ],
+        ] {
+            assert_eq!(
+                client_profile(env(pairs), TokenKind::User).unwrap(),
+                ClientProfile::Reader,
+                "{pairs:?}"
+            );
+        }
+        assert_eq!(
+            client_profile(env(&[]), TokenKind::Bot).unwrap(),
+            ClientProfile::Reader
+        );
+    }
+
+    #[test]
+    fn browser_profile_name_ignores_case_and_spaces() {
+        for name in ["BROWSER", " Browser "] {
+            let profile =
+                client_profile(env(&[("DISCORD_CLIENT_PROFILE", name)]), TokenKind::User).unwrap();
+            assert_eq!(profile.name(), "browser", "{name:?}");
+        }
+    }
+
+    #[test]
+    fn browser_profile_uses_the_captured_defaults() {
+        let fingerprint = browser_fingerprint(&[]);
+        assert_eq!(fingerprint.user_agent(), DEFAULT_BROWSER_USER_AGENT);
+        assert_eq!(fingerprint.browser(), "Edge");
+        assert!(DEFAULT_BROWSER_USER_AGENT.starts_with("Mozilla/5.0 (X11; Linux x86_64)"));
+        assert_eq!(
+            fingerprint.client_build_number(),
+            DEFAULT_CLIENT_BUILD_NUMBER
+        );
+        assert_eq!(fingerprint.locale(), DEFAULT_CLIENT_LOCALE);
+        assert_eq!(fingerprint.timezone(), DEFAULT_CLIENT_TIMEZONE);
+    }
+
+    #[test]
+    fn browser_overrides_are_applied() {
+        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/170.0.0.0 Safari/537.36";
+        let fingerprint = browser_fingerprint(&[
+            ("DISCORD_CLIENT_BUILD_NUMBER", " 700001 "),
+            ("DISCORD_BROWSER_USER_AGENT", chrome),
+            ("DISCORD_CLIENT_LOCALE", "ja"),
+            ("DISCORD_CLIENT_TIMEZONE", "Asia/Tokyo"),
+        ]);
+        assert_eq!(fingerprint.client_build_number(), 700_001);
+        assert_eq!(fingerprint.user_agent(), chrome);
+        assert_eq!(fingerprint.browser(), "Chrome");
+        assert_eq!(fingerprint.locale(), "ja");
+        assert_eq!(fingerprint.timezone(), "Asia/Tokyo");
+    }
+
+    #[test]
+    fn invalid_client_profile_settings_fail_naming_the_variable() {
+        let firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0";
+        let cases: [(&[(&str, &str)], &str); 9] = [
+            (
+                &[("DISCORD_CLIENT_PROFILE", "chrome")],
+                "DISCORD_CLIENT_PROFILE",
+            ),
+            (
+                &[("DISCORD_CLIENT_BUILD_NUMBER", "abc")],
+                "DISCORD_CLIENT_BUILD_NUMBER",
+            ),
+            (
+                &[("DISCORD_CLIENT_BUILD_NUMBER", "0")],
+                "DISCORD_CLIENT_BUILD_NUMBER",
+            ),
+            (
+                &[("DISCORD_CLIENT_BUILD_NUMBER", "-1")],
+                "DISCORD_CLIENT_BUILD_NUMBER",
+            ),
+            (
+                &[("DISCORD_CLIENT_BUILD_NUMBER", "1.5")],
+                "DISCORD_CLIENT_BUILD_NUMBER",
+            ),
+            (
+                &[("DISCORD_CLIENT_BUILD_NUMBER", "99999999999")],
+                "DISCORD_CLIENT_BUILD_NUMBER",
+            ),
+            (
+                &[("DISCORD_BROWSER_USER_AGENT", firefox)],
+                "DISCORD_BROWSER_USER_AGENT",
+            ),
+            (
+                &[("DISCORD_CLIENT_LOCALE", "en_US")],
+                "DISCORD_CLIENT_LOCALE",
+            ),
+            (
+                &[("DISCORD_CLIENT_TIMEZONE", "Asia Tokyo")],
+                "DISCORD_CLIENT_TIMEZONE",
+            ),
+        ];
+        for (pairs, variable) in cases {
+            let mut pairs = pairs.to_vec();
+            if !pairs
+                .iter()
+                .any(|(name, _)| *name == "DISCORD_CLIENT_PROFILE")
+            {
+                pairs.push(("DISCORD_CLIENT_PROFILE", "browser"));
+            }
+            let error = client_profile(env(&pairs), TokenKind::User)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(variable), "{pairs:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn browser_profile_requires_a_user_token() {
+        let error = client_profile(
+            env(&[("DISCORD_CLIENT_PROFILE", "browser")]),
+            TokenKind::Bot,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("DISCORD_TOKEN_KIND=user"), "{error}");
+    }
+
+    #[test]
+    fn browser_startup_logs_name_the_fingerprint_without_secrets() {
+        let fingerprint = browser_fingerprint(&[("DISCORD_CLIENT_TIMEZONE", "Asia/Tokyo")]);
+        let profile = ClientProfile::Browser(fingerprint);
+        let client = DiscordClient::new(Token::new("SENTINEL-browser-token").unwrap())
+            .unwrap()
+            .with_client_profile(profile.clone())
+            .unwrap();
+        let logs = CapturedLogs::capture(|| {
+            log_startup(
+                &parse_args_from(std::iter::empty()).unwrap(),
+                &RuntimeConfig {
+                    token_kind: TokenKind::User,
+                    client_profile: profile,
+                    credential_source: "token-file",
+                    max_concurrent_requests: 4,
+                    server: rpc::ServerConfig::default(),
+                },
+            );
+            tracing::info!(client = ?client, "client ready");
+        });
+        assert!(logs.contains("client_profile=\"browser\""), "{logs}");
+        assert!(logs.contains("browser=\"Edge\""), "{logs}");
+        assert!(
+            logs.contains(&format!(
+                "client_build_number={DEFAULT_CLIENT_BUILD_NUMBER}"
+            )),
+            "{logs}"
+        );
+        assert!(logs.contains(DEFAULT_BROWSER_USER_AGENT), "{logs}");
+        assert!(logs.contains("client_timezone=\"Asia/Tokyo\""), "{logs}");
+        assert!(!logs.contains("SENTINEL"), "{logs}");
+        assert!(!logs.contains("launch"), "{logs}");
     }
 }

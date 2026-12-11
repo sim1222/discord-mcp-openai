@@ -16,6 +16,15 @@ LoadCredential=discord-token:/etc/discord-reader/token
 Environment=DISCORD_READER_SOCKET=/run/discord-reader/reader.sock
 Environment=DATABASE_URL=/var/lib/discord-reader/discord.sqlite3
 Environment=DISCORD_TOKEN_KIND=user
+# Client profile (docs/client-profile.md): `reader` (default) or `browser`.
+# Automating a user account breaks Discord's Terms of Service under either.
+#Environment=DISCORD_CLIENT_PROFILE=browser
+# Browser-only overrides. The defaults were captured 2026-12-11 and go stale;
+# match the locale and time zone to the browser you log in with.
+#Environment=DISCORD_CLIENT_BUILD_NUMBER=692354
+#Environment="DISCORD_BROWSER_USER_AGENT=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+#Environment=DISCORD_CLIENT_LOCALE=en-US
+#Environment=DISCORD_CLIENT_TIMEZONE=Asia/Tokyo
 Environment=RUST_LOG=info
 
 ExecStart=/usr/local/bin/discord-reader-daemon
