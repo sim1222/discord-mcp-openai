@@ -458,8 +458,8 @@ thing. Two coherent targets exist; a mix is worse than either.
   through hyper's defaults, Phoenix's H2 SETTINGS [L/S].
 - Configure the rustls provider's key-exchange groups as Phoenix has them:
   X25519, P-256, P-384, X25519MLKEM768. Without `prefer-post-quantum`
-  ordering, the key share becomes x25519 only and the ClientHello drops by
-  about 1.2 KB (§2.1). Both connections need it, so the WebSocket needs its
+  ordering, the key share should become x25519 only and the ClientHello
+  should drop by about 1.2 KB (§2.1) [I, not measured]. Both connections need it, so the WebSocket needs its
   own `rustls::ClientConfig` passed to tokio-tungstenite.
 - Ask for `zstd-stream`. Send Phoenix's properties, `qos_token`
   `"CgIIAQ=="`, op 40 `active:true`, capabilities 1767421.
@@ -477,11 +477,11 @@ thing. Two coherent targets exist; a mix is worse than either.
 report. If step 1 points at the Gateway, prefer 2a, because it agrees with
 the login that created the session.
 
-**Verdicts on the partial fixes named in the task.** Each is cheap, but
+**Verdicts on partial fixes.** Each is cheap, but
 none is worth a token on its own:
 
 - **Build number and IDENTIFY fields only** (693686, capabilities 1767421,
-  `qos_token`, `installation_id`, op 41). #3 died while claiming no web
+  `qos_token`, `installation_id`, plus sending op 41). #3 died while claiming no web
   client at all, so these fields cannot be the whole cause (H-F). They also
   leave the transport saying "Phoenix". They belong inside 2a or 2b.
 - **`zlib-stream` only.** The same argument applies. Tokens #1 and #2 lived
