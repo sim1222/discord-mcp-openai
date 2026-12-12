@@ -310,6 +310,7 @@ REST は Web クライアントと同じ API v9 を使い、パラメータの�
 - tool contract revision 12 から、`get_capabilities` の `gateway_observation` は正規名 (`on_demand` / `disabled` / `persistent`) を返します。`"enabled"` と比較しているスケジューラは `"on_demand"` に直してください。
 
 - `disabled` のとき、`get_read_state(refresh=true)` はエラーにせず、保存済みの観測から `refresh=false` と同じ結果を返し、`refresh_skipped: {"reason":"gateway_observation_disabled"}` を付けます。定期実行はそのまま動きます。
+- revision 13 から、`disabled` のときと、hold が IDENTIFY を止めているときは、`get_capabilities` の `read_state` と `methods.get_read_state` が `supported:"partial"`、`source:"retained_gateway_observation"`、`reason` (`gateway_observation_disabled` か `gateway_hold_on_record`) を返し、`read_state.discord_mention_count_supported` は `false` になります。保存済みの観測は新しくならないので、未読数やメンション数は最新になりません。
 - 保存済みの観測がない場合も `refresh=false` と同じ結果 (`unobserved` の行、`complete:false`) に同じ印を付けます。
 - `on_demand` の 1 回限りのセッションが 4004 を受けたとき (またはその間に credential が拒否扱いになったとき、すでに拒否扱いだったとき) と、READY が操作要求を含んでいたときは、答える前にそれをデータベースに記録します (最大 1 秒待ちます)。記録に失敗するとエラーをログに出しますが、そのプロセスの中では記録があるものとして扱います。
 - `on_demand` の 1 回限りのセッションは同時に 1 本だけです。呼び出し側が待つのをやめても、そのセッションが終わるまで次の `refresh=true` は待ち、前のセッションが残した記録を確かめてから接続します。

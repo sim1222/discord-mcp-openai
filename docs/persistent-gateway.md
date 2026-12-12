@@ -1032,7 +1032,7 @@ working; the `on_demand` one-shot is refused (§3.7).
 |---|---|---|
 | `gateway_observation` | `persistent` | `on_demand` / `disabled` (was `enabled` / `disabled`) |
 | `gateway_session` | §8.1 | `{"mode","state":null}` plus `background_paused_by_required_action` and `holds` (revision 13; revision 12 had the three hold fields at the top) |
-| `events.mode` | `persistent_session` | `on_demand_ready_snapshot` |
+| `events.mode` | `persistent_session` | `on_demand_ready_snapshot`; `none` with `disabled` (revision 13) |
 | `events.continuous_subscription` | `false`; `continuous_session: true` | `false`, `continuous_session: false` |
 | `events.reason` | `guild_subscriptions_not_sent` | unchanged |
 | `client_afk` | `identify_presence` = the away form; `presence_updates_sent:false`; `reason:"identify_presence_only"` | unchanged |

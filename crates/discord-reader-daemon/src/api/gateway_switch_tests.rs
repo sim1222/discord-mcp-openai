@@ -341,6 +341,8 @@ async fn capabilities_report_the_gateway_observation_setting() {
     assert_eq!(value["events"]["mode"], "on_demand_ready_snapshot");
     assert_eq!(value["events"]["continuous_session"], false);
     assert_eq!(value["read_state"]["source"], "discord_gateway_ready");
+    assert_eq!(value["read_state"]["supported"], true);
+    assert_eq!(value["read_state"]["discord_mention_count_supported"], true);
     assert!(value["methods"]["list_dms"].get("session_backed").is_none());
 
     let disabled = DaemonApi::new(
@@ -356,12 +358,56 @@ async fn capabilities_report_the_gateway_observation_setting() {
         value["methods"]["get_read_state"]["gateway_observation"],
         "disabled"
     );
+    // Nothing refreshes the retained observation: read state is never current.
+    let read_state = &value["read_state"];
+    assert_eq!(read_state["supported"], "partial");
+    assert_eq!(read_state["source"], "retained_gateway_observation");
+    assert_eq!(read_state["discord_mention_count_supported"], false);
+    assert_eq!(read_state["reason"], "gateway_observation_disabled");
+    assert_eq!(value["methods"]["get_read_state"]["supported"], "partial");
+    assert_eq!(
+        value["methods"]["get_read_state"]["reason"],
+        "gateway_observation_disabled"
+    );
+    assert_eq!(
+        value["events"],
+        json!({"supported":false,"mode":"none","continuous_subscription":false,
+            "continuous_session":false,"reason":"gateway_observation_disabled"})
+    );
     assert_eq!(
         value["gateway_session"],
         json!({"mode":"disabled","state":null,"background_paused_by_required_action":false,
             "holds":{"required_action_on_record":false,"credential_rejected_on_record":false,
                 "hold_matches_current_token":null,"blocks":[],"about":crate::api::HOLDS_ABOUT}})
     );
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+/// A hold on record stops every IDENTIFY, so on demand read state cannot be
+/// refreshed either.
+#[tokio::test]
+async fn capabilities_say_read_state_is_not_current_while_a_hold_stops_identify() {
+    let mock = spawn_mock(VecDeque::new()).await;
+    let (api, store) = api_for(&mock.base);
+    store
+        .record_gateway_hold(GatewayHold::CredentialRejected, Some("old"), Utc::now())
+        .unwrap();
+    let api = api.with_session_ledger(Arc::new(StoreSessionLedger::new(
+        Arc::clone(&store),
+        "new".into(),
+    )));
+    *api.me_id.lock().unwrap() = Some("7".into());
+    let value = api.get_capabilities().await.unwrap();
+    assert_eq!(value["read_state"]["supported"], "partial");
+    assert_eq!(
+        value["read_state"]["source"],
+        "retained_gateway_observation"
+    );
+    assert_eq!(
+        value["read_state"]["discord_mention_count_supported"],
+        false
+    );
+    assert_eq!(value["read_state"]["reason"], "gateway_hold_on_record");
     assert!(mock.requests.lock().unwrap().is_empty());
 }
 

@@ -2309,12 +2309,35 @@ impl ReaderApi for DaemonApi {
         let refresh_interval_seconds = self.traffic.inventory_refresh_interval.as_secs();
         let sync_defaults = crate::account_sync::AccountSyncOptions::default();
         let persistent = self.persistent();
-        let read_state_source = if persistent {
+        let disabled = self.gateway_observation.mode() == GatewayMode::Disabled;
+        // Without a session to read from, the retained observation is never refreshed.
+        let read_state_stuck = if disabled {
+            Some("gateway_observation_disabled")
+        } else if self.holds.required_action() || self.holds.credential_rejected() {
+            Some("gateway_hold_on_record")
+        } else {
+            None
+        };
+        let read_state_source = if read_state_stuck.is_some() {
+            "retained_gateway_observation"
+        } else if persistent {
             "discord_gateway_session"
         } else {
             "discord_gateway_ready"
         };
-        let events = if persistent {
+        let read_state_supported = match (user_auth, read_state_stuck) {
+            (false, _) => json!(false),
+            (true, Some(_)) => json!("partial"),
+            (true, None) => json!(true),
+        };
+        let read_state_reason = if user_auth {
+            read_state_stuck
+        } else {
+            Some("user_authentication_required")
+        };
+        let events = if disabled {
+            json!({"supported":false,"mode":"none","continuous_subscription":false,"continuous_session":false,"reason":"gateway_observation_disabled"})
+        } else if persistent {
             json!({"supported":"partial","mode":"persistent_session","continuous_subscription":false,"continuous_session":true,"reason":"guild_subscriptions_not_sent"})
         } else {
             json!({"supported":"partial","mode":"on_demand_ready_snapshot","continuous_subscription":false,"continuous_session":false,"reason":"continuous_event_subscription_not_implemented"})
@@ -2338,7 +2361,7 @@ impl ReaderApi for DaemonApi {
             "list_threads lists archived threads only; active threads are not listed",
             "a live message page holds at most 50 messages",
             "get_member only returns the current user's membership",
-            "no background crawling; data is fetched on demand and cached in SQLite",
+            "no automatic background crawling; data is fetched on demand and cached in SQLite, and start_account_sync and start_sync run bounded rounds only when called",
             "inventory (guilds, channels, DMs) is read from Discord at most once per traffic_policy.inventory_refresh_interval_seconds by start_account_sync and list_dms; list_guilds and list_channels always read live",
         ];
         if persistent {
@@ -2354,7 +2377,7 @@ impl ReaderApi for DaemonApi {
             "authenticated_user_id":user,
             "identity_error":identity_error,
             "credential":self.client.credential_status(),
-            "read_state":{"supported":user_auth,"source":read_state_source,"discord_mention_count_supported":user_auth,"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":if user_auth{Value::Null}else{json!("user_authentication_required")}},
+            "read_state":{"supported":read_state_supported,"source":read_state_source,"discord_mention_count_supported":user_auth && read_state_stuck.is_none(),"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":read_state_reason},
             "events":events,
             "client_afk":client_afk,
             "message_change_detection":{"continuous_coverage":false,"observed_before_deletion_guaranteed":false,"edits":"explicit_refetch_only","deletions":"explicit_evidence_only","reason":"changes_between_observations_and_pre_observation_deletion_not_guaranteed"},
@@ -2362,7 +2385,7 @@ impl ReaderApi for DaemonApi {
                 "ping": {"supported": true},
                 "get_me": {"supported": true, "discord_requests": "once_per_process"},
                 "get_capabilities": {"supported": true},
-                "get_read_state":{"supported":user_auth,"source":read_state_source,"missing_counts":null,"gateway_observation":self.gateway_observation.name()},
+                "get_read_state":{"supported":read_state_supported,"source":read_state_source,"missing_counts":null,"gateway_observation":self.gateway_observation.name(),"reason":read_state_reason},
                 "get_account_coverage":{"supported":true,"complete":false,"default":"summary","details_page_limit_max":100},
                 "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false,
                     "defaults":{"max_targets":sync_defaults.max_targets,"max_discovery_http_requests":sync_defaults.max_discovery_http_requests,"max_duration_seconds":sync_defaults.max_duration_seconds,"refresh_inventory":true},

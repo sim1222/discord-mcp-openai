@@ -996,6 +996,13 @@ and how the daemon may open Discord Gateway sessions.
 - `get_capabilities` reports `gateway_observation` at the top level and under
   `methods.get_read_state` (since tool contract revision 9; the canonical
   names since revision 12).
+- Since revision 13, `get_capabilities` also says when read state cannot be
+  current: with `disabled`, or while a hold stops IDENTIFY, `read_state` and
+  `methods.get_read_state` report `supported:"partial"`,
+  `source:"retained_gateway_observation"` and `reason` (`gateway_observation_disabled`
+  or `gateway_hold_on_record`), and `read_state.discord_mention_count_supported`
+  is `false`. With `disabled`, `events` is
+  `{"supported":false,"mode":"none",...,"reason":"gateway_observation_disabled"}`.
 - After changing the setting, verify it took effect: `get_capabilities` reports
   the expected `gateway_observation`, and the startup log has
   `gateway_observation="disabled"`. If the field is missing, an older binary is
@@ -1149,6 +1156,8 @@ revision 13:
 - `identity_error` may carry `bridge_rate_limited`, as it carries
   `credential_rejected`.
 - Paused jobs may carry `pause_reason`.
+- `read_state`, `methods.get_read_state` and `events` say when read state
+  cannot be current (see "Gateway observation switch").
 - `gateway_session.required_action_on_record`,
   `.credential_rejected_on_record` and `.hold_matches_current_token` move
   under `gateway_session.holds`, beside `blocks` and `about`. A hold from an
