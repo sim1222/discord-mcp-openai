@@ -90,21 +90,20 @@ async fn a_rest_401_puts_a_credential_hold_on_record_in_every_mode() {
             GatewayObservation::new(mode),
             Arc::clone(&ledger),
         );
-        assert!(
-            !api.ping().await.unwrap()["gateway_session"]["credential_rejected_on_record"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(!api.ping().await.unwrap()["gateway_session"]["holds"]
+            ["credential_rejected_on_record"]
+            .as_bool()
+            .unwrap());
 
         let error = detail(&api.get_me().await.unwrap_err());
         assert_eq!(error["code"], "credential_rejected", "{mode:?}");
         let ping = api.ping().await.unwrap();
         assert_eq!(
-            ping["gateway_session"]["credential_rejected_on_record"], true,
+            ping["gateway_session"]["holds"]["credential_rejected_on_record"], true,
             "{mode:?}"
         );
         assert_eq!(
-            ping["gateway_session"]["hold_matches_current_token"], true,
+            ping["gateway_session"]["holds"]["hold_matches_current_token"], true,
             "{mode:?}"
         );
         let record = store

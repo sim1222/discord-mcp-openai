@@ -848,7 +848,7 @@ The rejection is also put on record at once, in every Gateway observation mode
 tripped it answers once the hold is written, or after 1 s at most. A restarted
 daemon then sends no Gateway IDENTIFY, with any token, until the operator clears
 the hold (`discord-reader-daemon gateway-holds clear --hold credential_rejected`);
-`ping` reports it as `gateway_session.credential_rejected_on_record`. REST
+`ping` reports it as `gateway_session.holds.credential_rejected_on_record`. REST
 requests with a new token are not held.
 
 Errors use `error_source:"discord"`, `code:"credential_rejected"` and
@@ -1020,9 +1020,9 @@ design is [persistent-gateway.md](persistent-gateway.md).
   "session_started_at","session_age_seconds","last_live_at","resumes",
   "identifies_last_24h","identify_cap_per_24h","next_attempt_at","last_close",
   "heartbeat":{"opcode","interval_ms","last_ack_at"},
-  "required_action_present","required_action_on_record",
-  "credential_rejected_on_record","hold_matches_current_token",
-  "background_paused_by_required_action","last_event_at","events",
+  "required_action_present","background_paused_by_required_action",
+  "holds":{"required_action_on_record","credential_rejected_on_record",
+  "hold_matches_current_token","blocks","about"},"last_event_at","events",
   "malformed_events","store":{"pending","write_errors",
   "consecutive_write_errors","stalled","activity_unknown_channel",
   "last_flush_at","internal_error"}}`.
@@ -1040,6 +1040,8 @@ design is [persistent-gateway.md](persistent-gateway.md).
   (`stopped_fatal`, `required_action`); it does not reconnect in this
   process. `required_action_present` is `true`, `false`, or `null` while the
   session does not know.
+  `holds` gathers what is on record (since revision 13; revision 12 reported
+  its first three fields at the top of `gateway_session`).
   `credential_rejected_on_record` is true while a credential rejection (a
   4004 or a REST 401) is on record, and `required_action_on_record` while a required
   action is: while either is, no IDENTIFY is sent in any mode, with any
@@ -1051,11 +1053,13 @@ design is [persistent-gateway.md](persistent-gateway.md).
   rejection was recorded for the token in the secret file now, `false` when
   for another, and `null` without a rejection or without a recorded
   fingerprint; it is information only. An unreadable record counts as on
-  record.
+  record. `blocks` lists what the holds stop: `gateway_identify` while any
+  hold is on record, and `background_rounds` while a required action is.
+  `about` says in one sentence that holds judge Gateway IDENTIFY only: whether
+  the current token works over REST is the top-level `credential`.
   `events` counts a fixed set of dispatch names plus `other`. In the other
   modes the object is `{"mode": ..., "state": null}` plus
-  `required_action_on_record`, `credential_rejected_on_record`,
-  `hold_matches_current_token` and `background_paused_by_required_action`.
+  `background_paused_by_required_action` and `holds`.
 - **`get_read_state`** never opens a session, whatever `refresh` says. It
   answers from the session (`source: "discord_gateway_session"`) once the
   session has had a READY in this process, else from the retained
@@ -1145,6 +1149,11 @@ revision 13:
 - `identity_error` may carry `bridge_rate_limited`, as it carries
   `credential_rejected`.
 - Paused jobs may carry `pause_reason`.
+- `gateway_session.required_action_on_record`,
+  `.credential_rejected_on_record` and `.hold_matches_current_token` move
+  under `gateway_session.holds`, beside `blocks` and `about`. A hold from an
+  earlier token next to a healthy `credential` no longer reads as a judgement
+  of the current token.
 
 ### Traffic policy switches
 

@@ -334,9 +334,9 @@ async fn capabilities_report_the_gateway_observation_setting() {
     );
     assert_eq!(
         value["gateway_session"],
-        json!({"mode":"on_demand","state":null,"required_action_on_record":false,
-            "credential_rejected_on_record":false,"hold_matches_current_token":null,
-            "background_paused_by_required_action":false})
+        json!({"mode":"on_demand","state":null,"background_paused_by_required_action":false,
+            "holds":{"required_action_on_record":false,"credential_rejected_on_record":false,
+                "hold_matches_current_token":null,"blocks":[],"about":crate::api::HOLDS_ABOUT}})
     );
     assert_eq!(value["events"]["mode"], "on_demand_ready_snapshot");
     assert_eq!(value["events"]["continuous_session"], false);
@@ -358,9 +358,9 @@ async fn capabilities_report_the_gateway_observation_setting() {
     );
     assert_eq!(
         value["gateway_session"],
-        json!({"mode":"disabled","state":null,"required_action_on_record":false,
-            "credential_rejected_on_record":false,"hold_matches_current_token":null,
-            "background_paused_by_required_action":false})
+        json!({"mode":"disabled","state":null,"background_paused_by_required_action":false,
+            "holds":{"required_action_on_record":false,"credential_rejected_on_record":false,
+                "hold_matches_current_token":null,"blocks":[],"about":crate::api::HOLDS_ABOUT}})
     );
     assert!(mock.requests.lock().unwrap().is_empty());
 }
@@ -395,6 +395,10 @@ async fn a_required_action_on_record_pauses_rounds_in_every_mode() {
             ping["gateway_session"]["background_paused_by_required_action"],
             true
         );
+        assert_eq!(
+            ping["gateway_session"]["holds"]["blocks"],
+            json!(["gateway_identify", "background_rounds"])
+        );
     }
     assert!(mock.requests.lock().unwrap().is_empty());
 }
@@ -420,11 +424,14 @@ async fn ping_reports_a_credential_rejection_on_record_and_whose_it_was() {
         "new-token".into(),
     )));
     let ping = api.ping().await.unwrap();
-    assert_eq!(
-        ping["gateway_session"]["credential_rejected_on_record"],
-        true
-    );
-    assert_eq!(ping["gateway_session"]["hold_matches_current_token"], false);
+    let holds = &ping["gateway_session"]["holds"];
+    assert_eq!(holds["credential_rejected_on_record"], true);
+    assert_eq!(holds["hold_matches_current_token"], false);
+    assert_eq!(holds["blocks"], json!(["gateway_identify"]));
+    assert!(ping["gateway_session"]
+        .get("credential_rejected_on_record")
+        .is_none());
+    assert_eq!(ping["credential"]["status"], "ok", "REST is judged apart");
     let capabilities = api.get_capabilities().await.unwrap();
     assert_eq!(capabilities["gateway_session"], ping["gateway_session"]);
     assert!(mock.requests.lock().unwrap().is_empty());

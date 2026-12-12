@@ -404,10 +404,25 @@ impl DaemonApi {
             Some(live) => live.status_report(Utc::now()),
             None => json!({"mode": self.gateway_observation.name(), "state": null}),
         };
-        report["required_action_on_record"] = json!(self.holds.required_action());
-        report["credential_rejected_on_record"] = json!(self.holds.credential_rejected());
-        report["hold_matches_current_token"] = json!(self.holds.rejection_matches_current_token());
         report["background_paused_by_required_action"] = json!(self.required_action_pauses());
+        let (required_action, rejected) = (
+            self.holds.required_action(),
+            self.holds.credential_rejected(),
+        );
+        let mut blocks = Vec::new();
+        if required_action || rejected {
+            blocks.push("gateway_identify");
+        }
+        if required_action {
+            blocks.push("background_rounds");
+        }
+        report["holds"] = json!({
+            "required_action_on_record": required_action,
+            "credential_rejected_on_record": rejected,
+            "hold_matches_current_token": self.holds.rejection_matches_current_token(),
+            "blocks": blocks,
+            "about": HOLDS_ABOUT,
+        });
         report
     }
 
@@ -2912,6 +2927,9 @@ impl ReaderApi for DaemonApi {
         }))
     }
 }
+
+/// What `gateway_session.holds` means, reported beside it.
+pub(crate) const HOLDS_ABOUT: &str = "Holds are records only an operator clears (discord-reader-daemon gateway-holds clear). While one is on record no Gateway IDENTIFY is sent, with any token; a required action also pauses background rounds. A hold does not say whether the current token works over REST: see credential.";
 
 /// Numeric ordering key for a Discord snowflake (falling back to 0).
 fn snowflake_key(id: &str) -> u64 {

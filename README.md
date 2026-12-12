@@ -357,7 +357,8 @@ Web クライアントを開いたまま離席した状態 (IDENTIFY の presenc
 - IDENTIFY が「READY あり」と数えられるのは、READY の後、そのセッションで最初の heartbeat ACK を受け取ったときです。READY だけでは数えません。最初の ACK の前に接続が切れても、RESUME できたら RESUMED の後の最初の ACK で数えます。IDENTIFY したのに READY と最初の ACK まで届かないこと (切断、タイムアウト、読めない READY、READY 直後に切られたセッション) が 2 回続くと、古い方が 24 時間の窓から出るまで IDENTIFY しません (`capped`、`state_reason:"identify_without_ready"`)。再起動してもこの記録は残ります。原因が分かっていて早く抜けたいときは、daemon を止めて `gateway-holds clear --hold identify_without_ready` を実行します (下記)。
 - Discord が close 4004 (credential 拒否) を返すとセッションは止まり、プロセスの credential も拒否扱いになります。拒否はデータベースに記録され、常駐セッションは再起動しても、token ファイルを替えても接続しません (`state:"held"`、`state_reason:"credential_rejected_on_record"`)。運用者が `gateway-holds clear --hold credential_rejected` で記録を消すまで、どのモードでも、どの token でも IDENTIFY は送られません (下記)。`on_demand` の `get_read_state(refresh=true)` も接続せず、`refresh_skipped.reason:"credential_rejected_on_record"` を付けて保存済みの観測から答えます。
   - `on_demand` の 1 回限りのセッションも同じように記録します (上記)。REST の 401 も、どのモードでもすぐに同じ記録を残します (「credential が拒否されたとき」)。
-  - 記録には token そのものではなく、前後の空白を除いた token の SHA-256 の先頭 8 バイトの指紋が付きます。指紋は情報用です。`ping` と `get_capabilities` の `gateway_session.credential_rejected_on_record` が記録の有無を、`hold_matches_current_token` が今の token ファイルの token が拒否されたものか (`true` / `false`、記録がないか指紋がなければ `null`) を示します。
+  - 記録には token そのものではなく、前後の空白を除いた token の SHA-256 の先頭 8 バイトの指紋が付きます。指紋は情報用です。`ping` と `get_capabilities` の `gateway_session.holds.credential_rejected_on_record` が記録の有無を、`holds.hold_matches_current_token` が今の token ファイルの token が拒否されたものか (`true` / `false`、記録がないか指紋がなければ `null`) を示します。
+  - hold が止めるのは Gateway の IDENTIFY だけです (required action の hold はバックグラウンドのラウンドも止めます)。今の token が REST で使えるかどうかは、hold ではなく `credential` を見てください。revision 13 からこれらの値は `gateway_session.holds` にまとまり、止めるものの一覧 `blocks` と説明 `about` が付きます。
   - 拒否はシークレットファイルの token の指紋で記録されます。READY が token を差し替えた後に差し替え後の token が拒否された場合も同じです。そのため、Discord が一度も拒否していないファイルの token が `hold_matches_current_token:true` になることがあります。
 - READY を解釈できなかった場合もセッションは止まります (`stopped_fatal`、`state_reason:"ready_unparsable"`)。前のセッションの値を live として返すことはありません。
 - Discord がアカウントに操作を求めると (READY か `USER_REQUIRED_ACTION_UPDATE`)、常駐セッションは close 1000 で切断して止まり (`stopped_fatal`、`state_reason:"required_action"`)、このプロセスでは再接続しません。操作要求はデータベースに記録され、運用者がブラウザで操作を済ませて `gateway-holds clear --hold required_action` で消すまで、どのモードでも、どの token でも IDENTIFY は送られません。再起動しても常駐セッションは `state:"held"`、`state_reason:"required_action_on_record"` のまま接続しません。READY が操作なしと言っても記録は消えません。
@@ -411,11 +412,11 @@ sudo systemctl start discord-reader-daemon
    - `gateway_session.state` が `"stopped_fatal"` で、`state_reason` が `"credential_rejected"`、`"ready_unparsable"`、`"required_action"`、`"closed_after_ready"` (READY から 1 分以内の close 4003 か op 9 `d:false`) のどれか。
    - `gateway_session.state` が `"held"`。
    - `credential.status` が `"rejected"`。
-   - `gateway_session.credential_rejected_on_record` が true。
-   - `gateway_session.required_action_present` か `gateway_session.required_action_on_record` が true。
+   - `gateway_session.holds.credential_rejected_on_record` が true。
+   - `gateway_session.required_action_present` か `gateway_session.holds.required_action_on_record` が true。
 
    `identifies_last_24h` が 3 以上になったら、止めて原因を調べてください。
-4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。`gateway_session.credential_rejected_on_record` か `required_action_on_record` が true なら、再起動しても接続しません (`held`)。また、起動後は `gateway_session.heartbeat.last_ack_at` が READY より後になるまで (最大で heartbeat 間隔 1 回分、約 41 秒) 再起動しないでください。IDENTIFY はその ACK で初めて「READY あり」と数えられ、そこまで届かなかった IDENTIFY が 2 回続くと 24 時間 `capped` になります。
+4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。`gateway_session.holds.credential_rejected_on_record` か `holds.required_action_on_record` が true なら、再起動しても接続しません (`held`)。また、起動後は `gateway_session.heartbeat.last_ack_at` が READY より後になるまで (最大で heartbeat 間隔 1 回分、約 41 秒) 再起動しないでください。IDENTIFY はその ACK で初めて「READY あり」と数えられ、そこまで届かなかった IDENTIFY が 2 回続くと 24 時間 `capped` になります。
 5. **切り戻し:** `disabled` にして作り直すだけです。ストアの修復は要りません。ただし記録が残っている場合は別です。操作要求の記録はどのモードでも定期実行を止めたままにし、どちらの記録もどのモードでも、どの token でも IDENTIFY を止めたままにします。解除は上の `gateway-holds clear` で行います。
 
 ### 通信量の制限 (traffic policy)
