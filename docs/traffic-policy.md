@@ -61,6 +61,58 @@ becomes fresh. Keep the interval well above the cycle time.
   `methods.start_account_sync.ceilings`.
 - The ceilings are constants, not settings.
 
+## Request budget
+
+Every REST request the daemon sends goes through one budget, whoever asks:
+tool calls, account rounds, `start_sync` and refetch jobs alike. It is a
+constant (`REQUEST_BUDGET` in `main.rs`), not a setting:
+
+| | Value | Web-client comparison |
+|---|---|---|
+| Burst after a quiet period | 10 requests | Opening the app or a few channels in a row |
+| Sustained rate | 15 a minute (one every 4 s) | A person switching channels every few seconds |
+| Hourly allowance | 180 | About 3 a minute averaged over the hour; the web client's idle usage is about 5 GETs a minute, with gaps ([mcp-to-discord-traffic.md](mcp-to-discord-traffic.md) §3) |
+| Left to tool calls | 3 of the burst, 30 of the hour | Background jobs never take these |
+
+The budget counts attempts, so a client retry after a 429 takes a token too.
+
+- **Tool calls** (interactive) wait for their slot when it comes within
+  their wait budget (10 s). Past that they are refused at once, before
+  anything is sent:
+  - a read that has a cached answer returns it, marked `source: "cache"`,
+    `stale: true`, `fallback_reason: "bridge_rate_limited"` and
+    `retry_after_ms`;
+  - other calls fail with `error_source: "rate_limit"`,
+    `code: "bridge_rate_limited"`, `retryable: true` and `retry_after_ms`.
+- **Background jobs** take a token only while more than the reserve is left,
+  and wait up to their own wait budget (60 s). Past that the job pauses and
+  blames nothing:
+  - an account round stops with `status: "paused"` and
+    `pause_reason: {code: "bridge_rate_limited", retry_after_ms}`. The
+    target stays due, with no `last_error` and no gap;
+  - discovery puts the task back first in line, records the refusal in
+    `budget_blocked`, and stops;
+  - `start_sync` and refetch jobs end `paused` with `pause_reason`. No
+    channel or row is listed as failed, and refetch keeps its cursor.
+- **Identical requests in flight at once** (same priority, path and query)
+  send one request and share its answer.
+- `get_capabilities` reports the budget under
+  `traffic_policy.request_budget`: `{enabled, burst, per_minute, per_hour,
+  background_burst_reserve, background_hour_reserve, available_now:
+  {interactive, background}, over_budget}`. A refused identity read appears
+  as `identity_error: {code: "bridge_rate_limited", ...}` rather than failing
+  the call.
+- The startup log records `request_budget_burst`,
+  `request_budget_per_minute` and `request_budget_per_hour`.
+  `get_sync_status.metrics` counts `budget_refusals`, `budget_waits`,
+  `budget_wait_ms` and `coalesced`.
+
+A scheduled round fits well inside the budget: the largest one (33
+discovery requests and 10 targets, see "Request estimate per scheduled run")
+takes the 7 background burst tokens at once and the rest at 15 a minute,
+about 2.5 minutes. With `max_duration_seconds: 60` (the default) such a round
+pauses, and the next round continues from its checkpoint.
+
 ## Thread discovery
 
 **`off` (default):**

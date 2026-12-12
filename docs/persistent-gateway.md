@@ -1046,7 +1046,7 @@ space again.
 **Staged rollout (README), with stop criteria (S17):**
 
 1. **Stage 1:** deploy with `DISCORD_GATEWAY_OBSERVATION=disabled`. Check that
-   `tool_contract_revision` is 12, `gateway_observation` is `disabled` and
+   `tool_contract_revision` is 12 or later (13 since the request budget), `gateway_observation` is `disabled` and
    `gateway_session.state` is `null`. Stage 1 runs **at least 7 days with the
    token alive** before stage 2.
 2. **Stage 2,** only with the user's explicit go-ahead: set `persistent` and

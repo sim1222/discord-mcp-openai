@@ -53,7 +53,11 @@ impl DiscordReaderTools {
     /// by itself: `thread_discovery` ("off" or "on", DISCORD_THREAD_DISCOVERY)
     /// and `inventory_refresh_interval_seconds`
     /// (DISCORD_INVENTORY_REFRESH_INTERVAL), the time inventory answers from
-    /// the cache before Discord is asked again.
+    /// the cache before Discord is asked again. `traffic_policy.request_budget`
+    /// is the most the daemon sends to Discord, whoever asks; a call beyond it
+    /// gets a cached answer with `fallback_reason: "bridge_rate_limited"` or a
+    /// retryable `bridge_rate_limited` error with `retry_after_ms`. A refused
+    /// identity read appears in `identity_error` here.
     #[tool(name = "get_capabilities")]
     pub async fn get_capabilities(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("get_capabilities", json!({})).await

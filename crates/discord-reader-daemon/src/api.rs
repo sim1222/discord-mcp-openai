@@ -411,6 +411,19 @@ impl DaemonApi {
         report
     }
 
+    /// The `traffic_policy.request_budget` object of `get_capabilities`.
+    fn request_budget_report(&self) -> Value {
+        let Some(budget) = self.client.request_budget() else {
+            return json!({"enabled": false});
+        };
+        let mut report = json!(budget.config());
+        report["enabled"] = json!(true);
+        report["available_now"] = json!(budget.availability());
+        report["over_budget"] =
+            json!("cached_answer_marked_stale_or_retryable_bridge_rate_limited");
+        report
+    }
+
     fn persistent(&self) -> bool {
         self.gateway_observation.mode() == GatewayMode::Persistent
     }
@@ -2245,16 +2258,18 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn get_capabilities(&self) -> Result<Value, RpcError> {
-        // A rejected credential is reported rather than failed, so the caller
-        // learns what to do; any other identity failure stays an error, with
-        // the credential status beside it.
+        // A rejected credential or a spent request budget is reported rather
+        // than failed, so the caller learns what to do; any other identity
+        // failure stays an error, with the credential status beside it.
         let (user, identity_error) = match self.me_user_id().await {
             Ok(user) => (Some(user), None),
             Err(error)
-                if error
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data["error"]["code"] == "credential_rejected") =>
+                if error.data.as_ref().is_some_and(|data| {
+                    matches!(
+                        data["error"]["code"].as_str(),
+                        Some("credential_rejected" | "bridge_rate_limited")
+                    )
+                }) =>
             {
                 (None, error.data.map(|data| data["error"].clone()))
             }
@@ -2319,7 +2334,7 @@ impl ReaderApi for DaemonApi {
             "client_profile": profile.name(),
             "gateway_observation": self.gateway_observation.name(),
             "gateway_session": self.gateway_session_report(),
-            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds},
+            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds, "request_budget": self.request_budget_report()},
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
@@ -2373,7 +2388,7 @@ impl ReaderApi for DaemonApi {
                 "get_message_events": {"supported": true, "on_demand_only": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":12,
+            "tool_contract_revision":13,
             "limitations": limitations
         }))
     }
@@ -2915,6 +2930,8 @@ mod gateway_switch_tests;
 mod inbox_deadline_tests;
 #[cfg(test)]
 mod persistent_session_tests;
+#[cfg(test)]
+mod request_budget_tests;
 #[cfg(test)]
 mod request_shape_tests;
 
@@ -4902,7 +4919,7 @@ pub(crate) mod tests {
         let value = api.get_capabilities().await.unwrap();
         assert_eq!(
             value["traffic_policy"],
-            json!({"thread_discovery":"off","inventory_refresh_interval_seconds":86400})
+            json!({"thread_discovery":"off","inventory_refresh_interval_seconds":86400,"request_budget":{"enabled":false}})
         );
         let sync = &value["methods"]["start_account_sync"];
         assert_eq!(sync["defaults"]["max_targets"], 10);
@@ -4931,7 +4948,7 @@ pub(crate) mod tests {
         let value = api.get_capabilities().await.unwrap();
         assert_eq!(
             value["traffic_policy"],
-            json!({"thread_discovery":"on","inventory_refresh_interval_seconds":3600})
+            json!({"thread_discovery":"on","inventory_refresh_interval_seconds":3600,"request_budget":{"enabled":false}})
         );
         assert_eq!(value["methods"]["list_dms"]["cache_within_seconds"], 3600);
         assert!(mock.requests.lock().unwrap().is_empty());
@@ -4943,7 +4960,7 @@ pub(crate) mod tests {
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 12);
+        assert_eq!(value["tool_contract_revision"], 13);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"

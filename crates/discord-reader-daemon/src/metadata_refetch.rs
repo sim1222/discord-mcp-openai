@@ -56,6 +56,10 @@ pub(crate) struct RefetchReport {
     /// credential). Row failures stay in `failures`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<Value>,
+    /// Why the run paused before its bound: the bridge's request budget
+    /// refused a lookup, which was never sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pause_reason: Option<Value>,
 }
 
 pub(crate) struct SqliteRefetchCache {
@@ -234,6 +238,7 @@ pub(crate) async fn run_refetch(
         next_refetch_before: refetch_before.clone(),
         failures: Vec::new(),
         error: None,
+        pause_reason: None,
     };
     progress.record(&report);
     let mut cache_failed: Option<StoreError> = None;
@@ -280,6 +285,13 @@ pub(crate) async fn run_refetch(
             let Some(outcome) = cancel.run(lookup.lookup(channel, &id)).await else {
                 break;
             };
+            // Never sent: the row keeps its cursor and the run waits for the budget.
+            if let Err(error) = &outcome {
+                if error.is_bridge_rate_limited() {
+                    report.pause_reason = Some(error.error_payload());
+                    break;
+                }
+            }
             report.attempted += 1;
             match outcome {
                 Ok(located) => match cache.save(&located.message).await {
@@ -306,7 +318,11 @@ pub(crate) async fn run_refetch(
         if channel_exhausted && report.failures.len() == failures_before {
             report.channels_done += 1;
         }
-        if cache_failed.is_some() || cancel.is_cancelled() || report.error.is_some() {
+        if cache_failed.is_some()
+            || cancel.is_cancelled()
+            || report.error.is_some()
+            || report.pause_reason.is_some()
+        {
             break;
         }
     }
@@ -361,6 +377,7 @@ pub(crate) async fn run_refetch(
     report.status = match &cache_failed {
         Some(error) if error.retryable() => "paused",
         Some(_) => "failed",
+        None if report.pause_reason.is_some() => "paused",
         None if remaining > 0 && report.attempted >= u64::from(max_messages) => "paused",
         None if !report.failures.is_empty() || remaining > 0 => "done_with_gaps",
         None => "done",
@@ -514,6 +531,47 @@ mod tests {
         })
         .unwrap();
         assert!(ordinary.get("error").is_none(), "{ordinary}");
+    }
+
+    #[tokio::test]
+    async fn a_lookup_the_bridge_budget_refuses_pauses_refetch_and_blames_no_row() {
+        struct RefusedLookup(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl MessageLookup for RefusedLookup {
+            async fn lookup(&self, _: &str, _: &str) -> Result<LocatedMessage, LookupError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(LookupError::Api(Box::new(
+                    discord_api::ApiError::from_discord_error(
+                        &discord_api::DiscordError::BridgeRateLimited {
+                            retry_after: std::time::Duration::from_secs(90),
+                        },
+                        None,
+                    ),
+                )))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = legacy_store(&dir.path().join("test.sqlite"));
+        let lookup = RefusedLookup(std::sync::atomic::AtomicUsize::new(0));
+        let cache = SqliteRefetchCache::with_execution_policy(JobCache::new(store), None);
+        let report = run_refetch(
+            &cache,
+            &lookup,
+            &Progress::default(),
+            &["200".into(), "300".into()],
+            10,
+            &HashMap::new(),
+            &CancelSignal::new(),
+        )
+        .await;
+        assert_eq!(lookup.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(report.status, "paused");
+        assert!(report.failures.is_empty(), "a row was blamed");
+        assert_eq!(report.attempted, 0, "nothing was sent");
+        assert!(report.next_refetch_before.is_empty());
+        let reason = report.pause_reason.as_ref().unwrap();
+        assert_eq!(reason["code"], "bridge_rate_limited");
+        assert_eq!(reason["retry_after_ms"], 90_000);
     }
 
     /// Withholds or fails policy reads once the scan has moved past its first chunk.

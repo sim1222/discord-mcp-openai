@@ -30,6 +30,11 @@ impl LookupError {
         matches!(self, Self::Api(api) if api.is_credential_rejected())
     }
 
+    /// Whether the bridge's request budget refused the lookup before it was sent.
+    pub(crate) fn is_bridge_rate_limited(&self) -> bool {
+        matches!(self, Self::Api(api) if api.is_bridge_rate_limited())
+    }
+
     pub(crate) fn error_payload(&self) -> Value {
         match self {
             Self::Api(api) => crate::credential::discord_failure(api),

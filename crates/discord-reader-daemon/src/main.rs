@@ -16,8 +16,8 @@ use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Dur
 use anyhow::Context;
 use discord_api::gateway_session::SessionConfig;
 use discord_api::{
-    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
-    TokenKind,
+    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, RequestBudget,
+    RequestBudgetConfig, Token, TokenKind,
 };
 use discord_reader_daemon::gateway_holds::{run_holds_command, HoldsCommand, OperatorHold};
 use discord_reader_daemon::{
@@ -54,6 +54,18 @@ const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL
 // Both go stale: override them with DISCORD_BROWSER_USER_AGENT and
 // DISCORD_CLIENT_BUILD_NUMBER. The UA alone decides `browser`,
 // `browser_version` and `Sec-CH-UA`.
+/// The most REST requests the daemon sends, whoever asks: a person opening a
+/// few channels in a row, then a request every four seconds at most, and 180
+/// an hour. Background jobs leave 3 of the burst and 30 of the hour to tool
+/// calls. See docs/traffic-policy.md.
+const REQUEST_BUDGET: RequestBudgetConfig = RequestBudgetConfig {
+    burst: 10,
+    per_minute: 15,
+    per_hour: 180,
+    background_burst_reserve: 3,
+    background_hour_reserve: 30,
+};
+
 const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
 const DEFAULT_CLIENT_BUILD_NUMBER: u32 = 692_354;
 // Deployment-specific (docs/client-profile-evidence.md §4.2): set them to match
@@ -449,6 +461,9 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         database = %options.database.display(),
         socket = %options.socket.display(),
         rpc_deadline_secs = config.server.rpc_deadline.as_secs_f64(),
+        request_budget_burst = REQUEST_BUDGET.burst,
+        request_budget_per_minute = REQUEST_BUDGET.per_minute,
+        request_budget_per_hour = REQUEST_BUDGET.per_hour,
         "starting discord-reader-daemon"
     );
     if let ClientProfile::Browser(fingerprint) = &config.client_profile {
@@ -588,7 +603,8 @@ async fn run(options: Options) -> anyhow::Result<()> {
     )
     .and_then(|client| client.with_client_profile(config.client_profile.clone()))
     .map_err(|e| anyhow::anyhow!(e.to_string()))?
-    .with_hold_ledger(Arc::clone(&ledger) as _);
+    .with_hold_ledger(Arc::clone(&ledger) as _)
+    .with_request_budget(RequestBudget::new(REQUEST_BUDGET));
     let client: Arc<DiscordClient> = Arc::new(client);
 
     let listener = rpc::bind_socket(&options.socket)
@@ -919,6 +935,9 @@ mod tests {
         assert!(logs.contains("credential_source=\"environment\""), "{logs}");
         assert!(logs.contains("rpc_deadline_secs=80"), "{logs}");
         assert!(logs.contains("max_concurrent_requests=4"), "{logs}");
+        assert!(logs.contains("request_budget_burst=10"), "{logs}");
+        assert!(logs.contains("request_budget_per_minute=15"), "{logs}");
+        assert!(logs.contains("request_budget_per_hour=180"), "{logs}");
     }
 
     #[test]

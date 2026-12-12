@@ -40,7 +40,7 @@ Secure MCP Tunnel → ChatGPT
 | 書き込み tool なし | MCP tool は Discord read-only 35 個 (ローカル状態記録を含む)。tool 名に write 動詞が含まれないことをテストで検証 |
 | 任意 SQL / 任意 FS なし | MCP tool は RPC メソッドのみ経由。SQL も固定ステートメント |
 | ネットワーク分離 | `discord-mcp` は internal network のみ → Internet / Discord / OpenAI に到達不能。`discord-reader` は Discord API、`tunnel-client` は api.openai.com への outbound のみ |
-| rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)。bucket は route template + major parameter (channel / guild ID) 単位で、`X-RateLimit-*`・`Retry-After`・429 本文の `retry_after` / `global` を尊重し、global 429 は全リクエストを止める。待機中は permit を保持しない。background 要求は最後の 1 permit を使えず、interactive 要求は 10 秒超の待機を即座に `rate_limited` (`retry_after_ms` 付き) で返す。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
+| rate limit 尊重 | 同時 HTTP リクエスト 4 (設定可)。bucket は route template + major parameter (channel / guild ID) 単位で、`X-RateLimit-*`・`Retry-After`・429 本文の `retry_after` / `global` を尊重し、global 429 は全リクエストを止める。待機中は permit を保持しない。background 要求は最後の 1 permit を使えず、interactive 要求は 10 秒超の待機を即座に `rate_limited` (`retry_after_ms` 付き) で返す。さらに daemon 全体の要求予算 (バースト 10、毎分 15、毎時 180) を超える要求は送らず、キャッシュ (stale 印付き) か `bridge_rate_limited` を返す。同じ要求が同時に重なれば 1 回だけ送る。固定 sleep でのごまかしなし、全チャンネル同時クロールなし |
 
 ### リスクについて (重要)
 
@@ -51,6 +51,7 @@ Secure MCP Tunnel → ChatGPT
 - 常時巡回は行わない。通常は遅延取得し、明示的な `start_account_sync` の要求時だけ、上限付きのバックフィル・差分取得を進める。スレッド検索の巡回は既定で行わず、サーバー・チャンネル・DM 一覧の再取得は既定で 1 日 1 回まで ([通信量の制限](#通信量の制限-traffic-policy))
 - Gateway は既定 (`on_demand`) では明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat (常駐セッションでは Resume も) に限定し、ACK も presence 更新 (op 3) もサーバー購読 (op 37) も送らない。`DISCORD_GATEWAY_OBSERVATION=disabled` で Gateway 接続そのものを止められる。`persistent` では Web クライアントを開いたまま離席した状態のように 1 本のセッションを常駐させ、聞くだけでキャッシュを更新する ([Gateway 観測の停止](#gateway-観測の停止)、[常駐 Gateway セッション](#常駐-gateway-セッション-persistent))
 - 429 を必ず尊重し、同時リクエスト数を小さく保つ
+- MCP からどれだけ呼ばれても、Discord へ送る要求は daemon 全体の要求予算 (人が Web クライアントを操作する程度の量) に収める ([要求予算](#要求予算-request-budget))
 - 既定のクライアントプロファイル `reader` は User-Agent と IDENTIFY で自動化ツールであることを名乗る。`browser` プロファイルは公式 Web クライアントを模倣するが、規約上のリスクは消えない ([クライアントプロファイル](#クライアントプロファイル))
 
 利用は自己責任で、Discord の利用規約・アカウント運用ポリシーを確認してください。
@@ -396,7 +397,7 @@ sudo systemctl start discord-reader-daemon
 
 #### 段階導入と停止基準
 
-1. **段階 1:** `DISCORD_GATEWAY_OBSERVATION=disabled` のまま新しいバイナリを入れ、`tool_contract_revision` が 12、`gateway_observation` が `disabled`、`gateway_session.state` が `null` であることを確認します。token が生きたまま **7 日以上** 動かしてから段階 2 に進みます。
+1. **段階 1:** `DISCORD_GATEWAY_OBSERVATION=disabled` のまま新しいバイナリを入れ、`tool_contract_revision` が 12 以上 (要求予算を入れたバイナリは 13)、`gateway_observation` が `disabled`、`gateway_session.state` が `null` であることを確認します。token が生きたまま **7 日以上** 動かしてから段階 2 に進みます。
 2. **段階 2 (利用者の明示的な許可を得てから):** `persistent` にしてサービスを作り直し、順に確認します。
    - 起動ログに `gateway_observation="persistent"` が出ている。
    - 1 分以内に `ping.gateway_session.state` が `ready`、`live` が true、`identifies_last_24h` が 1、`events.READY` が 1、`required_action_present` が false。
@@ -448,6 +449,16 @@ daemon が自分から Discord に送る要求を、次の 2 つの変数で抑�
   - 記憶するのは、Discord がそのチャンネルを拒否した場合 (コード 50001 / 50013 / 20002、または 404 とコード 10003) だけです。記憶は 1 期間で消えます。
   - コードのない 403 や一時的な失敗は記憶しないので、次の呼び出しで取り直します。
 - 起動ログに `thread_discovery` / `inventory_refresh_interval_secs` が出ます。`get_capabilities` は `traffic_policy` として返します。
+
+#### 要求予算 (request budget)
+
+daemon が送る REST 要求は、tool 呼び出しもバックグラウンドジョブも、すべて 1 つの予算を通ります (定数で、設定項目ではありません)。
+
+- バースト 10、その後は毎分 15 (4 秒に 1 回)、毎時 180 まで。バックグラウンドジョブは、バーストのうち 3、毎時のうち 30 を tool 呼び出しのために残します。
+- tool 呼び出しは、10 秒以内に枠が空くなら待ちます。それより先なら何も送らずに断ります。キャッシュで答えられる読み取りは `source:"cache"`、`stale:true`、`fallback_reason:"bridge_rate_limited"`、`retry_after_ms` 付きでキャッシュを返し、それ以外は `code:"bridge_rate_limited"` (`error_source:"rate_limit"`、`retryable:true`) で失敗します。
+- バックグラウンドジョブは予算が空くのを待ち、待ちきれなければ一時停止します (`status:"paused"`、`pause_reason.code:"bridge_rate_limited"`)。ターゲット・チャンネル・discovery の資源は失敗扱いにしません。
+- 同じ優先度・パス・クエリの要求が同時に重なった場合は 1 回だけ送り、答えを共有します。
+- `get_capabilities` の `traffic_policy.request_budget` に設定と今使える枠数が出ます。`get_sync_status.metrics` に `budget_refusals` / `budget_waits` / `budget_wait_ms` / `coalesced` が出ます。
 
 docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`)。
 詳細と要求数の見積もりは [docs/traffic-policy.md](docs/traffic-policy.md) を参照してください。
@@ -948,7 +959,7 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 |---|---|---|
 | `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` / `thread_discovery` |
 | `account inventory refresh skipped` | `INFO` | `job_id` / `last_refreshed_at` / `reason` (`refreshed_within_interval`、`listing_retry_pending`、`persistent` で常駐セッションが在庫を保っているときは `gateway_session_inventory`) / `listing_retry_at` (一覧の取り直しを待つときだけ)。在庫が新しいため探索を省いた (レポートの `inventory_refresh_skipped`) |
-| `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` (1 操作も実行できなかったときだけ 1) / `cycle_complete` |
+| `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` (1 操作も実行できなかったとき、または要求予算に断られて止まったときに 1) / `cycle_complete` |
 | `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
 | `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
 | `account sync finished` / `paused` / `cancelled` | `INFO` | `status` / `elapsed_ms` / `attempted` / `synced` / `failed`。時間予算切れ (`code=budget_timeout`) は `paused` |
@@ -969,6 +980,7 @@ Discord の `code`、200 文字までの `message` だけを出します。本�
 | `discord answered 429` | `WARN` (試行ごと) | `route` / `wait_ms` / `attempt` / `priority` / `global` |
 | `Discord rejected the credential; ...` | `ERROR` (プロセスで 1 回だけ) | REST: `route` / `http_status` (本文を読む前に記録するため `discord_code` は出ません。直後の `discord answered with an error` に出ます)、Gateway: `close_code` |
 | `discord request not sent: the credential was rejected earlier` | `DEBUG` | `route` |
+| `request budget spent; request not sent` | `INFO` | `route` / `priority` / `retry_after_ms` |
 | `gateway closed the session` | `WARN` | `close_code` / `reason` (100 文字まで) |
 | `gateway invalidated the session` / `gateway requested a reconnect` / `gateway stopped acknowledging heartbeats` | `WARN` | — |
 | `gateway refused the websocket upgrade` | `WARN` | `http_status` |
@@ -1089,6 +1101,8 @@ Discord の `code`、200 文字までの `message` だけを出します。本�
   - metrics: `rate_limit_hits` (429 回数)、`rate_limit_waits` / `rate_limit_wait_ms` (429 後の待機)、
     `rate_limit_pre_waits` / `rate_limit_pre_wait_ms` (送信前の既知 cooldown 待ち)、
     `rate_limit_fast_fails` (予算超過で即失敗)。
+  - daemon 全体の要求予算 (`discord-api::request_budget`) は、各試行を送る前に通します。
+    詳細は [要求予算](#要求予算-request-budget) と docs/traffic-policy.md。
 - `search_messages` はローカルキャッシュ検索であり、Discord のサーバーサイド検索は
   使っていない (Discord 側の検索は `search_server_side`)。
 - メッセージ ID (snowflake) は時系列順と一致するが、桁数が異なる ID の辞書順比較は

@@ -1,4 +1,4 @@
-# Account-wide reading contract (tool contract revision 12)
+# Account-wide reading contract (tool contract revision 13)
 
 ## Outcomes and acquisition basis
 
@@ -483,7 +483,10 @@ starts over from the guild list, keeping retained failures and blocks.
 Every operation needs capacity for one logical HTTP call; if its retry reservation
 cannot fit, it remains pending first in the queue. A round that ran operations
 before stopping reports `inventory_refresh_in_progress:true`; only a round that
-could not run one records an insufficient-budget reason in `budget_blocked`.
+could not run one records an insufficient-budget reason in `budget_blocked`. A task
+the bridge's request budget refuses (`code:"bridge_rate_limited"`) was never sent:
+it goes back first in the queue, the refusal is added to `budget_blocked`, and the
+round's discovery stops, blaming no resource.
 Parent and explicit channel metadata comes from the cache; only an unknown channel id
 is read with `GET /channels/{id}`, until the cache keeps the answer. A refusal
 naming the channel (codes 50001, 50013, 20002, or `404` with 10003) is remembered
@@ -869,6 +872,24 @@ back to the cache with `fallback_reason:"credential_superseded"`, and scoped syn
 lists it as a retryable channel failure. A 4004 for a replaced token is returned
 as `session_closed` and rejects nothing.
 
+### Requests the bridge's budget refuses
+
+Every REST request passes the daemon's request budget first
+([traffic-policy.md](traffic-policy.md) "Request budget"). A request it refuses
+is never sent, and fails with `code:"bridge_rate_limited"`,
+`error_source:"rate_limit"`, `retryable:true` and `retry_after_ms`.
+
+- Cached reads fall back to the cache with
+  `fallback_reason:"bridge_rate_limited"`.
+- An account round stops with `status:"paused"` and
+  `pause_reason:{code:"bridge_rate_limited", retry_after_ms, ...}`. The target
+  stays due, with no failure, gap or `last_error`.
+- Discovery puts the task back first in line (see "Discovery").
+- `start_sync` stops with `status:"paused"` and `pause_reason`; refetch keeps its
+  row cursor. No channel or row is listed as failed.
+- `get_capabilities` reports a refused identity read as `identity_error`, as it
+  does a rejected credential.
+
 ### Gateway errors of `get_read_state`
 
 `get_read_state` maps every Gateway observation failure to its own code with
@@ -1116,6 +1137,15 @@ name a hold, the `required_action` and `required_action_on_record` state
 reasons, and holds that only an operator clears join it rather than a
 revision 13.
 
+**Revision 13 notes.** Revision 12 is deployed, so these changes make
+revision 13:
+
+- `traffic_policy.request_budget` is new in `get_capabilities` (see "Requests
+  the bridge's budget refuses").
+- `identity_error` may carry `bridge_rate_limited`, as it carries
+  `credential_rejected`.
+- Paused jobs may carry `pause_reason`.
+
 ### Traffic policy switches
 
 Two daemon environment variables limit the Discord traffic the daemon starts by
@@ -1156,8 +1186,8 @@ Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
 - `get_message_events` is on demand only; no other tool or job reads message
   events.
 - `get_capabilities` reports
-  `traffic_policy: {"thread_discovery", "inventory_refresh_interval_seconds"}`
-  at the top level, and `methods.start_account_sync.defaults` and `.ceilings`
+  `traffic_policy: {"thread_discovery", "inventory_refresh_interval_seconds", "request_budget"}`
+  at the top level (`request_budget` since revision 13), and `methods.start_account_sync.defaults` and `.ceilings`
   (since tool contract revision 11).
 
 Request counts before and after are in [traffic-policy.md](traffic-policy.md).

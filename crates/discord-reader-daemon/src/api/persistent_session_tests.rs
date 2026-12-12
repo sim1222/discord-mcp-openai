@@ -709,7 +709,7 @@ async fn capabilities_and_ping_describe_the_persistent_session() {
     assert_eq!(ping["gateway_session"]["state"], "ready");
     assert_eq!(ping["gateway_session"]["live"], true);
     let value = h.api.get_capabilities().await.unwrap();
-    assert_eq!(value["tool_contract_revision"], 12);
+    assert_eq!(value["tool_contract_revision"], 13);
     assert_eq!(value["gateway_observation"], "persistent");
     assert_eq!(value["gateway_session"]["mode"], "persistent");
     assert_eq!(value["events"]["mode"], "persistent_session");
