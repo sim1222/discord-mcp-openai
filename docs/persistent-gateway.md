@@ -13,8 +13,10 @@ READY, 61 ms after it turned `ready`. Since then the persistent session heartbea
 profile (§3.4); every frame sent and every op received except a dispatch is
 logged at `info` (§8.2); and the store lets a waiting bounded caller take the
 writer between another caller's back-to-back writes (§3.6). The cause of the
-4003 is not established. **Before `persistent` is enabled again, the open
-decision of §15.4 needs an answer.**
+4003 is not established. **Decided 2026-12-13 (§15.4):** an IDENTIFY counts
+as ready only at the first heartbeat ACK after READY on its connection
+(§3.6), and a 4003 or an op 9 `d:false` within the first minute after READY
+stops the session for the life of the process (`closed_after_ready`, §3.7).
 
 Base: branch `sim1222/persistent-client-like-gateway`, fast-forwarded from
 `de9e7fe` to `1e6cbeb` (gateway-off switch, P3 request shapes, P1+P2 traffic
@@ -258,6 +260,7 @@ day, none counted). The IDENTIFY cap (§3.6) still bounds the IDENTIFYs.
 | Zombie (no op 11) | close 4000, RESUME | transport backoff | no |
 | op 7 RECONNECT | close 4000, RESUME | transport backoff (1 s on the first) | no |
 | op 9 `d:true` | close 4000, RESUME | at least 1–5 s jitter [S] | no |
+| **Close 4003 or op 9 `d:false` within 60 s of the last READY** | close (echo, or 4000 after op 9); stop (`closed_after_ready`, §3.7) | — | its IDENTIFY stays counted; without READY unless an ACK came first |
 | Close 1000, 1001, 4000–4003, 4005, 4008, other unlisted codes | RESUME | transport backoff (4008: at least 60 s) | no |
 | A text frame that is not JSON | close 4000, RESUME | transport backoff | no |
 | No HELLO, an invalid HELLO, or an interval outside 1–600 s | close 4000; then as a transport error | transport backoff | no (the admission is released) |
@@ -284,14 +287,14 @@ day, none counted). The IDENTIFY cap (§3.6) still bounds the IDENTIFYs.
   (`?v=9&encoding=json` or `?encoding=json&v=9`) is appended once. Otherwise
   the session resumes through the default Gateway URL.
 - **IDENTIFY** always connects to the profile's default Gateway URL.
-- **4003 right after READY (§15).** Treated like the other 4000–4003 closes:
-  RESUME after the transport backoff. The web client also reconnects on
-  every close except 4004 [L]. An op 9 `d:false` in answer to that RESUME
-  leads to an IDENTIFY after the spacing. Every such IDENTIFY reaches READY,
-  so the rule on IDENTIFYs without READY (§3.6) never fires. A Gateway that
-  ends each session right after READY therefore gets all 6 IDENTIFYs of a
-  rolling 24 h, within about 2.7–4 h. Whether to bound that harder is the
-  open decision of §15.4.
+- **Discord ending a session right after READY (§15, decided §15.4).** A
+  close 4003, or an op 9 `d:false` (on the READY's connection or in answer
+  to a RESUME), less than 60 s after the last READY stops the session
+  (§3.7). The web client would RESUME or IDENTIFY instead [L], a named
+  deviation (§12). Later than that, a 4003 is resumed like the other
+  4000–4003 closes, and an op 9 `d:false` leads to an IDENTIFY after the
+  spacing. The 60 s are measured when the connection has ended, which is at
+  most the 1 s close handshake after the frame.
 
 **Transport backoff:** full jitter over `min(1 s × 2^(n−1), 5 min)`, with a
 floor of 1 s. `n` counts consecutive connection failures. It resets once a
@@ -358,14 +361,23 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   release gets 1 s; past that it keeps running and lands later (logged as
   "still running"), and only a store error leaves the IDENTIFY counted
   (logged as "still logged").
-- **READY marks the entry.** A READY that parses marks its IDENTIFY `ready`;
-  a session that stays ready for 10 minutes marks it `stable`.
+- **The first ACK after READY marks the entry (decided 2026-12-13,
+  §15.4).** A READY that parses does not mark its IDENTIFY yet. The first
+  heartbeat ACK (op 11) that arrives after it **on the same connection**
+  marks it `ready`. An ACK before READY does not count, nor does one on a
+  later, resumed connection. A session that Discord ends after READY but
+  before that ACK (the first beat goes out up to one interval after HELLO)
+  therefore counts as an IDENTIFY without READY. The one exception is a READY
+  that carries a required action: it is marked at READY, since the client
+  ends that session itself (§3.7). A session that stays ready for 10 minutes
+  marks its IDENTIFY `stable`.
 - **IDENTIFYs without READY (F5): two, then wait for the window.** When the
   two newest IDENTIFYs in the window both lack READY, the session is `capped`
   (`identify_without_ready`) until the older of the two leaves the window. A
-  token or a payload that fails between IDENTIFY and READY (a close, a
-  timeout, an oversized or unparsable READY) therefore spends about two
-  IDENTIFYs per rolling 24 hours, never the whole cap, also across restarts.
+  token or a payload that fails between IDENTIFY and the first ACK after
+  READY (a close, a timeout, an oversized or unparsable READY, a session
+  ended right after READY) therefore spends about two IDENTIFYs per rolling
+  24 hours, never the whole cap, also across restarts.
   Chosen over an escalating backoff because a restart could reset an
   in-memory backoff, while the ledger survives it. An operator who knows the
   cause can leave early with `gateway-holds clear --hold
@@ -483,6 +495,16 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   above; `null` sets `required_action_present` to `false` and records
   nothing. An update without the key is malformed: counted in
   `malformed_events`, and the flag is unchanged.
+- **Discord ends the session within a minute of READY (decided
+  2026-12-13, §15.4).** A close 4003, or an op 9 `d:false`, less than 60 s
+  after the last READY stops the session in `stopped_fatal`
+  (`closed_after_ready`), logged at `warn` and then at `error`. The session
+  does not RESUME or IDENTIFY again in this process. Nothing is recorded in
+  `gateway_holds`: a restart is the retry. Its IDENTIFY is bounded by the
+  rule on IDENTIFYs without READY (§3.6), because the stopped session's
+  IDENTIFY counts as one unless an ACK came before the close. This is the
+  2026-12-12 incident (§15): with it, that day ends after one IDENTIFY and no
+  reconnect.
 - **4010–4014** stop in `stopped_fatal` (`close_<code>`) without latching.
 - **4015** stops without latching too, visible in the status; a restart is the
   retry (Q3). Hourly retries refused for "too many sessions" would look
@@ -937,8 +959,8 @@ only:
   `identify_spacing`, `identify_cap_reached`, `identify_without_ready`,
   `identify_log_unavailable`, `credential_rejected_on_record`,
   `required_action_on_record`, `session_lock_held`, `credential_rejected`,
-  `required_action`, `ready_unparsable`, `close_<code>`, `internal_error`,
-  and the transport reasons.
+  `required_action`, `ready_unparsable`, `closed_after_ready`,
+  `close_<code>`, `internal_error`, and the transport reasons.
 - The `events` keys are a fixed set of 27 dispatch names plus `other`; `t`
   never becomes a key. A key appears once its event arrived.
 - `as_of` is the last frame received while ready; `last_live_at` is the same
@@ -1021,8 +1043,7 @@ space again.
    `tool_contract_revision` is 12, `gateway_observation` is `disabled` and
    `gateway_session.state` is `null`. Stage 1 runs **at least 7 days with the
    token alive** before stage 2.
-2. **Stage 2,** only with the user's explicit go-ahead, and once the
-   decision of §15.4 is made: set `persistent` and
+2. **Stage 2,** only with the user's explicit go-ahead: set `persistent` and
    recreate the service. Check, in order:
    - the startup log has `gateway_observation="persistent"`;
    - within a minute `ping.gateway_session.state` is `ready`, `live` is true,
@@ -1037,7 +1058,8 @@ space again.
 3. **Stop criteria:** `gateway_session.last_close.code == 4004`, a close
    4003 or an op 9 `resumable=false` within the first hour (§15),
    `gateway_session.state == "stopped_fatal"` with `state_reason`
-   `credential_rejected`, `required_action` or `ready_unparsable`,
+   `credential_rejected`, `required_action`, `ready_unparsable` or
+   `closed_after_ready` (§3.7),
    `state == "held"`, `credential.status:"rejected"`,
    `required_action_present:true`, or a hold on record
    (`credential_rejected_on_record` or `required_action_on_record`). Pause
@@ -1242,7 +1264,7 @@ Gateway through `Connector`, a paused tokio clock and fixed jitter.
 | # | Test | Req. |
 |---|---|---|
 | 1 | IDENTIFY once; after a 4000 close, RESUME to `resume_gateway_url` with `session_id` and last `seq` | 2 |
-| 2 | op 9 `d:false` re-IDENTIFIES after the spacing; the 7th within 24 h is not sent (`capped`), and it IDENTIFIES once a slot frees | 2 |
+| 2 | Sessions that reach their first ACK and are then closed 4009 re-IDENTIFY after the spacing; the 7th within 24 h is not sent (`capped`), and it IDENTIFIES once a slot frees | 2 |
 | 3 | A persisted full log caps at startup without connecting; an unreadable or unwritable log never IDENTIFIES | 2 |
 | 4 | Zombie: closed with 4000 and RESUMEd | 2 |
 | 5 | 4004 latches and stops; nothing reconnects | 2 |
@@ -1338,8 +1360,11 @@ and store):
 | 84 | Holds unreadable at startup, or a hold counted in memory whose write failed, hold the persistent admission too; a restart that reads the store admits | A N4 |
 | 85 | Every frame sent (op 1, 2, 6, 40) and every client close is logged at `info` by opcode and kind, never with the token or a session id; a close after Discord's is logged as its echo, not as the code asked for | §15 |
 | 86 | Every op received except a dispatch is logged at `info`: HELLO with its interval, op 11, op 1, op 7, op 9 with `resumable`, and a first frame that is not a valid HELLO by its op; no op 0, no token | §15 |
-| 87 | A 4003 right after READY: the client echoes the close and RESUMEs to the resume URL with the session id and seq; an op 9 `d:false` then backs off for the spacing and IDENTIFIES to the default URL 37.5 s after the first; the log reads Discord's 4003, the echo, then the client's 4000 | §15 (Q3) |
+| 87 | A 4003 past the first minute after READY: the client echoes the close and RESUMEs to the resume URL with the session id and seq; an op 9 `d:false` then leads to an IDENTIFY to the default URL; the first IDENTIFY counts as ready; the log reads Discord's 4003, the echo, then the client's 4000 | §15 (Q3) |
 | 88 | A bounded caller waiting for the writer gets it between back-to-back holds of a bounded or an unbounded caller; the ledger admits an IDENTIFY while another caller takes the writer again every 5 ms | §15 (Q4) |
+| 89 | Replay of 17:38: READY, close 4003 162 ms later, a scripted RESUME and op 9 `d:false`. The session stops (`closed_after_ready`) at the 4003 with exactly one IDENTIFY, not marked ready, and no reconnect for 48 h | §15.4 |
+| 90 | op 9 `d:false` within the first minute after READY stops the session, on the READY's connection and in answer to a RESUME | §15.4 |
+| 91 | An IDENTIFY is marked ready at the first ACK after READY, not at READY nor at an ACK before it; two sessions closed (4009) after READY but before their first ACK cap the session (`identify_without_ready`) for 24 h | §15.4 |
 
 ### 11.1 Where the tests are
 
@@ -1359,7 +1384,7 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | # | Tests |
 |---|---|
 | 1 | gw `identifies_once_away_then_resumes_and_publishes_the_state` |
-| 2 | gw `invalid_sessions_reidentify_spaced_from_the_log_until_the_cap` |
+| 2 | gw `ready_sessions_reidentify_spaced_from_the_log_until_the_cap` |
 | 3 | gw `a_persisted_full_log_caps_at_startup_without_connecting`, `an_unavailable_ledger_never_connects_and_backs_off` |
 | 4 | gw `heartbeats_start_jittered_answer_op1_at_once_and_a_zombie_is_resumed` |
 | 5 | gw `close_4004_latches_the_credential_and_stops` |
@@ -1444,8 +1469,11 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 84 | ledger `the_holds_this_process_counts_hold_the_admission_too` |
 | 85 | proto `sends_and_client_closes_are_logged_by_op_and_kind_only`, `kinds_have_log_names_without_payloads`, `closing_after_the_peer_closed_is_logged_as_its_echo`; gw `logs_carry_neither_the_token_nor_message_content` |
 | 86 | gw `every_frame_sent_and_every_op_received_is_logged_at_info`, `a_first_frame_that_is_not_a_valid_hello_is_logged_by_its_op` |
-| 87 | gw `a_4003_right_after_ready_resumes_and_an_invalid_session_reidentifies_after_the_spacing` |
+| 87 | gw `a_4003_past_the_first_minute_resumes_and_an_invalid_session_reidentifies` |
 | 88 | access `a_waiting_caller_gets_the_writer_between_back_to_back_holds`; ledger `an_admission_gets_the_writer_between_back_to_back_writes` |
+| 89 | gw `the_17_38_incident_ends_with_one_identify_and_no_reconnect` |
+| 90 | gw `an_invalid_session_within_a_minute_of_ready_stops_the_session` |
+| 91 | gw `an_identify_counts_as_ready_only_after_its_first_ack`, `sessions_ended_after_ready_before_their_first_ack_cap_after_two` |
 
 Also from the code review: gw `a_latch_while_capped_stops_within_a_minute`
 (N8), `the_spacing_jitter_is_drawn_once_per_identify` (N5),
@@ -1468,6 +1496,7 @@ Also: store `v7_upgrade_adds_gateway_tables_keeps_discovery_blocks_and_backs_up`
 | Heartbeat (`browser`, persistent) | op 40, `active`/`reasons` from focus [L]; never op 1 [L] | op 1 (since 2026-12-13) | Rules out op 40 without `qos_token` and op 41 as the cause of the 4003 (§15). About 2,100 op 1 a day under a browser identity is a **new, constant** signal that no web client sends |
 | Heartbeat (`browser`, one-shot) | As above | op 40, `active:false`, `reasons:[]` | An unfocused tab [L]. `seq` is `null` before the first dispatch, where the web client sends 0 [L] (residual) |
 | RESUME vs IDENTIFY | IDENTIFY when the last ACK is older than 3 min [L] | The same rule | Adopted (Q2); deviates from the task's literal rule, for bounded resumes |
+| 4003 or op 9 `d:false` within 60 s of READY | Reconnects on every close but 4004; op 9 `d:false` IDENTIFIES [L] | Stops for the life of the process (`closed_after_ready`) | Fail closed after the 2026-12-12 incident (§15.4) |
 | Presence | User's status; `idle`, `since>0`, `afk:true` when AFK [L] | `idle`, `since` = IDENTIFY time, `afk:true` from IDENTIFY on | "Always away"; user to confirm (S18b); deviates from the task's `unknown` |
 | op 37 | For the guild on screen [L] | Never | Nothing is on screen |
 | Shutdown close | Tab close: 1001 or none [I] | 1000 | Ends the session cleanly; the next start IDENTIFIES like a reload |
@@ -1503,8 +1532,15 @@ Implementation residuals (not web-client deviations):
 - The cause of the 4003 of 2026-12-12 is not established (§15). op 1 rules
   out one suspect; the other, an invalidation on Discord's side, is
   unaffected by it.
-- A Gateway that ends each session right after READY spends the whole daily
-  cap of IDENTIFYs (§3.5). This needs a decision (§15.4).
+- An IDENTIFY whose READY connection ends before its first ACK stays
+  without READY, even when a RESUME carries the session on afterwards
+  (§3.6). This errs on the side of fewer IDENTIFYs: two such in a window cap
+  the session until the older leaves it.
+- A session that Discord ends within a minute of READY, but after its first
+  ACK, stops (`closed_after_ready`) with its IDENTIFY counted as ready. Each
+  restart may then IDENTIFY once more, bounded by the spacing and the cap.
+- The 60 s of `closed_after_ready` are measured when the connection has
+  ended, up to 1 s (the close handshake) after Discord's frame.
 
 - The cached DM list snapshot shows an unknown recipient's id as its name
   (§6.3).
@@ -1748,8 +1784,9 @@ and RESUMEs to `resume_gateway_url` with the session id and seq. The op 9
 `d:false` closes with 4000 and backs off for the IDENTIFY spacing
 (`identify_spacing`). The next IDENTIFY goes to the default URL 30–45 s after
 the first. It does not loop: every IDENTIFY goes through the ledger's
-spacing and cap. **But see §15.4:** each of those IDENTIFYs reached READY,
-so the rule on IDENTIFYs without READY never fires.
+spacing and cap. But each of those IDENTIFYs reached READY, so the rule on
+IDENTIFYs without READY never fired. §15.4 changes both: since 2026-12-13
+the session stops at the 4003.
 
 **The `CACHE_BUSY` was real (Q4).** The starvation below is proven by
 test 88; that it is what happened at 52.849 is inferred from the timing [I].
@@ -1766,14 +1803,13 @@ re-IDENTIFY, and the ready, stable and release writes, could be hit. The
 fix (§3.6) hands the writer to a waiting caller (test 88). Test 88 was red
 without the fix, in the store test and in the ledger test.
 
-### 15.4 Open decision before `persistent` is enabled again
+### 15.4 Decision: a session ended right after READY
 
-**A Gateway that ends every session right after READY spends the whole cap.**
-Each IDENTIFY reaches READY, so it counts as ready. The 2-without-READY rule
-(§3.6) never fires, and the session sends all 6 IDENTIFYs of a rolling 24 h
-within about 2.7–4 h. It does so again the next day. Test 2
-(`invalid_sessions_reidentify_spaced_from_the_log_until_the_cap`) pins this
-behaviour today. Options:
+**The problem.** Until 2026-12-13 a Gateway that ended every session right
+after READY spent the whole cap. Each IDENTIFY reached READY, so it counted
+as ready. The 2-without-READY rule (§3.6) never fired, and the session sent
+all 6 IDENTIFYs of a rolling 24 h within about 2.7–4 h, and again the next
+day. Test 2 pinned that behaviour. The options were:
 
 - **(a) Recommended:** mark an IDENTIFY `ready` only once its session has
   had a heartbeat ACK after READY (or has stayed ready for a short
@@ -1785,6 +1821,16 @@ behaviour today. Options:
   has to act.
 - (c) Keep the current rule: at most 6 IDENTIFYs a day.
 
-None is implemented. They change the IDENTIFY policy, which this fix was not
-asked to change. The stop criteria (§9) now name a 4003 or an op 9
+**Decided 2026-12-13: (a) and (b) together.**
+
+- (a) An IDENTIFY is marked ready at the first heartbeat ACK after READY on
+  its connection (§3.6). A session ended before that ACK counts as an
+  IDENTIFY without READY, so two in a row cap the session for 24 h, across
+  restarts.
+- (b) A close 4003, or an op 9 `d:false`, less than 60 s after the last
+  READY stops the session in `stopped_fatal` (`closed_after_ready`, §3.7).
+  It does not IDENTIFY again in this process.
+
+The 17:38 sequence now ends with one IDENTIFY and no reconnect (test 89).
+The stop criteria (§9) name `closed_after_ready`, and also a 4003 or an op 9
 `resumable=false` within the first hour.
