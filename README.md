@@ -350,6 +350,8 @@ Web クライアントを開いたまま離席した状態 (IDENTIFY の presenc
 - キャッシュへの書き込みが 3 回続けて失敗すると、書き込みが成功するまで live でない扱いになります (`gateway_session.store.stalled`)。
 - `ping` と `get_capabilities` の `gateway_session` で状態を確認できます (`state`、`state_reason`、`live`、`identifies_last_24h`、`required_action_present`、`store.write_errors` など)。
 - 1 日の REST 要求は定期実行の既定で約 620 から約 480 に減ります ([docs/traffic-policy.md](docs/traffic-policy.md))。
+- heartbeat はどちらのプロファイルでも op 1 です (2026-12-13 から)。`browser` プロファイルの常駐セッションは以前、Web クライアントと同じ op 40 を送っていました。2026-12-12 に、そのセッションが READY の 162 ms 後に close 4003 で切られています。原因は op 40 とは確定しておらず、op 1 は疑いを 1 つ消すための変更です ([docs/persistent-gateway.md](docs/persistent-gateway.md) §15)。`on_demand` の短いセッションは引き続き op 40 を送ります。
+- READY の直後に毎回セッションを切られる場合は、READY が届いているので次の「READY なし 2 回」の規則が効きません。そのため、24 時間で 6 回の IDENTIFY をすべて使います。再び `persistent` にする前に、この扱いを決めてください (同 §15.4)。
 - IDENTIFY は 24 時間で最大 6 回です。再起動のたびに 1 回 IDENTIFY するので、計画的な再起動も 24 時間で 6 回までにしてください。上限に達するとセッションは `capped` で待ち、REST の経路で動き続けます。
 - IDENTIFY したのに READY が届かないこと (切断、タイムアウト、読めない READY) が 2 回続くと、古い方が 24 時間の窓から出るまで IDENTIFY しません (`capped`、`state_reason:"identify_without_ready"`)。再起動してもこの記録は残ります。原因が分かっていて早く抜けたいときは、daemon を止めて `gateway-holds clear --hold identify_without_ready` を実行します (下記)。
 - Discord が close 4004 (credential 拒否) を返すとセッションは止まり、プロセスの credential も拒否扱いになります。拒否はデータベースに記録され、常駐セッションは再起動しても、token ファイルを替えても接続しません (`state:"held"`、`state_reason:"credential_rejected_on_record"`)。運用者が `gateway-holds clear --hold credential_rejected` で記録を消すまで、どのモードでも、どの token でも IDENTIFY は送られません (下記)。`on_demand` の `get_read_state(refresh=true)` も接続せず、`refresh_skipped.reason:"credential_rejected_on_record"` を付けて保存済みの観測から答えます。
@@ -395,7 +397,7 @@ sudo systemctl start discord-reader-daemon
 #### 段階導入と停止基準
 
 1. **段階 1:** `DISCORD_GATEWAY_OBSERVATION=disabled` のまま新しいバイナリを入れ、`tool_contract_revision` が 12、`gateway_observation` が `disabled`、`gateway_session.state` が `null` であることを確認します。token が生きたまま **7 日以上** 動かしてから段階 2 に進みます。
-2. **段階 2 (利用者の明示的な許可を得てから):** `persistent` にしてサービスを作り直し、順に確認します。
+2. **段階 2 (利用者の明示的な許可を得て、[docs/persistent-gateway.md](docs/persistent-gateway.md) §15.4 の判断を済ませてから):** `persistent` にしてサービスを作り直し、順に確認します。
    - 起動ログに `gateway_observation="persistent"` が出ている。
    - 1 分以内に `ping.gateway_session.state` が `ready`、`live` が true、`identifies_last_24h` が 1、`events.READY` が 1、`required_action_present` が false。
    - 1 時間後も `identifies_last_24h` が 1 のままで、`credential.status` が `ok`。
@@ -404,6 +406,7 @@ sudo systemctl start discord-reader-daemon
    - `list_dms` が `source:"gateway_session"` で答える。
 3. **停止基準:** 次のどれかが出たら `disabled` にして作り直し、新しい判断なしに (この token でも次の token でも) 再試行しないでください。4004 と操作要求の記録は token を替えても残り、どのモードでも、どの token でも IDENTIFY を止めます (`on_demand` の 1 回限りのセッションも止めます)。再試行を決めたら、サービスを止めて `gateway-holds clear --hold credential_rejected` (操作要求ならブラウザで操作を済ませてから `--hold required_action`) で消してから起動します。
    - `gateway_session.last_close.code` が 4004。
+   - 最初の 1 時間に close 4003 か、`gateway op received op=9 resumable=false` が出た (§15)。
    - `gateway_session.state` が `"stopped_fatal"` で、`state_reason` が `"credential_rejected"`、`"ready_unparsable"`、`"required_action"` のどれか。
    - `gateway_session.state` が `"held"`。
    - `credential.status` が `"rejected"`。
@@ -958,7 +961,7 @@ scoped sync の失敗 (`scoped sync failed`, `WARN`) も `code` / `http_status` 
 
 ログには route のテンプレート (rate limit の bucket key、ID なし)、ステータス、
 Discord の `code`、200 文字までの `message` だけを出します。本文全体、ID 入りのパス、
-ヘッダ、token、Gateway フレームは出しません。
+ヘッダ、token、Gateway フレームの中身は出しません。Gateway フレームについては op 番号と種類だけを出します。
 
 | メッセージ | レベル | 主なフィールド |
 |---|---|---|
@@ -969,6 +972,11 @@ Discord の `code`、200 文字までの `message` だけを出します。本�
 | `gateway closed the session` | `WARN` | `close_code` / `reason` (100 文字まで) |
 | `gateway invalidated the session` / `gateway requested a reconnect` / `gateway stopped acknowledging heartbeats` | `WARN` | — |
 | `gateway refused the websocket upgrade` | `WARN` | `http_status` |
+| `gateway op sent` | `INFO` | `op` / `kind` (`heartbeat`、`identify`、`resume`、`qos_heartbeat`)。daemon が送ったフレームごとに 1 行出します。常駐セッションと `on_demand` の短いセッションの両方が対象で、中身は出しません |
+| `gateway op could not be sent` | `WARN` | `op` / `kind` |
+| `gateway close sent` / `gateway close could not be sent` | `INFO` / `WARN` | `close_code` (daemon が送った close) |
+| `gateway close echoed` | `INFO` | — (Discord が先に close したときの応答です。WebSocket ライブラリは daemon のコードを使わず、Discord のコードをそのまま返します。直前の `gateway closed the session` に Discord のコードが出ます) |
+| `gateway op received` | `INFO` | `op`。常駐セッションが受け取った dispatch (op 0) 以外の op ごとに 1 行です (最初のフレームが正しい HELLO でないときも出します)。正しい HELLO では `heartbeat_interval_ms`、op 9 では `resumable` も出します。heartbeat の間隔が 41.25 秒なら、送受信を合わせて 1 日約 4,200 行です |
 | `gateway READY received` | `WARN` | `auth_token_present` / `auth_token_rejected` (`auth_token` が使える token でない) / `required_action_present` (真偽値のみ) |
 | `Discord issued a replacement token at Gateway READY ...` | `WARN` | — (新しい token に切り替えたとき 1 回) |
 | `Discord requires an action of the account; stopping the gateway session` | `WARN` | — (常駐セッションが操作要求で止まるとき) |

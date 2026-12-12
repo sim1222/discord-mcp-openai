@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,9 @@ const PROGRESS_STEPS: i32 = 1_000;
 const POLL_CEILING: Duration = Duration::from_millis(20);
 /// SQLite file-lock wait of an unbounded connection (rusqlite's default).
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a caller about to take the writer lets callers that already wait
+/// for it go first: longer than their poll, so one of them finds it free.
+const HANDOVER: Duration = Duration::from_millis(2 * POLL_CEILING.as_millis() as u64);
 
 /// Bound on the cache work of one caller.
 ///
@@ -79,6 +82,15 @@ impl AccessLimit {
         })
     }
 
+    /// How long to let earlier waiters take the writer first, within this limit.
+    fn handover(&self) -> Duration {
+        self.deadline.map_or(HANDOVER, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(HANDOVER)
+        })
+    }
+
     /// Time to sleep before re-checking a contended resource.
     fn poll_interval(&self) -> Duration {
         self.deadline.map_or(POLL_CEILING, |deadline| {
@@ -86,6 +98,33 @@ impl AccessLimit {
                 .saturating_duration_since(Instant::now())
                 .min(POLL_CEILING)
         })
+    }
+}
+
+/// The callers waiting for the writer of one database. A caller about to
+/// take the writer while others wait lets them go first, so a caller that
+/// takes it again and again (a bulk write of many short transactions) cannot
+/// starve a bounded waiter, which only polls for it.
+#[derive(Debug, Default)]
+pub(crate) struct WriterWaiters(AtomicUsize);
+
+impl WriterWaiters {
+    fn any(&self) -> bool {
+        self.0.load(Ordering::Acquire) > 0
+    }
+
+    fn enter(&self) -> Waiting<'_> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Waiting(self)
+    }
+}
+
+/// Counts one caller among the writer's waiters until dropped.
+struct Waiting<'a>(&'a WriterWaiters);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -182,12 +221,13 @@ impl<'a> ReadGuard<'a> {
     pub(crate) fn acquire(
         readers: &'a Readers,
         writer: &'a Mutex<Connection>,
+        waiters: &WriterWaiters,
         limit: &AccessLimit,
         wait: Wait,
     ) -> Result<Self, StoreError> {
         let wait_allowed = matches!(wait, Wait::UpToLimit);
         let lease = if readers.size == 0 {
-            let conn = lock_writer(writer, limit, wait_allowed)?;
+            let conn = lock_writer(writer, waiters, limit, wait_allowed)?;
             // Shared with writes: enforce the read-only contract the pool gets from its open flags.
             conn.pragma_update(None, "query_only", true)?;
             Lease::Writer(conn)
@@ -276,9 +316,10 @@ pub(crate) struct WriteGuard<'a> {
 impl<'a> WriteGuard<'a> {
     pub(crate) fn acquire(
         writer: &'a Mutex<Connection>,
+        waiters: &WriterWaiters,
         limit: &AccessLimit,
     ) -> Result<Self, StoreError> {
-        let conn = lock_writer(writer, limit, true)?;
+        let conn = lock_writer(writer, waiters, limit, true)?;
         let bounded = limit.is_bounded();
         let guard = Self { conn, bounded };
         if bounded {
@@ -323,15 +364,19 @@ impl Drop for WriteGuard<'_> {
 }
 
 /// Lock the writer, giving up with `CACHE_BUSY` once a bounded `limit` is
-/// exceeded; work whose limit expired while waiting never starts.
+/// exceeded; work whose limit expired while waiting never starts. A caller
+/// that may wait lets the callers already among `waiters` go first, and
+/// counts among them while it waits.
 fn lock_writer<'a>(
     writer: &'a Mutex<Connection>,
+    waiters: &WriterWaiters,
     limit: &AccessLimit,
     wait: bool,
 ) -> Result<MutexGuard<'a, Connection>, StoreError> {
-    if wait && !limit.is_bounded() {
-        return writer.lock().map_err(|_| poisoned());
+    if wait && waiters.any() {
+        std::thread::sleep(limit.handover());
     }
+    let mut waiting = None;
     loop {
         match writer.try_lock() {
             Ok(_) if limit.exceeded() => return Err(StoreError::DeadlineExceeded),
@@ -340,7 +385,14 @@ fn lock_writer<'a>(
             Err(TryLockError::WouldBlock) if !wait || limit.exceeded() => {
                 return Err(StoreError::Busy)
             }
-            Err(TryLockError::WouldBlock) => std::thread::sleep(limit.poll_interval()),
+            Err(TryLockError::WouldBlock) if !limit.is_bounded() => {
+                let _waiting = waiters.enter();
+                return writer.lock().map_err(|_| poisoned());
+            }
+            Err(TryLockError::WouldBlock) => {
+                waiting.get_or_insert_with(|| waiters.enter());
+                std::thread::sleep(limit.poll_interval());
+            }
         }
     }
 }
@@ -615,6 +667,43 @@ mod tests {
             .execute("INSERT INTO guilds(id,name) VALUES('1','unbounded')", [])
             .unwrap();
         assert_eq!(store.guilds().unwrap().len(), 1);
+    }
+
+    /// A caller of one thread that takes the writer again as soon as it
+    /// released it, through a bounded handle or not, must not starve a
+    /// bounded caller that waits for it (the ledger during a READY flush).
+    #[test]
+    fn a_waiting_caller_gets_the_writer_between_back_to_back_holds() {
+        for bounded_holder in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let stop = AtomicBool::new(false);
+            let got = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let holder = if bounded_holder {
+                        store.bounded(within(Duration::from_secs(60)))
+                    } else {
+                        store.bounded(AccessLimit::default())
+                    };
+                    while !stop.load(Ordering::Relaxed) {
+                        let writer = holder.writer().unwrap();
+                        std::thread::sleep(Duration::from_millis(5));
+                        drop(writer);
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(20));
+                let got = store
+                    .bounded(within(Duration::from_millis(500)))
+                    .writer()
+                    .map(drop);
+                stop.store(true, Ordering::Relaxed);
+                got
+            });
+            assert!(
+                got.is_ok(),
+                "bounded holder {bounded_holder}: {:?}",
+                got.err().map(|error| error.code())
+            );
+        }
     }
 
     #[test]

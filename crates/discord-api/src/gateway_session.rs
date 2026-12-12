@@ -575,6 +575,10 @@ const IDENTIFY_SPACING_SECS: [u64; 6] = [0, 30, 120, 480, 1920, 7200];
 pub(crate) const MAX_IDENTIFIES_WITHOUT_READY: usize = 2;
 /// A client close that keeps the Gateway session resumable.
 const RESUMABLE_CLOSE: u16 = 4000;
+/// The persistent session heartbeats with op 1 under every profile. The
+/// browser profile's op 40 is kept to its short observation until what
+/// Discord requires around op 40 is known (persistent-gateway.md §3.4).
+const HEARTBEAT_DIALECT: HeartbeatDialect = HeartbeatDialect::Plain;
 const NORMAL_CLOSE: u16 = 1000;
 
 /// Wait before reconnect `failures` (1-based) of a row: full jitter over
@@ -658,7 +662,7 @@ pub(crate) fn spawn<C: Connector>(
     config: SessionConfig,
     seams: Seams<C>,
 ) -> SessionHandle {
-    let dialect = HeartbeatDialect::of(&profile);
+    let dialect = HEARTBEAT_DIALECT;
     let opcode = match dialect {
         HeartbeatDialect::Plain => 1,
         HeartbeatDialect::Qos => 40,
@@ -1215,15 +1219,24 @@ impl<C: Connector> Runner<C> {
             }
             _ => None,
         };
-        let Some(interval) = hello
+        let interval = hello
+            .as_ref()
             .filter(|hello| hello["op"] == 10)
             .and_then(|hello| hello["d"]["heartbeat_interval"].as_u64())
-            .filter(|interval| HELLO_INTERVALS.contains(interval))
-        else {
+            .filter(|interval| HELLO_INTERVALS.contains(interval));
+        let Some(interval) = interval else {
+            if let Some(frame) = &hello {
+                log_received(frame);
+            }
             warn!("gateway HELLO missing or invalid; reconnecting");
             close(socket, RESUMABLE_CLOSE).await;
             return Ending::Transport;
         };
+        info!(
+            op = 10,
+            heartbeat_interval_ms = interval,
+            "gateway op received"
+        );
         self.shared
             .update(|status| status.heartbeat.interval_ms = Some(interval));
         let interval = Duration::from_millis(interval);
@@ -1306,6 +1319,7 @@ impl<C: Connector> Runner<C> {
             if let Some(seq) = payload["s"].as_u64() {
                 self.seq = Some(seq);
             }
+            log_received(&payload);
             match payload["op"].as_u64() {
                 Some(0) => {
                     if let Some(ending) = self.dispatch(&payload, connection, identified_at) {
@@ -1393,7 +1407,6 @@ impl<C: Connector> Runner<C> {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        close(socket, NORMAL_CLOSE).await;
         let (code, reason) = match frame {
             Some(frame) => (
                 Some(u16::from(frame.code)),
@@ -1402,6 +1415,7 @@ impl<C: Connector> Runner<C> {
             None => (None, String::new()),
         };
         warn!(close_code = code, reason = %reason, "gateway closed the session");
+        close(socket, NORMAL_CLOSE).await;
         let at = self.clock.now();
         self.shared
             .update(|status| status.last_close = Some(CloseRecord { code, reason, at }));
@@ -1666,6 +1680,21 @@ impl<C: Connector> Runner<C> {
         if previous != state {
             info!(state = ?state, reason, "gateway session state");
         }
+    }
+}
+
+/// Log a frame received from Discord by its opcode, unless it is a
+/// dispatch: never its payload, only whether an op 9 is resumable.
+fn log_received(payload: &Value) {
+    match payload["op"].as_u64() {
+        Some(0) => {}
+        Some(9) => info!(
+            op = 9,
+            resumable = payload["d"] == true,
+            "gateway op received"
+        ),
+        Some(op) => info!(op, "gateway op received"),
+        None => info!("gateway frame without an op received"),
     }
 }
 
@@ -2181,7 +2210,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_browser_profile_identifies_away_and_heartbeats_with_op_40() {
+    async fn the_browser_profile_identifies_away_and_heartbeats_with_op_1() {
         let profile = crate::gateway_protocol::tests::browser_profile();
         let mut h = start_with(Arc::default(), profile, clock());
         let (_, mut server) = h.accept().await;
@@ -2194,11 +2223,14 @@ mod tests {
         let Seen::Op(beat) = next(&mut server).await else {
             panic!()
         };
-        assert_eq!(
-            beat,
-            json!({"op":40,"d":{"seq":1,"qos":{"active":false,"ver":32,"reasons":[]}}})
-        );
-        assert_eq!(h.monitor.status().heartbeat.opcode, 40);
+        assert_eq!(beat, json!({"op":1,"d":1}));
+        send(&mut server, json!({"op":11})).await;
+        send(&mut server, json!({"op":1})).await;
+        let Seen::Op(answer) = next(&mut server).await else {
+            panic!()
+        };
+        assert_eq!(answer, json!({"op":1,"d":1}));
+        assert_eq!(h.monitor.status().heartbeat.opcode, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2369,31 +2401,12 @@ mod tests {
         assert!(!status.live(h.clock.now()));
     }
 
-    /// Collects formatted trace output.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn logs_carry_neither_the_token_nor_message_content() {
         const BODY: &str = "FAKE-BODY-must-not-be-logged";
         const NAME: &str = "FAKE-CHANNEL-NAME-must-not-be-logged";
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _default = tracing::subscriber::set_default(subscriber);
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::TRACE);
         let mut h = start();
         let (_, mut server) = h.accept().await;
         hello(&mut server, 41_250).await;
@@ -2425,10 +2438,141 @@ mod tests {
         test_gateway::close(&mut server, 4004).await;
         settle().await;
         assert_eq!(h.monitor.status().malformed_events, 1);
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        assert!(!logs.is_empty(), "the capture works");
+        let logs = captured.text();
+        for sent in [
+            "gateway op sent op=2 kind=\"identify\"",
+            "gateway op sent op=6 kind=\"resume\"",
+        ] {
+            assert!(captured.has_line_ending(sent), "{sent} missing: {logs}");
+        }
         for secret in [TOKEN, BODY, NAME] {
             assert!(!logs.contains(secret), "{secret} leaked: {logs}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_frame_sent_and_every_op_received_is_logged_at_info() {
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 1_000).await["op"], 2);
+        ready(&mut server, "s1", json!({})).await;
+        assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+        send(&mut server, json!({"op":11})).await;
+        send(&mut server, json!({"op":1})).await;
+        assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+        send(&mut server, json!({"op":7,"d":null})).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 1_000).await["op"], 6);
+        send(&mut server, json!({"op":9,"d":false})).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        settle().await;
+        let logs = captured.text();
+        for line in [
+            "gateway op received op=10 heartbeat_interval_ms=1000",
+            "gateway op sent op=2 kind=\"identify\"",
+            "gateway op sent op=1 kind=\"heartbeat\"",
+            "gateway op received op=11",
+            "gateway op received op=1",
+            "gateway op received op=7",
+            "gateway close sent close_code=4000",
+            "gateway op sent op=6 kind=\"resume\"",
+            "gateway op received op=9 resumable=false",
+        ] {
+            assert!(captured.has_line_ending(line), "{line} missing: {logs}");
+        }
+        assert!(
+            !logs.contains("op=0"),
+            "dispatches are not logged as ops: {logs}"
+        );
+        assert!(!logs.contains(TOKEN), "token leaked: {logs}");
+    }
+
+    /// The 2026-12-12 production sequence: READY, close 4003 at once, a
+    /// RESUME answered by op 9 `d:false`. The session resumes, then
+    /// IDENTIFIES only after the spacing, and that IDENTIFY is admitted by
+    /// the ledger. Nothing but the opening frame and heartbeats is sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_4003_right_after_ready_resumes_and_an_invalid_session_reidentifies_after_the_spacing(
+    ) {
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let mut h = start();
+        let (url, mut server) = h.accept().await;
+        assert_eq!(url, ClientProfile::Reader.gateway_url());
+        assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+        ready(&mut server, "s1", json!({})).await;
+        test_gateway::close(&mut server, 4003).await;
+        // The close handshake echoes the code; nothing else is sent.
+        assert_eq!(next(&mut server).await, Seen::Close(Some(4003)));
+        assert_eq!(next(&mut server).await, Seen::End);
+        assert_eq!(
+            h.monitor.status().last_close.map(|close| close.code),
+            Some(Some(4003))
+        );
+        let (url, mut server) = h.accept().await;
+        assert!(url.starts_with(RESUME_URL), "{url}");
+        assert_eq!(
+            hello(&mut server, 41_250).await,
+            json!({"op":6,"d":{"token":TOKEN,"session_id":"s1","seq":1}})
+        );
+        send(&mut server, json!({"op":9,"d":false})).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.state(), SessionState::BackingOff);
+        assert_eq!(
+            h.monitor.status().state_reason.as_deref(),
+            Some("identify_spacing")
+        );
+        let (url, mut server) = h.accept().await;
+        assert_eq!(url, ClientProfile::Reader.gateway_url());
+        assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+        let times = h.log.times();
+        assert_eq!(times.len(), 2);
+        // 30 s × (1 + jitter 0.5 / 2) after the first IDENTIFY.
+        assert_eq!((times[1] - times[0]).num_milliseconds(), 37_500);
+        // The log tells the echo of Discord's 4003 from a close of our own.
+        let logs = captured.text();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("gateway close") || line.contains("gateway closed"))
+            .map(|line| line.split_once(": ").map_or(line, |(_, message)| message))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "gateway closed the session close_code=4003 reason=",
+                "gateway close echoed",
+                "gateway close sent close_code=4000",
+            ],
+            "{logs}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_frame_that_is_not_a_valid_hello_is_logged_by_its_op() {
+        for (first, line) in [
+            (json!({"op":11}), "gateway op received op=11"),
+            (
+                json!({"op":9,"d":false}),
+                "gateway op received op=9 resumable=false",
+            ),
+            (
+                json!({"op":10,"d":{"heartbeat_interval":0}}),
+                "gateway op received op=10",
+            ),
+        ] {
+            let captured = crate::test_log::Captured::default();
+            let _default = captured.install(tracing::Level::INFO);
+            let mut h = start();
+            let (_, mut server) = h.accept().await;
+            send(&mut server, first.clone()).await;
+            assert_eq!(next(&mut server).await, Seen::Close(Some(4000)), "{first}");
+            settle().await;
+            let logs = captured.text();
+            assert!(captured.has_line_ending(line), "{first}: {logs}");
         }
     }
 
@@ -2787,7 +2931,10 @@ mod tests {
             ClientProfile::Reader,
             crate::gateway_protocol::tests::browser_profile(),
         ] {
-            let allowed = crate::gateway_protocol::tests::allowed_opcodes(&profile);
+            // The persistent session heartbeats with op 1 under every profile.
+            let allowed = [1, 2, 6];
+            let profiles = crate::gateway_protocol::tests::allowed_opcodes(&profile);
+            assert!(allowed.iter().all(|op| profiles.contains(op)));
             let mut h = start_with(Arc::default(), profile, clock());
             let mut ops = Vec::new();
             // IDENTIFY, beats, op 1, a zombie, RESUME, op 9 false, re-IDENTIFY.

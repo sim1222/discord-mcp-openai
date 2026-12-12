@@ -7,6 +7,15 @@ section says so (§5.4 mention bound, §6.3 DM snapshot, §6.4 identity, §10
 ports). §14 maps every review item, of the plan review and of the code
 review, to where it is folded in, or why it is deferred.
 
+**Amended 2026-12-13 after the stage 2 attempt of 2026-12-12 (§15).** The
+`browser` profile's persistent session was closed with 4003 162 ms after
+READY, 61 ms after it turned `ready`. Since then the persistent session heartbeats with op 1 under every
+profile (§3.4); every frame sent and every op received except a dispatch is
+logged at `info` (§8.2); and the store lets a waiting bounded caller take the
+writer between another caller's back-to-back writes (§3.6). The cause of the
+4003 is not established. **Before `persistent` is enabled again, the open
+decision of §15.4 needs an answer.**
+
 Base: branch `sim1222/persistent-client-like-gateway`, fast-forwarded from
 `de9e7fe` to `1e6cbeb` (gateway-off switch, P3 request shapes, P1+P2 traffic
 policy).
@@ -196,20 +205,31 @@ decided from evidence (§6.1, B2).
 
 ### 3.4 Heartbeat
 
-- **Dialect by profile (S18a).**
-  - `browser`: op 40 QoS heartbeat, as the web client sends it [L]:
+- **Dialect: op 1 under every profile (amended 2026-12-13, §15).** The
+  persistent session sends `{"op":1,"d":<seq>}` with the last sequence, also
+  under the `browser` profile, which sent op 40 here until 2026-12-12. Its
+  first persistent session was closed with 4003 162 ms after READY (§15).
+  Public sources name no prerequisite for op 40 (§15.2). However, the web
+  client pairs it with an IDENTIFY `qos_token` and op 41, and this client
+  sends neither. No public client is shown keeping that combination alive.
+  op 1 is documented as accepted from every client [S], so it removes that
+  variable. **It is not a proven fix.** It is a named deviation (§12).
+  - The `on_demand` one-shot of the `browser` profile keeps op 40 [L]:
     `{"op":40,"d":{"seq":<seq>,"qos":{"active":false,"ver":32,"reasons":[]}}}`.
-    The shape and `ver:32` are [L]; `active:false` and empty `reasons` for an
-    unfocused, backgrounded tab are [I].
-  - `reader`: op 1 with `d` = the last sequence.
+    The shape and `ver:32` are [L]. The web client's `reasons` holds only
+    `foregrounded` and `rtc_connected`, and `active` is whether `reasons` is
+    non-empty, so an unfocused tab without a call sends exactly this [L]
+    (§15.2). The one-shot lives under a minute and has not met a 4003.
+  - `reader`: op 1, as before.
 - **Interval.** From HELLO `heartbeat_interval`, which must be within
   1–600 s (N13). A first frame that is not HELLO, a HELLO without a valid
   interval, or no HELLO within 30 s closes the socket with 4000 and counts as
   a transport failure; nothing was sent, and the IDENTIFY admission is
   released. The first heartbeat is sent after `interval × jitter`, jitter
   uniform in [0, 1) [S]. Later beats follow every `interval`.
-- **op 1 from Discord.** Answered at once with a heartbeat of the profile's
-  dialect. This resets the next beat to `interval` later.
+- **op 1 from Discord.** Answered at once with a heartbeat: op 1 in the
+  persistent session, the dialect's in the one-shot. This resets the next
+  beat to `interval` later.
 - **Zombie connection.** If a beat is due while the previous one is still
   unacknowledged (no op 11), the session closes the socket with **4000**, which
   keeps the Gateway session resumable, and reconnects (§3.5).
@@ -264,6 +284,14 @@ day, none counted). The IDENTIFY cap (§3.6) still bounds the IDENTIFYs.
   (`?v=9&encoding=json` or `?encoding=json&v=9`) is appended once. Otherwise
   the session resumes through the default Gateway URL.
 - **IDENTIFY** always connects to the profile's default Gateway URL.
+- **4003 right after READY (§15).** Treated like the other 4000–4003 closes:
+  RESUME after the transport backoff. The web client also reconnects on
+  every close except 4004 [L]. An op 9 `d:false` in answer to that RESUME
+  leads to an IDENTIFY after the spacing. Every such IDENTIFY reaches READY,
+  so the rule on IDENTIFYs without READY (§3.6) never fires. A Gateway that
+  ends each session right after READY therefore gets all 6 IDENTIFYs of a
+  rolling 24 h, within about 2.7–4 h. Whether to bound that harder is the
+  open decision of §15.4.
 
 **Transport backoff:** full jitter over `min(1 s × 2^(n−1), 5 min)`, with a
 floor of 1 s. `n` counts consecutive connection failures. It resets once a
@@ -302,6 +330,15 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   session does not connect at all**, state `backing_off`, reason
   `identify_log_unavailable`, retried after the transport backoff. A broken
   ledger therefore never becomes a connect–HELLO–close loop.
+- **The writer is handed over (2026-12-13, §15.3).** The store has one
+  writer connection. A bounded call such as the ledger's polls for it every
+  20 ms. A READY flush takes the writer and releases it once per step and
+  per role, microseconds apart, so a poller could miss every gap until its
+  bound ran out. On 2026-12-12 an admission during a flush failed that way
+  (`CACHE_BUSY`, then `identify_log_unavailable`). Now a caller about to take
+  the writer while another one waits for it lets the waiter go first (two
+  poll intervals, 40 ms). A single store step that holds the writer longer
+  than the 4 s bound still fails closed and is retried.
 - **An admission the session gave up on never counts (A-R1).** A timeout
   does not stop the blocking call, so it could still log an IDENTIFY that
   was never sent. Two guards:
@@ -476,7 +513,7 @@ before any planned restart.
 - The send boundary is one function, `gateway_protocol::send(socket,
   &GatewayOperation, profile)`, in the crate-private module
   `gateway_protocol` (F7). It takes only the allowlisted operation type:
-  - `Heartbeat{seq, dialect}`: op 1 (`reader`) or op 40 (`browser`);
+  - `Heartbeat{seq, dialect}`: op 1, or op 40 in the `browser` one-shot;
   - `Identify{token, profile, presence}`, op 2;
   - `Resume{token, session_id, seq}`, op 6.
 
@@ -484,18 +521,21 @@ before any planned restart.
   anything reaches the socket. There is no generic "send this JSON" path, and
   no other code writes frames: the one-shot and the persistent session both
   call it. **Change outside `persistent` mode:** the `on_demand`
-  one-shot of the `browser` profile now heartbeats with op 40 too (it sent
-  op 1 before); the `reader` one-shot is unchanged.
+  one-shot of the `browser` profile now heartbeats with op 40 (it sent
+  op 1 before); the `reader` one-shot is unchanged. Every frame it writes is
+  logged at `info` by opcode and kind only (§8.2).
 - **The allowlist is profile-aware (S18a):** `reader` {1, 2, 6}, `browser`
-  {40, 2, 6}. Pinned three times:
+  {1, 2, 6, 40}: op 1 for the persistent session (§3.4), op 40 for the
+  one-shot. The persistent session sends only {1, 2, 6} under either
+  profile. Pinned three times:
   - the kinds are declared once by a macro that also generates
     `OperationKind::ALL`, and the unit test walks that list, not a hand-built
     array, for both profiles;
   - a wire test of the browser one-shot asserts it sends only op 2 and op 40;
   - a wire test per profile runs a full scripted lifecycle (IDENTIFY, beats,
     op 1, zombie, RESUME, op 9, re-IDENTIFY) and asserts that every frame the
-    client sent has an op in the profile's set. No op 3, 4, 8, 14 or 37 ever
-    appears.
+    client sent has an op in {1, 2, 6}, within the profile's set. No op 3, 4,
+    8, 14, 37 or 40 ever appears.
 
 ### What not sending op 37 costs
 
@@ -878,6 +918,7 @@ only:
 }
 ```
 
+- `heartbeat.opcode` is 1 under every profile (§3.4).
 - `required_action_present` is `true`, `false`, or `null` while the session
   does not know (before READY, or after an unparsable one). Never the action
   itself (S10).
@@ -921,10 +962,29 @@ working; the `on_demand` one-shot is refused (§3.7).
 
 - Transitions at `info`; closes, the cap and write errors at `warn`; fatal
   stops at `error`.
+- **Frames on the wire (2026-12-13, §15).** So that an incident shows what
+  went out between READY and a close:
+  - every frame written through `gateway_protocol::send`, by the persistent
+    session and the one-shot alike: `info` "gateway op sent" with `op` and
+    `kind` (`heartbeat`, `identify`, `resume`, `qos_heartbeat`); a write
+    that fails: `warn` "gateway op could not be sent", same fields;
+  - every close the client sends: `info` "gateway close sent" with
+    `close_code`. When Discord closed first, the WebSocket library refuses
+    the client's code and echoes Discord's: `info` "gateway close echoed",
+    after the `warn` "gateway closed the session" that names Discord's code.
+    A close that cannot be written: `warn` "gateway close could not be
+    sent" with `close_code`;
+  - every op the persistent session receives except a dispatch (op 0),
+    a first frame that is not a valid HELLO included: `info` "gateway op
+    received" with `op`. A valid HELLO adds `heartbeat_interval_ms` and
+    op 9 adds `resumable`. A frame without an op is logged as such.
+
+  At a 41.25 s interval that is about 4,200 lines a day (a beat and its ACK).
 - Never logged: the token (only its 16-hex-digit fingerprint is stored, never
-  logged), IDENTIFY/RESUME frames, event payloads, message content or channel
-  names. A test drives a session with a fake token and a
-  fake message body and asserts neither reaches a trace-level capture.
+  logged), the payload of any frame (IDENTIFY and RESUME included), event
+  payloads, message content or channel names. A test drives a session with a
+  fake token and a fake message body and asserts neither reaches a
+  trace-level capture.
 
 ### 8.3 Contract revision 12
 
@@ -961,7 +1021,8 @@ space again.
    `tool_contract_revision` is 12, `gateway_observation` is `disabled` and
    `gateway_session.state` is `null`. Stage 1 runs **at least 7 days with the
    token alive** before stage 2.
-2. **Stage 2,** only with the user's explicit go-ahead: set `persistent` and
+2. **Stage 2,** only with the user's explicit go-ahead, and once the
+   decision of §15.4 is made: set `persistent` and
    recreate the service. Check, in order:
    - the startup log has `gateway_observation="persistent"`;
    - within a minute `ping.gateway_session.state` is `ready`, `live` is true,
@@ -973,7 +1034,8 @@ space again.
    - a scheduled `start_account_sync` shows
      `inventory_refresh_skipped.reason = "gateway_session_inventory"`;
    - `list_dms` answers with `source:"gateway_session"`.
-3. **Stop criteria:** `gateway_session.last_close.code == 4004`,
+3. **Stop criteria:** `gateway_session.last_close.code == 4004`, a close
+   4003 or an op 9 `resumable=false` within the first hour (§15),
    `gateway_session.state == "stopped_fatal"` with `state_reason`
    `credential_rejected`, `required_action` or `ready_unparsable`,
    `state == "held"`, `credential.status:"rejected"`,
@@ -1186,9 +1248,9 @@ Gateway through `Connector`, a paused tokio clock and fixed jitter.
 | 5 | 4004 latches and stops; nothing reconnects | 2 |
 | 6 | 4010–4015 stop without latching | 2 |
 | 7 | READY `auth_token` is adopted; the RESUME carries it | 2 |
-| 8 | Allowlist per profile: exhaustive mapping and a wire lifecycle test for `reader` {1,2,6} and `browser` {40,2,6} | 3 |
+| 8 | Allowlist per profile: exhaustive mapping (`reader` {1,2,6}, `browser` {1,2,6,40}); a wire lifecycle test per profile sends only {1,2,6} | 3 |
 | 9 | Presence: the persistent IDENTIFY carries the away form for both profiles; the reader one-shot pin is unchanged | 2 |
-| 10 | First beat at `interval × jitter`; op 1 answered at once; op 40 shape for `browser` | 2 |
+| 10 | First beat at `interval × jitter`; op 1 answered at once; the `browser` persistent session beats and answers with op 1 (§15) | 2 |
 | 11 | 20 transport failures never closer than 1 s | 2 |
 | 12 | A resume URL off `*.discord.gg` or not `wss://` is not used; the query is not duplicated (N3) | 2 |
 | 13 | `AccountState`, one per event of §5.3 | 4 |
@@ -1274,6 +1336,10 @@ and store):
 | 82 | A one-shot whose caller gave up keeps the gate until its task ends; the next one waits, then is refused by the hold the first recorded | A N1 |
 | 83 | The persistent start takes the session lock before the session runs; other modes leave it free | B N-4 |
 | 84 | Holds unreadable at startup, or a hold counted in memory whose write failed, hold the persistent admission too; a restart that reads the store admits | A N4 |
+| 85 | Every frame sent (op 1, 2, 6, 40) and every client close is logged at `info` by opcode and kind, never with the token or a session id; a close after Discord's is logged as its echo, not as the code asked for | §15 |
+| 86 | Every op received except a dispatch is logged at `info`: HELLO with its interval, op 11, op 1, op 7, op 9 with `resumable`, and a first frame that is not a valid HELLO by its op; no op 0, no token | §15 |
+| 87 | A 4003 right after READY: the client echoes the close and RESUMEs to the resume URL with the session id and seq; an op 9 `d:false` then backs off for the spacing and IDENTIFIES to the default URL 37.5 s after the first; the log reads Discord's 4003, the echo, then the client's 4000 | §15 (Q3) |
+| 88 | A bounded caller waiting for the writer gets it between back-to-back holds of a bounded or an unbounded caller; the ledger admits an IDENTIFY while another caller takes the writer again every 5 ms | §15 (Q4) |
 
 ### 11.1 Where the tests are
 
@@ -1301,7 +1367,7 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 7 | gw `a_4004_after_a_rotation_and_a_resume_latches_the_rotated_token` (the RESUME carries the rotated token) |
 | 8 | proto `the_wire_can_carry_only_heartbeats_identify_and_resume`; gw `the_wire_carries_only_the_profiles_opcodes` |
 | 9 | proto `away_identify_carries_the_exact_away_presence_for_both_profiles`, `reader_identify_is_pinned_byte_for_byte` |
-| 10 | gw `heartbeats_start_jittered_answer_op1_at_once_and_a_zombie_is_resumed`, `the_browser_profile_identifies_away_and_heartbeats_with_op_40`; proto `heartbeats_and_resume_keep_the_web_clients_key_order` |
+| 10 | gw `heartbeats_start_jittered_answer_op1_at_once_and_a_zombie_is_resumed`, `the_browser_profile_identifies_away_and_heartbeats_with_op_1`; proto `heartbeats_and_resume_keep_the_web_clients_key_order` |
 | 11 | gw `immediate_transport_failures_never_loop_tighter_than_a_second` |
 | 12 | gw `a_resume_url_off_discord_is_not_used_and_its_query_is_replaced`; proto `resume_urls_stay_on_discord_with_the_profile_query` |
 | 13 | state: 20 tests, one or more per event family; events: 11 parser tests |
@@ -1376,6 +1442,10 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 82 | gate `a_short_session_keeps_the_gate_after_its_caller_gave_up`; obs `the_session_keeps_its_lease_until_its_task_ends` |
 | 83 | gate `a_persistent_start_takes_the_session_lock_at_once` |
 | 84 | ledger `the_holds_this_process_counts_hold_the_admission_too` |
+| 85 | proto `sends_and_client_closes_are_logged_by_op_and_kind_only`, `kinds_have_log_names_without_payloads`, `closing_after_the_peer_closed_is_logged_as_its_echo`; gw `logs_carry_neither_the_token_nor_message_content` |
+| 86 | gw `every_frame_sent_and_every_op_received_is_logged_at_info`, `a_first_frame_that_is_not_a_valid_hello_is_logged_by_its_op` |
+| 87 | gw `a_4003_right_after_ready_resumes_and_an_invalid_session_reidentifies_after_the_spacing` |
+| 88 | access `a_waiting_caller_gets_the_writer_between_back_to_back_holds`; ledger `an_admission_gets_the_writer_between_back_to_back_writes` |
 
 Also from the code review: gw `a_latch_while_capped_stops_within_a_minute`
 (N8), `the_spacing_jitter_is_drawn_once_per_identify` (N5),
@@ -1395,7 +1465,8 @@ Also: store `v7_upgrade_adds_gateway_tables_keeps_discovery_blocks_and_backs_up`
 | Behaviour | Web client | This design | Why |
 |---|---|---|---|
 | Heartbeat (`reader`) | op 40 [L] | op 1 | The reader profile's dialect; ~2,100 a day is a **new, constant** signal (S18a) |
-| Heartbeat (`browser`) | op 40, `active`/`reasons` from focus [L] | op 40, `active:false`, `reasons:[]` [I] | Unfocused tab |
+| Heartbeat (`browser`, persistent) | op 40, `active`/`reasons` from focus [L]; never op 1 [L] | op 1 (since 2026-12-13) | Rules out op 40 without `qos_token` and op 41 as the cause of the 4003 (§15). About 2,100 op 1 a day under a browser identity is a **new, constant** signal that no web client sends |
+| Heartbeat (`browser`, one-shot) | As above | op 40, `active:false`, `reasons:[]` | An unfocused tab [L]. `seq` is `null` before the first dispatch, where the web client sends 0 [L] (residual) |
 | RESUME vs IDENTIFY | IDENTIFY when the last ACK is older than 3 min [L] | The same rule | Adopted (Q2); deviates from the task's literal rule, for bounded resumes |
 | Presence | User's status; `idle`, `since>0`, `afk:true` when AFK [L] | `idle`, `since` = IDENTIFY time, `afk:true` from IDENTIFY on | "Always away"; user to confirm (S18b); deviates from the task's `unknown` |
 | op 37 | For the guild on screen [L] | Never | Nothing is on screen |
@@ -1415,7 +1486,7 @@ Unchanged: the URL queries, the handshake headers per profile, IDENTIFY
 |---|---|---|---|
 | 1 | The persistent IDENTIFY's presence, both profiles: `idle`, `since` = IDENTIFY time, `afk:true` (reader sent none; the browser one-shot sends `unknown`) | IDENTIFYs with the saved status and `afk:false`, then goes idle through op 3 [L]. An IDENTIFY already AFK at connect is not web behaviour [I] | Accepted (S18b, user to confirm) |
 | 2 | op 40 heartbeats in the **browser one-shot** (it sent op 1) | op 40 [L] | Closer to the web client |
-| 3 | About 2,100 op 1 heartbeats a day, `reader` | op 40 [L] | Named above (S18a) |
+| 3 | About 2,100 op 1 heartbeats a day, both profiles (`browser` since 2026-12-13, §15) | op 40 [L] | Named above (S18a) |
 | 4 | RESUME (op 6) frames and connections to `resume_gateway_url` hosts | The same [L] | Web-like |
 | 5 | Client close **4000** on a zombie, op 7, op 9, a non-JSON frame and a bad HELLO | Its exact code is not in the evidence [unverified] | Residual |
 | 6 | op 9 `d:false` answered by a new socket and IDENTIFY, not an IDENTIFY on the same socket | Unknown [S]/[I] | Residual |
@@ -1428,6 +1499,12 @@ Unchanged: the URL queries, the handshake headers per profile, IDENTIFY
 | 12 | Messages and frames up to 128 MiB accepted; a larger READY ends the connection before READY | Unknown | Counted under §3.6's pre-READY rule |
 
 Implementation residuals (not web-client deviations):
+
+- The cause of the 4003 of 2026-12-12 is not established (§15). op 1 rules
+  out one suspect; the other, an invalidation on Discord's side, is
+  unaffected by it.
+- A Gateway that ends each session right after READY spends the whole daily
+  cap of IDENTIFYs (§3.5). This needs a decision (§15.4).
 
 - The cached DM list snapshot shows an unknown recipient's id as its name
   (§6.3).
@@ -1552,3 +1629,162 @@ Stage 2 was NO-GO until these were fixed:
 | Nits B: N-1 (= A N4), N-2/N-3 README, N-4 stalled writer, N-5 flush order, N-6/N-7 docs, N-8 activity, N-9 visibility and target enrollment | Done |
 | N-9 typed session record, shared timestamp formatter | Deferred: they cross crates and add no safety now |
 | N-10 end-to-end ledger test | Named in §11.1 and §12 |
+
+**Stage 2 incident (2026-12-12).** §15 analyses it; the changes are folded
+into §3.4, §3.5, §3.6, §4, §8.2, §9, §11 (tests 85–88) and §12.
+
+## 15. The stage 2 incident of 2026-12-12: 4003 right after READY
+
+### 15.1 What happened
+
+Profile `browser`, mode `persistent`, a fresh token. Times are UTC, from the
+daemon's log:
+
+| Time | Event |
+|---|---|
+| 17:38:42.738 | IDENTIFY admitted by the ledger |
+| 17:38:45.931 | READY: no `auth_token`, `required_action_present` false |
+| 17:38:46.032 | State `ready` (after the READY was folded) |
+| 17:38:46.093 | Discord closes with **4003** "Not authenticated.": 162 ms after READY, 61 ms after `ready` |
+| 17:38:47.095 | `resuming` after the transport backoff |
+| 17:38:47.723 | `backing_off`, `session_invalidated`: the RESUME got op 9 `d:false` |
+| 17:38:52.849 | The ledger answers `CACHE_BUSY`; "not connecting" |
+
+The operator then set `disabled`. The log of that build had no line for a
+frame sent, for HELLO or for its interval, so it cannot show what went out
+between READY and the close. §8.2 now logs all of these.
+
+### 15.2 What was sent, and why Discord might answer 4003 (Q1, Q2)
+
+**What the client can send.** From the code (§4): one opening frame per
+socket (op 2 or op 6, never both, never twice), heartbeats (on the timer,
+or in answer to op 1), and close frames. The WebSocket library also answers
+pings and closes at the protocol level. After Discord's 4003 the client asked
+for a 1000, but the library refuses a second close and echoes Discord's
+4003 instead (test 87), so no 1000 reached Discord before the RESUME. Every frame is serialized from a
+typed operation, so a malformed frame cannot be sent.
+
+Between READY (45.931) and the close (46.093), the only frame the client
+could have sent is its **first heartbeat, which was op 40 then**. It goes
+out at HELLO + interval × jitter, jitter uniform in [0, 1) (§3.4). HELLO
+came between the admission (42.738) and READY. At 41.25 s, a beat by 46.09
+needs a jitter below (46.09 − HELLO) / 41.25, which is at most about 0.08. Suppose the beat fell due while the
+READY was being parsed and folded (synchronous, about 100 ms). It then
+left when the loop came back at about 46.03, and a 4003 one round trip
+later fits. That is possible, but a priori unlikely, and the old log
+cannot tell either way.
+
+**Public sources on op 40** (no login, no token, no Gateway contact):
+
+- userdoccers, master
+  [`bbd05352`](https://github.com/discord-userdoccers/discord-userdoccers/tree/bbd05352523ca466e8a1b36cea7897aa5e6c941e)
+  (`pages/gateway/using-gateway.mdx`, `gateway-events.mdx`,
+  `opcodes-and-close-codes.mdx`):
+  - op 1 and op 40 "are functionally the same in regards to the Gateway
+    lifecycle"; op 40 "is recommended for all clients, but is not
+    required";
+  - the QoS payload is `{ver, active, reasons}`, `ver` "currently 31", and
+    `reasons` is `foregrounded` and `rtc_connected`;
+  - op 41 is sent on connect and every 30 minutes, "recommended, but not
+    required";
+  - 4003: "You sent us a payload prior to identifying, or this session has
+    been invalidated";
+  - no capability bit, `qos_token` or op 41 is named as a prerequisite of
+    op 40.
+- The web client, build 693686 (version hash `95e50e24…`), fetched
+  2026-12-12 17:43 UTC. Assets `web.7313b47fcaa51471.js` (SHA-256
+  `738c2dd2…b69198`) and `fast-connect.f8c8d09df0319f09.js` (`d4c4719b…e49b2f`),
+  read statically:
+  - `_sendHeartbeat` sends op 40 `{seq, qos}`, also in answer to an op 1
+    from Discord. It never sends op 1;
+  - the QoS payload is `{active: reasons.length > 0, ver: 32, reasons}`,
+    and `reasons` holds only `foregrounded` (window focused) and
+    `rtc_connected`, so an unfocused tab sends `active:false, reasons:[]`;
+  - the first beat comes after `Math.random() × interval`, as here;
+  - `seq` starts at 0 (ours is `null` until the first dispatch);
+  - IDENTIFY carries `capabilities` 1767421 and a `qos_token`, a protobuf
+    `QosToken {client_provided {is_active}, derived {claims, signature,
+    key_id}}`, whose derived part comes from READY's `qos_token`. The web
+    client also sends op 41;
+  - `_handleClose` treats only 4004 as terminal. Every other close, 4003
+    included, reconnects through resume-or-identify, and op 9 `d:false`
+    IDENTIFIES.
+- [userdoccers#627](https://github.com/discord-userdoccers/discord-userdoccers/issues/627):
+  a fresh web client sends `qos_token:"CgA="`, an empty `client_provided`.
+- [userdoccers#406](https://github.com/discord-userdoccers/discord-userdoccers/issues/406)
+  (2025-07-22, confirmed by the discord.py-self maintainer): a Python
+  client heartbeating with op 40 only gets op 11. Discord also sends op 1
+  from time to time, and the client must answer it.
+- discord.py-self at
+  [`f3301d9a`](https://github.com/dolfies/discord.py-self/blob/f3301d9a0a8561885c926a98524db37734b4cf67/discord/gateway.py):
+  - commit [`4c260b9cc4`](https://github.com/dolfies/discord.py-self/commit/4c260b9cc4)
+    (2026-03-20, "Implement QoS heartbeat", `ver` 27, `active:true`,
+    `foregrounded`) sends op 40 from HELLO on, before IDENTIFY;
+  - commit [`d0de36789f`](https://github.com/dolfies/discord.py-self/commit/d0de36789f)
+    (2026-03-23) adds op 41 with op 40 at READY. Its comment mirrors the
+    client and does not claim a server requirement;
+  - it sends no `qos_token`, and its issue tracker has no 4003 report
+    about op 40.
+- [arikawa#242](https://github.com/diamondburned/arikawa/issues/242): a 4003
+  caused by a frame sent before IDENTIFY (a data race). That cannot happen
+  here, because each socket's first frame is op 2 or op 6.
+
+**Conclusion.** No public source names a prerequisite whose absence makes
+op 40 fatal. Still, our combination (`ver` 32, `active:false`, no
+`qos_token`, no op 41) is not shown accepted by any public client, and op 40
+was the only frame that could have reached Discord after READY. The
+persistent session now sends op 1 (§3.4). This **rules out a suspect; it is
+not a proven fix.** The other explanation is just as plausible: Discord
+invalidated the session on its side (the 4003 text covers it), which fits
+the RESUME being answered op 9 `d:false`. op 1 does nothing for that case.
+Whether the token still works over REST after the incident is not known
+here.
+
+### 15.3 The reconnect and the `CACHE_BUSY` (Q3, Q4)
+
+**The reconnect is as designed (Q3).** 4003 is resumable (§3.5), as in the
+web client. Test 87 replays the incident: the client echoes the 4003 close
+and RESUMEs to `resume_gateway_url` with the session id and seq. The op 9
+`d:false` closes with 4000 and backs off for the IDENTIFY spacing
+(`identify_spacing`). The next IDENTIFY goes to the default URL 30–45 s after
+the first. It does not loop: every IDENTIFY goes through the ledger's
+spacing and cap. **But see §15.4:** each of those IDENTIFYs reached READY,
+so the rule on IDENTIFYs without READY never fires.
+
+**The `CACHE_BUSY` was real (Q4).** The starvation below is proven by
+test 88; that it is what happened at 52.849 is inferred from the timing [I].
+The alternative is a single store step that held the writer for more than
+4 s, which the fix does not cover. The READY's flush (§7.2) was likely still
+writing. It takes the store's one writer and releases it per step, per role
+and per 500 channels, microseconds apart. The ledger's admission is bounded
+(4 s, §3.6), and a bounded caller only polls for the writer every 20 ms
+(`try_lock` on an unfair mutex). It missed every gap and gave up as
+`CACHE_BUSY`, which the session reports as `identify_log_unavailable` and
+fails closed on. A normal startup is not affected: a process's first
+admission precedes any flush, and RESUME never asks the ledger. A
+re-IDENTIFY, and the ready, stable and release writes, could be hit. The
+fix (§3.6) hands the writer to a waiting caller (test 88). Test 88 was red
+without the fix, in the store test and in the ledger test.
+
+### 15.4 Open decision before `persistent` is enabled again
+
+**A Gateway that ends every session right after READY spends the whole cap.**
+Each IDENTIFY reaches READY, so it counts as ready. The 2-without-READY rule
+(§3.6) never fires, and the session sends all 6 IDENTIFYs of a rolling 24 h
+within about 2.7–4 h. It does so again the next day. Test 2
+(`invalid_sessions_reidentify_spaced_from_the_log_until_the_cap`) pins this
+behaviour today. Options:
+
+- **(a) Recommended:** mark an IDENTIFY `ready` only once its session has
+  had a heartbeat ACK after READY (or has stayed ready for a short
+  while). A session killed right after READY then counts as without READY,
+  and the existing rule stops at two per rolling 24 h. This is a small
+  change to when `mark_ready` runs.
+- (b) Stop in `stopped_fatal` after a 4003 or an op 9 `d:false` that comes
+  within a short time of READY, like `ready_unparsable`. The operator then
+  has to act.
+- (c) Keep the current rule: at most 6 IDENTIFYs a day.
+
+None is implemented. They change the IDENTIFY policy, which this fix was not
+asked to change. The stop criteria (§9) now name a 4003 or an op 9
+`resumable=false` within the first hour.

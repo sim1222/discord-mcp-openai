@@ -45,7 +45,7 @@ use discord_api::types::{
 use crate::search::{self, SearchQuery};
 
 pub use access::AccessLimit;
-use access::{ReadGuard, Readers, Wait, WriteGuard};
+use access::{ReadGuard, Readers, Wait, WriteGuard, WriterWaiters};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -345,6 +345,7 @@ pub struct SearchHit {
 /// each other. In-memory databases share their single connection.
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    writer_waiters: Arc<WriterWaiters>,
     readers: Arc<Readers>,
     limit: AccessLimit,
 }
@@ -627,6 +628,7 @@ impl Store {
     fn with_connections(writer: Connection, readers: Readers) -> Self {
         Self {
             conn: Arc::new(Mutex::new(writer)),
+            writer_waiters: Arc::default(),
             readers: Arc::new(readers),
             limit: AccessLimit::default(),
         }
@@ -641,6 +643,7 @@ impl Store {
     pub fn bounded(&self, limit: AccessLimit) -> Store {
         Self {
             conn: Arc::clone(&self.conn),
+            writer_waiters: Arc::clone(&self.writer_waiters),
             readers: Arc::clone(&self.readers),
             limit,
         }
@@ -658,7 +661,13 @@ impl Store {
 
     /// A read connection bounded by `limit` instead of this handle's limit.
     pub(crate) fn reader_within(&self, limit: &AccessLimit) -> Result<ReadGuard<'_>, StoreError> {
-        ReadGuard::acquire(&self.readers, &self.conn, limit, Wait::UpToLimit)
+        ReadGuard::acquire(
+            &self.readers,
+            &self.conn,
+            &self.writer_waiters,
+            limit,
+            Wait::UpToLimit,
+        )
     }
 
     /// Test support: lease one read connection until the returned guard drops.
@@ -675,12 +684,18 @@ impl Store {
 
     /// A read connection only if one is idle right now, else `CACHE_BUSY`.
     pub(crate) fn try_reader(&self) -> Result<ReadGuard<'_>, StoreError> {
-        ReadGuard::acquire(&self.readers, &self.conn, &self.limit, Wait::Never)
+        ReadGuard::acquire(
+            &self.readers,
+            &self.conn,
+            &self.writer_waiters,
+            &self.limit,
+            Wait::Never,
+        )
     }
 
     /// The writer connection, waiting up to this handle's limit.
     pub(crate) fn writer(&self) -> Result<WriteGuard<'_>, StoreError> {
-        WriteGuard::acquire(&self.conn, &self.limit)
+        WriteGuard::acquire(&self.conn, &self.writer_waiters, &self.limit)
     }
 
     pub fn upsert_guild(&self, guild: &Guild) -> Result<(), StoreError> {

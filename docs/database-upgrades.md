@@ -123,6 +123,16 @@ whole; a write that committed before the limit was observed stays committed. Wor
 bounded paths — background sync rounds other than target ranking, startup
 migration — is not cancelled this way.
 
+The writer lock is handed over to callers that wait for it. A bounded caller
+polls for the writer (every 20 ms at most), while an unbounded caller blocks.
+A caller that takes the writer, releases it and takes it again at once (a
+bulk write of many short transactions, such as the Gateway session's READY
+flush) would otherwise win almost every time, and a bounded waiter, such as
+the IDENTIFY ledger with its 4 s bound, would give up as `CACHE_BUSY`. So a
+caller about to take the writer while another one waits for it first lets
+the waiter go: it pauses for two poll intervals (40 ms), or less if its own
+limit is nearer. A caller that does not wait (`try` reads) never pauses.
+
 - `CACHE_BUSY` (retryable): no read connection or writer lock became free
   within the budget, or SQLite lock contention outlasted it (bounded leases cap
   `busy_timeout` at the remaining time).

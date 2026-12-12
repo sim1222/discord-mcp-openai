@@ -501,6 +501,35 @@ mod tests {
         );
     }
 
+    /// The CACHE_BUSY of 2026-12-12: an admission while a READY flush takes
+    /// the writer back to back, one step after the other, still gets it.
+    #[test]
+    fn an_admission_gets_the_writer_between_back_to_back_writes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ledger = StoreSessionLedger::new(Arc::clone(&store), "fp".into())
+            .with_admission_limit(Duration::from_millis(500));
+        let now = at("2026-12-12T17:38:48Z");
+        let stop = AtomicBool::new(false);
+        let admitted = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let flush =
+                    store.bounded(AccessLimit::until(Instant::now() + Duration::from_secs(60)));
+                while !stop.load(Ordering::Relaxed) {
+                    let step = flush.lease_reader_for_test().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    drop(step);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let admitted =
+                ledger.admit_identify(now - chrono::Duration::hours(24), now, &mut |_| None);
+            stop.store(true, Ordering::Relaxed);
+            admitted
+        });
+        assert_eq!(admitted, Ok(Admission::Admitted));
+    }
+
     #[test]
     fn a_second_daemon_on_the_same_database_is_held() {
         let dir = tempfile::tempdir().unwrap();
