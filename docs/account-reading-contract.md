@@ -1164,6 +1164,10 @@ make revision 13:
   under `gateway_session.holds`, beside `blocks` and `about`. A hold from an
   earlier token next to a healthy `credential` no longer reads as a judgement
   of the current token.
+- `recent_messages`, `messages_before` and `messages_after` may answer an
+  identical read made within 10 s from memory, with `source: "cache"`,
+  `stale: false`, `cache_reason: "answered_within_window"` and
+  `answered_ms_ago`. Only `stale: true` marks a fallback.
 
 ### Traffic policy switches
 

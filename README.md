@@ -460,6 +460,7 @@ daemon が送る REST 要求は、tool 呼び出しもバックグラウンド�
 - tool 呼び出しは、10 秒以内に枠が空くなら待ちます。それより先なら何も送らずに断ります。キャッシュで答えられる読み取りは `source:"cache"`、`stale:true`、`fallback_reason:"bridge_rate_limited"`、`retry_after_ms` 付きでキャッシュを返し、それ以外は `code:"bridge_rate_limited"` (`error_source:"rate_limit"`、`retryable:true`) で失敗します。
 - バックグラウンドジョブは予算が空くのを待ち、待ちきれなければ一時停止します (`status:"paused"`、`pause_reason.code:"bridge_rate_limited"`)。ターゲット・チャンネル・discovery の資源は失敗扱いにしません。
 - 同じ優先度・パス・クエリの要求が同時に重なった場合は 1 回だけ送り、答えを共有します。
+- `recent_messages` / `messages_before` / `messages_after` は、同じ読み取り (同じチャンネル・カーソル・件数) を 10 秒以内に繰り返すと、Discord に送らず直前の答えを返します (`source:"cache"`、`stale:false`、`cache_reason:"answered_within_window"`、`answered_ms_ago`)。Web クライアントも、1 チャンネルの再取得を 10 秒に 1 回までにしています。読めなくなったチャンネルにはこの答えを返しません。
 - `get_capabilities` の `traffic_policy.request_budget` に設定と今使える枠数が出ます。`get_sync_status.metrics` に `budget_refusals` / `budget_waits` / `budget_wait_ms` / `coalesced` が出ます。
 
 docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`)。

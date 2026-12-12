@@ -68,6 +68,8 @@ pub struct DaemonApi {
     ledger: Arc<crate::StoreSessionLedger>,
     /// The ledger's view of the holds.
     holds: Arc<crate::HoldsOnRecord>,
+    /// Page reads Discord answered moments ago.
+    fresh: crate::fresh_answers::FreshAnswers,
 }
 
 impl std::fmt::Debug for DaemonApi {
@@ -369,7 +371,24 @@ impl DaemonApi {
             live_account: None,
             holds: ledger.holds_on_record(),
             ledger,
+            fresh: crate::fresh_answers::FreshAnswers::new(
+                crate::fresh_answers::FreshAnswers::WINDOW,
+                crate::fresh_answers::FreshAnswers::CAPACITY,
+            ),
         }
+    }
+
+    /// Discord's answer to an identical `read` of `channel_id` given within
+    /// the freshness window, marked as given again from memory. A channel the
+    /// caller may no longer read is not answered from memory.
+    async fn fresh_answer(&self, channel_id: &str, read: &str) -> Option<Value> {
+        let (mut answer, age) = self.fresh.get(read)?;
+        self.ensure_target_execution(channel_id).await.ok()?;
+        answer["source"] = json!("cache");
+        answer["stale"] = json!(false);
+        answer["cache_reason"] = json!("answered_within_window");
+        answer["answered_ms_ago"] = json!(u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+        Some(answer)
     }
 
     /// Answer from the persistent session's account state where it can.
@@ -1451,6 +1470,10 @@ impl ReaderApi for DaemonApi {
     async fn recent_messages(&self, params: ChannelParams) -> Result<Value, RpcError> {
         let channel = &params.channel_id;
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
+        let read = format!("recent_messages {channel} {limit}");
+        if let Some(answer) = self.fresh_answer(channel, &read).await {
+            return Ok(answer);
+        }
         let live = self.fetch_page(channel, limit, None, None);
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
@@ -1471,15 +1494,19 @@ impl ReaderApi for DaemonApi {
         cache_write.log("recent_messages");
         self.resolve_reply_previews("recent_messages", &mut views)
             .await;
-        Ok(
-            json!({"channel_id": channel, "messages": views, "effective_limit": limit,
-            "source": "discord", "cache_write": cache_write.to_json()}),
-        )
+        let answer = json!({"channel_id": channel, "messages": views, "effective_limit": limit,
+            "source": "discord", "cache_write": cache_write.to_json()});
+        self.fresh.keep(read, &answer);
+        Ok(answer)
     }
 
     async fn messages_before(&self, params: BeforeParams) -> Result<Value, RpcError> {
         let (channel, before) = (&params.channel_id, params.before_message_id.as_str());
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
+        let read = format!("messages_before {channel} {before} {limit}");
+        if let Some(answer) = self.fresh_answer(channel, &read).await {
+            return Ok(answer);
+        }
         let live = self.fetch_page(channel, limit, Some(before), None);
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
@@ -1495,10 +1522,10 @@ impl ReaderApi for DaemonApi {
         cache_write.log("messages_before");
         self.resolve_reply_previews("messages_before", &mut views)
             .await;
-        Ok(
-            json!({"channel_id": channel, "messages": views, "effective_limit": limit,
-            "source": "discord", "cache_write": cache_write.to_json()}),
-        )
+        let answer = json!({"channel_id": channel, "messages": views, "effective_limit": limit,
+            "source": "discord", "cache_write": cache_write.to_json()});
+        self.fresh.keep(read, &answer);
+        Ok(answer)
     }
 
     async fn get_message(&self, params: MessageParams) -> Result<Value, RpcError> {
@@ -1805,6 +1832,10 @@ impl ReaderApi for DaemonApi {
     async fn messages_after(&self, params: AfterParams) -> Result<Value, RpcError> {
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
         let (channel, after) = (&params.channel_id, params.after_message_id.as_str());
+        let read = format!("messages_after {channel} {after} {limit}");
+        if let Some(answer) = self.fresh_answer(channel, &read).await {
+            return Ok(answer);
+        }
         let live = self.fetch_page(channel, limit, None, Some(after));
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
@@ -1842,13 +1873,13 @@ impl ReaderApi for DaemonApi {
         };
         self.resolve_reply_previews("messages_after", &mut views)
             .await;
-        Ok(
-            json!({"channel_id": params.channel_id, "messages": views, "effective_limit": limit,
+        let answer = json!({"channel_id": params.channel_id, "messages": views, "effective_limit": limit,
             "next_after_message_id": next_after_message_id, "has_more": has_more,
             "covered_from": covered_from, "covered_to": covered_to,
             "coverage": coverage, "source": "discord",
-            "cache_write": cache_write.to_json()}),
-        )
+            "cache_write": cache_write.to_json()});
+        self.fresh.keep(read, &answer);
+        Ok(answer)
     }
 
     async fn get_me(&self) -> Result<Value, RpcError> {
@@ -6378,6 +6409,64 @@ pub(crate) mod tests {
             serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
         let result = api.search_messages(search).await.unwrap();
         assert_eq!(result["coverage"], json!({"from": null, "to": null}));
+    }
+
+    #[tokio::test]
+    async fn an_identical_page_read_within_the_window_sends_nothing() {
+        let mock = spawn_routed_mock(Arc::new(|_line: String| {
+            Box::pin(async {
+                (
+                    200,
+                    r#"[{"id":"10","channel_id":"200","author":{"id":"7","username":"alice"},"content":"hi","timestamp":"2026-10-05T00:00:00.000000+00:00"}]"#
+                        .to_string(),
+                )
+            })
+        }))
+        .await;
+        let (api, _) = api_for(&mock.base);
+        let sent = || mock.requests.lock().unwrap().len();
+        let recent = || {
+            api.recent_messages(ChannelParams {
+                channel_id: "200".into(),
+                limit: 50,
+            })
+        };
+        let first = recent().await.unwrap();
+        assert_eq!(first["source"], "discord");
+        let again = recent().await.unwrap();
+        assert_eq!(sent(), 1);
+        assert_eq!(again["source"], "cache", "{again}");
+        assert_eq!(again["stale"], false);
+        assert_eq!(again["cache_reason"], "answered_within_window");
+        assert!(again["answered_ms_ago"].as_u64().unwrap() < 10_000);
+        assert_eq!(again["messages"], first["messages"]);
+
+        let smaller = api
+            .recent_messages(ChannelParams {
+                channel_id: "200".into(),
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        assert_eq!(smaller["source"], "discord");
+        assert_eq!(sent(), 2);
+        for _ in 0..2 {
+            api.messages_before(BeforeParams {
+                channel_id: "200".into(),
+                before_message_id: "11".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+            api.messages_after(AfterParams {
+                channel_id: "200".into(),
+                after_message_id: "9".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(sent(), 4);
     }
 
     #[tokio::test]

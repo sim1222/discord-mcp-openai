@@ -213,6 +213,14 @@ All variants are in `api/endpoints.rs:24-114`. Query strings are built in
   priority, path and query) send one request and share its answer, error
   included (`coalesced` in the metrics). If the request in flight is dropped,
   a waiting caller sends its own.
+- **Freshness window (`d/fresh_answers.rs`):** `recent_messages`,
+  `messages_before` and `messages_after` keep Discord's answer for 10 s, the
+  web client's least spacing between two refetches of one channel. An
+  identical read within that time (same method, channel, cursor and limit)
+  sends nothing. It gets the same answer back, marked `source: "cache"`,
+  `stale: false`, `cache_reason: "answered_within_window"` and
+  `answered_ms_ago`. A channel the caller may no longer read is not answered
+  from memory. At most 64 answers are kept.
 - **After a rejection (since `d127527`):** after a 401 or a Gateway close
   4004, no new request starts until the process restarts
   (`api/client.rs:345-347`, `389`, `407-438`). Older builds kept sending

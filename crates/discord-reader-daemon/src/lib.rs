@@ -13,6 +13,7 @@ pub(crate) mod cached_reads;
 pub(crate) mod cancellation;
 pub(crate) mod channel_metadata;
 pub(crate) mod credential;
+pub(crate) mod fresh_answers;
 pub mod gateway_holds;
 pub(crate) mod gateway_observation;
 pub(crate) mod inbox_coverage;
