@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 
 use super::tests::{api_for, spawn_mock};
 use crate::rpc::{ReadStateParams, ReaderApi};
-use crate::{DaemonApi, GatewayObservation};
+use crate::{DaemonApi, GatewayObservation, StoreSessionLedger};
+use discord_store::sqlite::gateway_records::GatewayHold;
 
 fn tripwire_api(base: &str, gateway: GatewayObservation) -> (DaemonApi, Arc<discord_store::Store>) {
     let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
@@ -26,7 +27,12 @@ fn tripwire_api(base: &str, gateway: GatewayObservation) -> (DaemonApi, Arc<disc
         2,
     )
     .unwrap();
-    let api = DaemonApi::new(Arc::new(client), Arc::clone(&store), gateway);
+    let api = DaemonApi::new(
+        Arc::new(client),
+        Arc::clone(&store),
+        gateway,
+        super::tests::test_ledger(&store),
+    );
     *api.me_id.lock().unwrap() = Some("7".into());
     (api, store)
 }
@@ -60,7 +66,10 @@ fn skipped() -> Value {
 #[tokio::test]
 async fn enabled_refresh_still_reaches_the_gateway_observer() {
     let mock = spawn_mock(VecDeque::new()).await;
-    let (api, store) = tripwire_api(&mock.base, GatewayObservation::Enabled);
+    let (api, store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::OnDemand),
+    );
     retain_observation(&store, Utc::now());
     let error = api
         .get_read_state(read_state(true, Some("200")))
@@ -73,10 +82,105 @@ async fn enabled_refresh_still_reaches_the_gateway_observer() {
     assert!(mock.requests.lock().unwrap().is_empty());
 }
 
+/// With a hold on record an `on_demand` refresh opens no session: it
+/// answers from the retained observation, the reason naming the hold.
+#[tokio::test]
+async fn on_demand_refresh_with_a_hold_on_record_opens_no_session() {
+    let mock = spawn_mock(VecDeque::new()).await;
+    for (hold, reason) in [
+        (
+            Some(GatewayHold::CredentialRejected),
+            "credential_rejected_on_record",
+        ),
+        (
+            Some(GatewayHold::RequiredAction),
+            "required_action_on_record",
+        ),
+        (None, "gateway_holds_unreadable"),
+    ] {
+        let (api, store) = tripwire_api(
+            &mock.base,
+            GatewayObservation::new(crate::GatewayMode::OnDemand),
+        );
+        retain_observation(&store, Utc::now());
+        let ledger = match hold {
+            Some(hold) => {
+                store
+                    .record_gateway_hold(hold, Some("fp"), Utc::now())
+                    .unwrap();
+                StoreSessionLedger::new(Arc::clone(&store), "fp".into())
+            }
+            None => {
+                let unreadable = discord_store::Store::open_in_memory().unwrap();
+                unreadable
+                    .execute_batch_for_test("DROP TABLE gateway_holds")
+                    .unwrap();
+                StoreSessionLedger::new(Arc::new(unreadable), "fp".into())
+            }
+        };
+        let api = api.with_session_ledger(Arc::new(ledger));
+        let cached = api
+            .get_read_state(read_state(false, Some("200")))
+            .await
+            .unwrap();
+        let refreshed = api
+            .get_read_state(read_state(true, Some("200")))
+            .await
+            .expect("the observer, which would fail for a bot token, is never reached");
+        assert_eq!(refreshed["refresh_skipped"], json!({"reason": reason}));
+        assert_eq!(refreshed["read_state"], cached["read_state"], "{reason}");
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+/// F-1: the API has no ledger but the one it is built with, and `main`
+/// builds that one over the store, which reads the holds on record. Built
+/// that way, `refresh=true` in `on_demand` opens no session while a hold is
+/// on record.
+#[tokio::test]
+async fn an_api_built_as_main_builds_it_keeps_the_short_session_off_a_hold() {
+    let mock = spawn_mock(VecDeque::new()).await;
+    for (hold, reason) in [
+        (
+            GatewayHold::CredentialRejected,
+            "credential_rejected_on_record",
+        ),
+        (GatewayHold::RequiredAction, "required_action_on_record"),
+    ] {
+        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+        store.record_gateway_hold(hold, None, Utc::now()).unwrap();
+        retain_observation(&store, Utc::now());
+        let token = Token::new("FAKE-gateway-switch-token").unwrap();
+        let ledger = Arc::new(StoreSessionLedger::new(
+            Arc::clone(&store),
+            crate::token_fingerprint(&token),
+        ));
+        let client = DiscordClient::with_options(token, TokenKind::Bot, mock.base.clone(), 2)
+            .unwrap()
+            .with_hold_ledger(Arc::clone(&ledger) as _);
+        let api = DaemonApi::new(
+            Arc::new(client),
+            Arc::clone(&store),
+            GatewayObservation::new(crate::GatewayMode::OnDemand),
+            ledger,
+        );
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let refreshed = api
+            .get_read_state(read_state(true, Some("200")))
+            .await
+            .expect("the observer, which would fail for a bot token, is never reached");
+        assert_eq!(refreshed["refresh_skipped"], json!({"reason": reason}));
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn disabled_refresh_answers_from_the_retained_observation_with_the_marker() {
     let mock = spawn_mock(VecDeque::new()).await;
-    let (api, store) = tripwire_api(&mock.base, GatewayObservation::Disabled);
+    let (api, store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+    );
     retain_observation(&store, Utc::now());
     for channel in [Some("200"), None] {
         let cached = api
@@ -108,7 +212,10 @@ async fn disabled_refresh_answers_from_the_retained_observation_with_the_marker(
 #[tokio::test]
 async fn disabled_refresh_with_an_old_observation_answers_stale_unknown_values() {
     let mock = spawn_mock(VecDeque::new()).await;
-    let (api, store) = tripwire_api(&mock.base, GatewayObservation::Disabled);
+    let (api, store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+    );
     retain_observation(&store, Utc::now() - Duration::hours(1));
     let cached = api
         .get_read_state(read_state(false, Some("200")))
@@ -134,7 +241,10 @@ async fn disabled_refresh_with_an_old_observation_answers_stale_unknown_values()
 #[tokio::test]
 async fn disabled_refresh_marks_only_the_page_it_answered() {
     let mock = spawn_mock(VecDeque::new()).await;
-    let (api, store) = tripwire_api(&mock.base, GatewayObservation::Disabled);
+    let (api, store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+    );
     retain_observation(&store, Utc::now());
     for id in ["200", "201"] {
         store
@@ -170,7 +280,10 @@ async fn disabled_refresh_marks_only_the_page_it_answered() {
 #[tokio::test]
 async fn disabled_refresh_without_a_retained_observation_matches_refresh_false() {
     let mock = spawn_mock(VecDeque::new()).await;
-    let (api, _store) = tripwire_api(&mock.base, GatewayObservation::Disabled);
+    let (api, _store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+    );
     let cached = api
         .get_read_state(read_state(false, Some("200")))
         .await
@@ -190,7 +303,10 @@ async fn disabled_refresh_without_a_retained_observation_matches_refresh_false()
 #[tokio::test]
 async fn disabled_refresh_keeps_argument_validation() {
     let mock = spawn_mock(VecDeque::new()).await;
-    let (api, _store) = tripwire_api(&mock.base, GatewayObservation::Disabled);
+    let (api, _store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+    );
     let error = api
         .get_read_state(ReadStateParams {
             refresh: true,
@@ -208,16 +324,30 @@ async fn capabilities_report_the_gateway_observation_setting() {
     let (enabled, store) = api_for(&mock.base);
     *enabled.me_id.lock().unwrap() = Some("7".into());
     let value = enabled.get_capabilities().await.unwrap();
-    assert_eq!(value["gateway_observation"], "enabled");
+    assert_eq!(
+        value["gateway_observation"], "on_demand",
+        "the canonical name"
+    );
     assert_eq!(
         value["methods"]["get_read_state"]["gateway_observation"],
-        "enabled"
+        "on_demand"
     );
+    assert_eq!(
+        value["gateway_session"],
+        json!({"mode":"on_demand","state":null,"required_action_on_record":false,
+            "credential_rejected_on_record":false,"hold_matches_current_token":null,
+            "background_paused_by_required_action":false})
+    );
+    assert_eq!(value["events"]["mode"], "on_demand_ready_snapshot");
+    assert_eq!(value["events"]["continuous_session"], false);
+    assert_eq!(value["read_state"]["source"], "discord_gateway_ready");
+    assert!(value["methods"]["list_dms"].get("session_backed").is_none());
 
     let disabled = DaemonApi::new(
         Arc::clone(&enabled.client),
-        store,
-        GatewayObservation::Disabled,
+        Arc::clone(&store),
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+        super::tests::test_ledger(&store),
     );
     *disabled.me_id.lock().unwrap() = Some("7".into());
     let value = disabled.get_capabilities().await.unwrap();
@@ -226,5 +356,76 @@ async fn capabilities_report_the_gateway_observation_setting() {
         value["methods"]["get_read_state"]["gateway_observation"],
         "disabled"
     );
+    assert_eq!(
+        value["gateway_session"],
+        json!({"mode":"disabled","state":null,"required_action_on_record":false,
+            "credential_rejected_on_record":false,"hold_matches_current_token":null,
+            "background_paused_by_required_action":false})
+    );
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+/// A required action on record from an earlier `persistent` session keeps
+/// background rounds paused in every mode: no READY of this process says
+/// otherwise, so only clearing the record lifts it.
+#[tokio::test]
+async fn a_required_action_on_record_pauses_rounds_in_every_mode() {
+    use crate::GatewayMode;
+    let mock = spawn_mock(VecDeque::new()).await;
+    for mode in [GatewayMode::Disabled, GatewayMode::OnDemand] {
+        let (api, store) = tripwire_api(&mock.base, GatewayObservation::new(mode));
+        store
+            .record_gateway_hold(GatewayHold::RequiredAction, None, Utc::now())
+            .unwrap();
+        let api = api.with_session_ledger(Arc::new(StoreSessionLedger::new(
+            Arc::clone(&store),
+            "fp".into(),
+        )));
+        let error = api
+            .start_account_sync(crate::rpc::AccountSyncParams::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.data.unwrap()["error"]["code"],
+            "gateway_required_action",
+            "{mode:?}"
+        );
+        let ping = api.ping().await.unwrap();
+        assert_eq!(
+            ping["gateway_session"]["background_paused_by_required_action"],
+            true
+        );
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+/// A credential rejection on record is reported in every mode, with
+/// whether it was of the token configured now; it blocks every token.
+#[tokio::test]
+async fn ping_reports_a_credential_rejection_on_record_and_whose_it_was() {
+    let mock = spawn_mock(VecDeque::new()).await;
+    let (api, store) = tripwire_api(
+        &mock.base,
+        GatewayObservation::new(crate::GatewayMode::Disabled),
+    );
+    store
+        .record_gateway_hold(
+            GatewayHold::CredentialRejected,
+            Some("old-token"),
+            Utc::now(),
+        )
+        .unwrap();
+    let api = api.with_session_ledger(Arc::new(StoreSessionLedger::new(
+        Arc::clone(&store),
+        "new-token".into(),
+    )));
+    let ping = api.ping().await.unwrap();
+    assert_eq!(
+        ping["gateway_session"]["credential_rejected_on_record"],
+        true
+    );
+    assert_eq!(ping["gateway_session"]["hold_matches_current_token"], false);
+    let capabilities = api.get_capabilities().await.unwrap();
+    assert_eq!(capabilities["gateway_session"], ping["gateway_session"]);
     assert!(mock.requests.lock().unwrap().is_empty());
 }

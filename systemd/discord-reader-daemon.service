@@ -25,9 +25,12 @@ Environment=DISCORD_TOKEN_KIND=user
 #Environment="DISCORD_BROWSER_USER_AGENT=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
 #Environment=DISCORD_CLIENT_LOCALE=en-US
 #Environment=DISCORD_CLIENT_TIMEZONE=Asia/Tokyo
-# Gateway switch (docs/account-reading-contract.md): `enabled` (default) or
-# `disabled`. `disabled` guarantees the daemon never opens a Gateway session;
+# Gateway mode (docs/account-reading-contract.md, docs/persistent-gateway.md):
+# `on_demand` (default; `enabled` is an alias), `disabled` or `persistent`.
+# `disabled` guarantees the daemon never opens a Gateway session;
 # get_read_state refreshes answer from the retained observation instead.
+# `persistent` keeps one long-lived session per process (user token only);
+# follow the staged rollout in README.md first.
 #Environment=DISCORD_GATEWAY_OBSERVATION=disabled
 # Traffic policy (docs/traffic-policy.md). Thread discovery: `off` (default) or
 # `on` (account sync crawls every channel's thread search). Inventory refresh

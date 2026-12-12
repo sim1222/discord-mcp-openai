@@ -18,8 +18,8 @@ pub struct ReadStateArgs {
     /// Restrict to one channel or thread ID.
     pub channel_id: Option<String>,
     /// Obtain a fresh Gateway READY observation; defaults to true. False reads local observations.
-    /// When the operator disabled Gateway observation, true also reads local observations and the
-    /// result carries refresh_skipped.
+    /// When the operator disabled Gateway observation, or in on_demand mode a Gateway hold is on
+    /// record, true also reads local observations and the result carries refresh_skipped.
     pub refresh: Option<bool>,
     /// Channel rows per page, 1..100, default 50.
     pub limit: Option<u32>,
@@ -97,6 +97,14 @@ impl DiscordReaderTools {
     /// stale, the current discord_mention_count is null (unknown, never zero; observed_mention_sum
     /// then covers zero rows), and last_observed holds the last value seen at fetched_at.
     /// Retrying with refresh=true does not help; check get_capabilities.gateway_observation.
+    /// In on_demand mode a Gateway hold on record (get_capabilities.gateway_session) also keeps
+    /// refresh=true from opening a session: refresh_skipped.reason is credential_rejected_on_record,
+    /// required_action_on_record or gateway_holds_unreadable until the operator clears it.
+    /// In persistent mode the background session answers (source discord_gateway_session) and
+    /// refresh opens nothing. A row the session saw change since Discord stated it (a DM message
+    /// or a mention) has a null count with reason mention_count_changed_since_observation and
+    /// mentions_observed_since_observation {count, basis, is_lower_bound}; when the session is
+    /// not live, refresh_skipped: {"reason":"gateway_session_not_live","session_state":...}.
     #[tool(name = "get_read_state")]
     pub async fn get_read_state(
         &self,
@@ -130,6 +138,9 @@ impl DiscordReaderTools {
     /// it crawls thread-search pages only when the operator sets DISCORD_THREAD_DISCOVERY=on
     /// (get_capabilities reports traffic_policy). list_threads still reads one channel's threads on demand.
     /// Use get_sync_progress(job_id); after restart start a new round from persisted checkpoints.
+    /// While Discord requires an action of the account (get_capabilities
+    /// gateway_session.background_paused_by_required_action), non-dry-run rounds fail with
+    /// gateway_required_action until the operator resolves it and clears the record; retrying does not help.
     #[tool(name = "start_account_sync")]
     pub async fn start_account_sync(
         &self,

@@ -22,6 +22,7 @@ discord-api = { path = "../discord-api" }
 discord-store = { path = "../discord-store" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -31,5 +32,6 @@ tracing-subscriber = { workspace = true }
 discord-store = { path = "../discord-store", features = ["test-support"] }
 futures = { workspace = true }
 tokio-tungstenite = { version = "0.28", default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 rusqlite = { workspace = true }

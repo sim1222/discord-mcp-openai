@@ -657,11 +657,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let conn = self.writer()?;
         let tx = conn.unchecked_transaction()?;
-        for channel in channels
-            .iter()
-            .filter(|c| matches!(c.kind, 0 | 1 | 2 | 3 | 5 | 10 | 11 | 12 | 13))
-        {
-            tx.execute("INSERT INTO account_targets(account_user_id,channel_id,guild_id,parent_id,kind,generation,first_discovered_at,last_seen_at,next_check_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7) ON CONFLICT(account_user_id,channel_id) DO UPDATE SET guild_id=excluded.guild_id,parent_id=excluded.parent_id,kind=excluded.kind,generation=excluded.generation,last_seen_at=excluded.last_seen_at",params![user,channel.id,channel.guild_id,channel.parent_id,channel.kind,generation,at])?;
+        for channel in channels {
+            enroll_target(&tx, user, generation, channel, at)?;
         }
         tx.commit()?;
         Ok(())
@@ -676,6 +673,29 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.writer()?.execute("UPDATE account_inventory SET refreshed_at=?2,status='partial',discovery_json=?3 WHERE generation=?1",params![generation,at,report.to_string()])?;
         Ok(())
+    }
+
+    /// Mark the account's latest inventory as current at `at`: a source that
+    /// keeps the inventory up to date (a live Gateway session) vouches for it
+    /// without a discovery cycle. `refreshed_at` never moves back. Returns
+    /// whether the account has an inventory.
+    pub fn touch_account_inventory(&self, user: &str, at: &str) -> Result<bool, StoreError> {
+        let conn = self.writer()?;
+        let generation: Option<String> = conn
+            .query_row(
+                "SELECT generation FROM account_inventory WHERE account_user_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",
+                [user],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(generation) = generation else {
+            return Ok(false);
+        };
+        conn.execute(
+            "UPDATE account_inventory SET refreshed_at=?2 WHERE generation=?1 AND (refreshed_at IS NULL OR refreshed_at<?2)",
+            params![generation, at],
+        )?;
+        Ok(true)
     }
 
     /// Return the latest generation observed for this account.
@@ -881,8 +901,10 @@ impl Store {
     ///   leaves its turns to the other. Then the most recently active targets.
     ///   - Unseen activity: a target already read whose known last message is
     ///     newer than both the newest message held and the activity a page
-    ///     reaching the newest message looked for. Targets never read are left to
-    ///     the fair lane's never-attempted-first order rather than counted as unseen.
+    ///     reaching the newest message looked for. A target never read counts as
+    ///     unseen only when a Gateway session event reported activity on it above
+    ///     the activity a page already looked for; other never-read targets are
+    ///     left to the fair lane's never-attempted-first order.
     ///   - Direct messages: unseen ones lead, then those whose newest held message
     ///     (known last message, if none is held yet) is within `dm_active_window`
     ///     of `at`, by oldest attempt, because their known activity may not change
@@ -942,14 +964,16 @@ impl Store {
                 SELECT t.*,COALESCE(c.last_message_id,s.last_message_id) AS known_id,
                     COALESCE(CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER),0) AS known,
                     MAX(COALESCE(CAST(t.increment_after AS INTEGER),0),COALESCE(CAST(s.last_synced_message_id AS INTEGER),0)) AS held,
-                    COALESCE(k.through,0) AS checked_through
+                    COALESCE(k.through,0) AS checked_through,
+                    COALESCE(CAST(g.last_message_id AS INTEGER),0) AS observed
                 FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id
                 LEFT JOIN channel_sync s ON s.channel_id=t.channel_id
                 LEFT JOIN checked k ON k.channel_id=t.channel_id
+                LEFT JOIN gateway_channel_activity g ON g.account_user_id=t.account_user_id AND g.channel_id=t.channel_id
                 WHERE t.account_user_id=?1 AND t.history_status!='blocked'
                     AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=t.channel_id)
                     AND (t.next_check_at IS NULL OR t.next_check_at<=?2)),
-             classified AS (SELECT *,held>0 AND known>MAX(held,checked_through) AS unseen,
+             classified AS (SELECT *,(held>0 AND known>MAX(held,checked_through)) OR (held=0 AND observed>checked_through) AS unseen,
                     kind IN (1,3) AS dm,
                     COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0) AS recent,
                     COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active
@@ -1132,6 +1156,26 @@ impl Store {
     pub fn interrupt_account_jobs(&self, at: &str) -> Result<usize, StoreError> {
         Ok(self.writer()?.execute("UPDATE account_sync_jobs SET status='interrupted',updated_at=?1 WHERE status IN ('pending','running')",[at])?)
     }
+}
+
+/// Enroll `channel` as a target of `user` in `generation`, keeping its
+/// checkpoints, when its kind carries messages. Returns whether it was.
+pub(crate) fn enroll_target(
+    conn: &rusqlite::Connection,
+    user: &str,
+    generation: &str,
+    channel: &Channel,
+    at: &str,
+) -> Result<bool, StoreError> {
+    if !matches!(channel.kind, 0 | 1 | 2 | 3 | 5 | 10 | 11 | 12 | 13) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO account_targets(account_user_id,channel_id,guild_id,parent_id,kind,generation,first_discovered_at,last_seen_at,next_check_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7)
+         ON CONFLICT(account_user_id,channel_id) DO UPDATE SET guild_id=excluded.guild_id,parent_id=excluded.parent_id,kind=excluded.kind,generation=excluded.generation,last_seen_at=excluded.last_seen_at",
+        params![user, channel.id, channel.guild_id, channel.parent_id, channel.kind, generation, at],
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -2314,6 +2358,58 @@ mod tests {
     }
 
     #[test]
+    fn never_read_targets_with_session_event_activity_are_unseen() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let backlog = [
+            listed("40", Some("42"), 0, Some("900")),
+            listed("41", Some("42"), 0, Some("800")),
+        ];
+        for channel in &backlog {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", &backlog, "2026-01-01T00:00:00Z")
+            .unwrap();
+        let thread = Channel {
+            parent_id: Some("41".into()),
+            ..listed("70", Some("42"), 11, None)
+        };
+        store
+            .observe_session_channels("me", &[thread], "2026-01-01T00:00:00Z")
+            .unwrap();
+        let lane = |store: &Store| -> Vec<String> {
+            priority_lane(store, "2026-01-02T00:00:00Z", ANY_TIME)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        assert_eq!(
+            lane(&store),
+            ["40", "41", "70"],
+            "READY activity alone is not unseen"
+        );
+        store
+            .raise_channel_activity("me", &[("70".into(), "500".into())], "2026-01-01T00:01:00Z")
+            .unwrap();
+        assert_eq!(lane(&store), ["70", "40", "41"]);
+        store
+            .raise_channel_activity(
+                "other",
+                &[("41".into(), "990".into())],
+                "2026-01-01T00:01:00Z",
+            )
+            .unwrap();
+        assert_eq!(
+            lane(&store)[0],
+            "70",
+            "another account's events do not count"
+        );
+    }
+
+    #[test]
     fn dms_without_unseen_activity_take_turns_in_the_priority_lane() {
         let store = Store::open_in_memory().unwrap();
         store
@@ -2834,6 +2930,37 @@ mod tests {
             },
         );
         assert_eq!(page.channel_ids, vec!["1"]);
+    }
+
+    #[test]
+    fn touching_the_inventory_only_moves_refreshed_at_forward() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(!store
+            .touch_account_inventory("me", "2026-01-02T00:00:00Z")
+            .unwrap());
+        store
+            .begin_account_inventory("me", "g", "2026-01-01T00:00:00Z")
+            .unwrap();
+        store
+            .finish_account_inventory(
+                "g",
+                "2026-01-01T01:00:00Z",
+                &serde_json::json!({"partial":true}),
+            )
+            .unwrap();
+        assert!(store
+            .touch_account_inventory("me", "2026-01-03T00:00:00Z")
+            .unwrap());
+        assert!(store
+            .touch_account_inventory("me", "2026-01-02T00:00:00Z")
+            .unwrap());
+        let inventory = store.account_inventory("me").unwrap().unwrap();
+        assert_eq!(
+            inventory.refreshed_at.as_deref(),
+            Some("2026-01-03T00:00:00Z")
+        );
+        assert_eq!(inventory.status, "partial");
+        assert_eq!(inventory.discovery["partial"], true);
     }
 
     #[test]

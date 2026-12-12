@@ -721,6 +721,8 @@ pub(crate) fn account_sync_options(
         execution_deadline: None,
         traffic: policy,
         clamped,
+        session_inventory: None,
+        known_gone: None,
     })
 }
 

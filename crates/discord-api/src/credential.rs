@@ -95,6 +95,27 @@ struct Slot {
     rotated_at: Option<String>,
 }
 
+/// What [`Credential::reject`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Verdict {
+    /// This call tripped the latch.
+    Tripped(CredentialRejection),
+    /// The latch had tripped before.
+    AlreadyRejected(CredentialRejection),
+    /// The refused token was already superseded, and the current one stands.
+    Superseded,
+}
+
+impl Verdict {
+    /// The rejection in force, if any.
+    pub(crate) fn in_force(self) -> Option<CredentialRejection> {
+        match self {
+            Self::Tripped(rejection) | Self::AlreadyRejected(rejection) => Some(rejection),
+            Self::Superseded => None,
+        }
+    }
+}
+
 /// Owns the token of one client and its terminal rejection.
 pub(crate) struct Credential {
     kind: TokenKind,
@@ -150,24 +171,23 @@ impl Credential {
 
     /// Record that Discord refused the token of `generation`.
     ///
-    /// Returns the rejection now in force. Returns `None` when the refused
-    /// token had already been superseded by a rotation: the current token is
-    /// not judged by an answer to the old one.
-    pub(crate) fn reject(
-        &self,
-        generation: u64,
-        via: RejectionEvidence,
-    ) -> Option<CredentialRejection> {
+    /// A token already superseded by a rotation trips nothing: the current
+    /// token is not judged by an answer to the old one.
+    pub(crate) fn reject(&self, generation: u64, via: RejectionEvidence) -> Verdict {
         // The slot guard orders this against `rotate`; only the log waits for its release.
         let slot = self.read_slot();
         let tripped = (slot.generation == generation)
             .then(|| CredentialRejection { at: now(), via })
             .filter(|rejection| self.rejection.set(rejection.clone()).is_ok());
         drop(slot);
-        if let Some(rejection) = &tripped {
-            log_rejection(&rejection.via);
+        match (tripped, self.rejection.get()) {
+            (Some(rejection), _) => {
+                log_rejection(&rejection.via);
+                Verdict::Tripped(rejection)
+            }
+            (None, Some(rejection)) => Verdict::AlreadyRejected(rejection.clone()),
+            (None, None) => Verdict::Superseded,
         }
-        self.rejection.get().cloned()
     }
 
     /// Adopt a replacement token Discord issued at the READY of a session
@@ -214,18 +234,22 @@ impl GatewayCredential for Credential {
             .map(|active| (active.generation, active.token))
     }
 
-    fn on_ready(&self, generation: u64, replacement: Option<Token>) {
-        if let Some(token) = replacement {
-            if !self.rotate(generation, token) {
-                debug!("READY replacement token not adopted: unchanged, superseded or rejected");
-            }
+    fn on_ready(&self, generation: u64, replacement: Option<Token>) -> u64 {
+        let Some(token) = replacement else {
+            return generation;
+        };
+        if self.rotate(generation, token) {
+            generation + 1
+        } else {
+            debug!("READY replacement token not adopted: unchanged, superseded or rejected");
+            generation
         }
     }
 
     fn on_close(&self, generation: u64, close_code: u16) -> Option<CredentialRejection> {
         (close_code == GATEWAY_AUTHENTICATION_FAILED)
             .then(|| self.reject(generation, RejectionEvidence::Gateway { close_code }))
-            .flatten()
+            .and_then(Verdict::in_force)
     }
 }
 
@@ -267,11 +291,11 @@ mod tests {
     fn rejection_is_terminal_and_first_evidence_wins() {
         let credential = credential();
         let generation = credential.active().unwrap().generation;
-        let first = credential.reject(generation, rest()).unwrap();
-        let second = credential
-            .reject(generation, RejectionEvidence::Gateway { close_code: 4004 })
-            .unwrap();
-        assert_eq!(first, second);
+        let Verdict::Tripped(first) = credential.reject(generation, rest()) else {
+            panic!("the first rejection trips the latch");
+        };
+        let second = credential.reject(generation, RejectionEvidence::Gateway { close_code: 4004 });
+        assert_eq!(second, Verdict::AlreadyRejected(first.clone()));
         assert_eq!(credential.active().unwrap_err(), first);
         assert!(!credential.rotate(generation, Token::new(REPLACEMENT).unwrap()));
         assert_eq!(credential.status().rejection, Some(first));
@@ -286,9 +310,16 @@ mod tests {
         let current = credential.active().unwrap();
         assert_ne!(current.generation, old);
         assert!(current.token.expose() == REPLACEMENT);
-        assert_eq!(credential.reject(old, rest()), None);
+        assert_eq!(credential.reject(old, rest()), Verdict::Superseded);
         assert!(credential.active().is_ok());
-        assert!(credential.reject(current.generation, rest()).is_some());
+        assert!(matches!(
+            credential.reject(current.generation, rest()),
+            Verdict::Tripped(_)
+        ));
+        assert!(matches!(
+            credential.reject(old, rest()),
+            Verdict::AlreadyRejected(_)
+        ));
     }
 
     #[test]
@@ -327,6 +358,23 @@ mod tests {
         );
         assert_eq!(credential.rejection(), Some(&rejection));
         assert_eq!(credential.identify_token().unwrap_err(), rejection);
+    }
+
+    #[test]
+    fn on_ready_reports_the_generation_the_connection_now_holds() {
+        let credential = credential();
+        assert_eq!(credential.on_ready(0, None), 0);
+        assert_eq!(
+            credential.on_ready(0, Some(Token::new(REPLACEMENT).unwrap())),
+            1,
+            "a rotation moves the connection to the new token"
+        );
+        assert_eq!(
+            credential.on_ready(0, Some(Token::new("FAKE-STALE-READY-TOKEN").unwrap())),
+            0,
+            "a stale READY changes nothing"
+        );
+        assert!(credential.on_close(1, 4004).is_some());
     }
 
     #[test]

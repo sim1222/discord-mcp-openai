@@ -1,4 +1,4 @@
-# Account-wide reading contract (tool contract revision 11)
+# Account-wide reading contract (tool contract revision 12)
 
 ## Outcomes and acquisition basis
 
@@ -119,8 +119,11 @@ type ReadStateResult = {
   discord_guild_badge_count: null;
   guild_badge_reason: "browser_aggregation_not_reproduced";
   coverage: AccountCoverage;
-  // Only when refresh=true was asked and the Gateway observation switch is off.
-  refresh_skipped?: {reason: "gateway_observation_disabled"};
+  // Only when refresh=true was asked and no Gateway session was opened for it:
+  // the switch is off, or a hold on record keeps the on_demand one-shot off.
+  refresh_skipped?: {reason: "gateway_observation_disabled"
+    | "credential_rejected_on_record" | "required_action_on_record"
+    | "gateway_holds_unreadable"};
 };
 type AccountCoverage = {
   scope: "account"; account_user_id: string; as_of: string;
@@ -837,6 +840,14 @@ connecting takes its token right before IDENTIFY, so it does not IDENTIFY with a
 rejected credential either. Requests already on the wire still complete. Nothing
 resets the rejection: replace the token and restart the daemon.
 
+The rejection is also put on record at once, in every Gateway observation mode
+(`disabled` included), as the `credential_rejected` hold. The call whose 401
+tripped it answers once the hold is written, or after 1 s at most. A restarted
+daemon then sends no Gateway IDENTIFY, with any token, until the operator clears
+the hold (`discord-reader-daemon gateway-holds clear --hold credential_rejected`);
+`ping` reports it as `gateway_session.credential_rejected_on_record`. REST
+requests with a new token are not held.
+
 Errors use `error_source:"discord"`, `code:"credential_rejected"` and
 `retryable:false`, plus:
 
@@ -884,29 +895,56 @@ sent, such a session simply ends; after IDENTIFY it runs to READY, a close or it
 ### Gateway observation switch
 
 The daemon environment variable `DISCORD_GATEWAY_OBSERVATION` decides whether
-the daemon may open a Discord Gateway session at all.
+and how the daemon may open Discord Gateway sessions.
 
 | Value | Effect |
 |---|---|
-| `enabled` (default; unset or empty means this) | `get_read_state(refresh=true)` opens one short Gateway session, as described above |
+| `on_demand` (default; unset, empty or `enabled` means this) | `get_read_state(refresh=true)` opens one short Gateway session, as described above |
 | `disabled` | The daemon never opens a Gateway session, whatever a client asks |
+| `persistent` | One long-lived session per process, started at startup; never a short one. User tokens only. See [Persistent Gateway session](#persistent-gateway-session-revision-12) |
 
 - Matching ignores case and surrounding spaces. Any other value stops startup,
-  and the error names the variable. Startup logs `gateway_observation`.
-- `get_read_state` is the only Gateway user. Every observation goes through one
-  gate that holds the setting, so `disabled` is enforced at that single point,
-  not by each caller. Clippy enforces the single point:
-  `crates/discord-reader-daemon/clippy.toml` disallows
-  `AccountObserver::observe_account`, the daemon's `lib.rs` and `main.rs` deny
-  `clippy::disallowed_methods`, and only the gate allows it. `cargo clippy`
-  therefore fails on any other call.
+  and the error names the variable; so does `persistent` with
+  `DISCORD_TOKEN_KIND=bot`. Startup logs `gateway_observation`.
+- `enabled` stays an accepted alias of `on_demand`, but is no longer reported:
+  since revision 12, `get_capabilities.gateway_observation` reports the
+  canonical name, `on_demand`, `disabled` or `persistent`. A scheduler that
+  compared against `"enabled"` must compare against `"on_demand"`.
+- Every Gateway session goes through one gate that holds the setting:
+  `observe` opens short sessions (`on_demand` only) and `start_session` starts
+  the persistent one (`persistent` only, once per gate). Clippy enforces the
+  single point: `crates/discord-reader-daemon/clippy.toml` disallows
+  `AccountObserver::observe_account` and
+  `GatewaySessionStarter::start_gateway_session`, the daemon's `lib.rs` and
+  `main.rs` deny `clippy::disallowed_methods`, and only the gate's two methods
+  allow them. `cargo clippy` therefore fails on any other call.
 - The switch covers the daemon process only. The `discord-api` example
   `observe_account`, or any other tool holding the token, still opens a Gateway
-  session when run.
+  session when run. The example reads no holds and counts against no
+  IDENTIFY cap: never run it with the production token.
+- The gate opens one short session at a time. A session keeps the gate until
+  it has ended, its socket closed, also when its caller stopped waiting; the
+  next `refresh=true` waits, then checks the holds on record, so it sees a
+  hold the previous session recorded.
 - With `disabled`, `get_read_state(refresh=true)` is not an error. It answers
   from the retained observation exactly as `refresh=false` does, and adds
   `refresh_skipped: {"reason":"gateway_observation_disabled"}`. The daemon logs
   each skipped refresh.
+- With `on_demand`, a hold on record keeps the one-shot off the same way: no
+  connection is opened and no IDENTIFY is sent, and the answer carries
+  `refresh_skipped.reason` naming the hold: `credential_rejected_on_record`
+  (a 4004 or a REST 401 on record), `required_action_on_record` (Discord required an
+  action of the account), or `gateway_holds_unreadable` (the record could not
+  be read at startup; it counts as on record). A running daemon keeps the
+  holds it read at startup and those it learned since, so a held refusal
+  lasts until the operator stops the daemon, clears the hold
+  (`discord-reader-daemon gateway-holds clear`) and starts it again; an
+  unreadable record lasts until a restart reads it.
+- The one-shot records what it meets before it answers: a 4004 or a
+  credential rejection latched during or before it as
+  `credential_rejected_on_record`, and a READY carrying a required action as
+  `required_action_on_record`. The next `refresh=true` is then refused with
+  that reason, also after a restart.
 - Without a retained observation it answers as `refresh=false` does in that
   case: rows are `unobserved`, `complete:false`, plus the same marker.
 - The marker is on that answer only. In snapshot mode, the later cursor pages
@@ -934,15 +972,148 @@ the daemon may open a Discord Gateway session at all.
     DMs active within the last 7 days take turns in the priority lane, so each
     is read within a bounded number of rounds without waiting for the
     inventory; quieter DMs are read on the fair lane's turns.
-- `get_capabilities` reports `gateway_observation: "enabled" | "disabled"` at
-  the top level and under `methods.get_read_state` (since tool contract
-  revision 9).
+- `get_capabilities` reports `gateway_observation` at the top level and under
+  `methods.get_read_state` (since tool contract revision 9; the canonical
+  names since revision 12).
 - After changing the setting, verify it took effect: `get_capabilities` reports
   the expected `gateway_observation`, and the startup log has
   `gateway_observation="disabled"`. If the field is missing, an older binary is
   running and the switch has no effect. A misspelled variable name is ignored
-  and leaves the default, `enabled`. With Docker Compose, rebuild with
+  and leaves the default, `on_demand`. With Docker Compose, rebuild with
   `docker compose up -d --build`; the service is built locally.
+
+### Persistent Gateway session (revision 12)
+
+With `DISCORD_GATEWAY_OBSERVATION=persistent` one Gateway session runs in the
+background for the life of the process, as a web client left open and away
+would. It only updates the local cache: it never sends anything but
+heartbeats, IDENTIFY and RESUME, and no event triggers a REST request. The
+design is [persistent-gateway.md](persistent-gateway.md).
+
+- **Liveness.** The session is *live* while it is ready and has heard from
+  Discord within two heartbeat intervals plus 5 s, and the cache writer works:
+  it has not panicked and its last 3 writes did not all fail.
+  Values are as of the last frame received while ready (`as_of`).
+- **`ping` and `get_capabilities`** report `gateway_session`, from memory only:
+  `{"mode","state","state_reason","state_since","live","as_of",
+  "session_started_at","session_age_seconds","last_live_at","resumes",
+  "identifies_last_24h","identify_cap_per_24h","next_attempt_at","last_close",
+  "heartbeat":{"opcode","interval_ms","last_ack_at"},
+  "required_action_present","required_action_on_record",
+  "credential_rejected_on_record","hold_matches_current_token",
+  "background_paused_by_required_action","last_event_at","events",
+  "malformed_events","store":{"pending","write_errors",
+  "consecutive_write_errors","stalled","activity_unknown_channel",
+  "last_flush_at","internal_error"}}`.
+  `state` is `connecting`, `ready`, `resuming`, `backing_off`, `capped`,
+  `held`, `stopped_fatal` or `stopped`. `state_reason` includes
+  `identify_spacing`, `identify_cap_reached`, `identify_without_ready`,
+  `identify_log_unavailable`, `credential_rejected_on_record`,
+  `required_action_on_record`, `gateway_holds_unreadable` (the holds could
+  not be read at startup; it lasts until a restart reads them),
+  `session_lock_held`, `credential_rejected`,
+  `required_action`, `ready_unparsable`, `close_<code>` and
+  `internal_error`. A required action in READY or in
+  `USER_REQUIRED_ACTION_UPDATE` closes the session with 1000 and stops it
+  (`stopped_fatal`, `required_action`); it does not reconnect in this
+  process. `required_action_present` is `true`, `false`, or `null` while the
+  session does not know.
+  `credential_rejected_on_record` is true while a credential rejection (a
+  4004 or a REST 401) is on record, and `required_action_on_record` while a required
+  action is: while either is, no IDENTIFY is sent in any mode, with any
+  token, a new token file included, until the operator clears it
+  (`discord-reader-daemon gateway-holds clear --hold credential_rejected` or
+  `--hold required_action`, the latter after resolving the action in a
+  browser). No READY clears a hold.
+  `hold_matches_current_token` is `true` when the
+  rejection was recorded for the token in the secret file now, `false` when
+  for another, and `null` without a rejection or without a recorded
+  fingerprint; it is information only. An unreadable record counts as on
+  record.
+  `events` counts a fixed set of dispatch names plus `other`. In the other
+  modes the object is `{"mode": ..., "state": null}` plus
+  `required_action_on_record`, `credential_rejected_on_record`,
+  `hold_matches_current_token` and `background_paused_by_required_action`.
+- **`get_read_state`** never opens a session, whatever `refresh` says. It
+  answers from the session (`source: "discord_gateway_session"`) once the
+  session has had a READY in this process, else from the retained
+  observation.
+  - `discord_mention_count` stays Discord-stated: from READY or `MESSAGE_ACK`,
+    never counted locally. A row the session saw change since Discord stated it
+    (a message in a DM, a mention of the account, `@everyone` or one of its
+    roles, or activity without a message body) has `availability:"partial"`,
+    `discord_mention_count: null`, reason
+    `mention_count_changed_since_observation`, and
+    `mentions_observed_since_observation: {"count": k, "basis":
+    "message_create_events_since_observation", "is_lower_bound": true}`.
+    `last_read_message_id` stays Discord's.
+  - **Regression against `on_demand`, stated.** After a DM message or a mention
+    the count is null until Discord acks or the next READY; the lower bound says
+    how many such messages the session saw. In `on_demand` mode `refresh=true`
+    returns Discord's exact count.
+  - When the session is not live, the answer adds
+    `refresh_skipped: {"reason":"gateway_session_not_live","session_state": ...}`.
+- **Inbox `read_status`** uses the same session read states.
+- **`list_dms`** answers from the session while it is live, with no REST:
+  `source:"gateway_session"`, `as_of`, `participants_known:true`,
+  `session_backed:true`. A recipient without a known name has `name: null`.
+  The session also saves the DM list snapshot, so a restarted process answers
+  from the cache within the interval. That snapshot uses the ordinary DM
+  entry, whose participant name falls back to the user id when no name is
+  known (a known residual).
+- **`get_member`** for the account answers from the session while live,
+  `source:"gateway_session"`, with `nick`, `joined_at` and role names.
+- **`get_me`** answers from the session's user (READY, then `USER_UPDATE`).
+  Before the first READY it waits up to 5 s while the session is `connecting`,
+  then falls back to `GET /users/@me` once per process.
+- **`start_account_sync`**:
+  - while the session is live, or was live within the inventory refresh
+    interval (also in an earlier process, from the persisted session record of
+    the same account), discovery is skipped:
+    `inventory_refresh_skipped: {"reason":"gateway_session_inventory","last_refreshed_at","refresh_interval_seconds","session_state"}`.
+    An account without an inventory, and explicit `channel_ids` scopes, still
+    discover; explicit `channel_ids` never report the session skip;
+  - while live, targets the session proves gone are not selected, and the
+    report counts them:
+    `skipped_known_gone: {"left_guild","deleted_channel","deleted_thread"}`.
+    A left guild, a deleted channel or thread, or a non-thread channel absent
+    from a guild whose channel list was complete is gone. An unavailable or
+    unknown guild, a guild with an unparsed channel (also from a later
+    channel event), a thread judged by absence and a DM never are. Nothing is
+    deleted from the cache;
+  - in every mode, while a required action is on record
+    (`required_action_on_record`) or the live session sees one
+    (`required_action_present: true`), a non-dry-run `start_account_sync`
+    fails with code `gateway_required_action`
+    (`gateway_session.background_paused_by_required_action` is true). A
+    restart keeps rounds paused until the operator clears the record; a
+    READY without an action does not resume them. Cached reads keep
+    working.
+- **Coverage.** While live, `active_threads_unobserved` is replaced by the
+  narrower `active_threads_without_guild_subscription` (no guild subscriptions
+  are sent). A live session keeps the inventory's `refreshed_at` current, so
+  `inventory_stale` stays false.
+- **`get_capabilities`** in this mode: `events.mode:"persistent_session"`,
+  `events.continuous_subscription:false`, `events.continuous_session:true`,
+  `events.reason:"guild_subscriptions_not_sent"`;
+  `read_state.source` and `methods.get_read_state.source`
+  `discord_gateway_session`; `client_afk.identify_presence` is the away form
+  `{"status":"idle","since":"identify_time","activities":[],"afk":true}` with
+  `supported:false`, `enabled:false`, `reason:"identify_presence_only"` and
+  `presence_updates_sent:false` (the away state is only sent once, in
+  IDENTIFY; whether Discord then routes pushes to the phone is unverified);
+  `methods.list_dms.session_backed:true`; and one more limitation. In the other
+  modes `events.continuous_session` is false and nothing else changes.
+
+**Revision 12 notes.** `gateway_observation` reports `on_demand` instead of
+`enabled` (the variable still accepts `enabled`); `gateway_session` is new in
+`ping` and `get_capabilities`; `events.continuous_session` is new; the
+persistent mode adds the fields above. The schema version is 8. Revision 12
+is not released yet, so `credential_rejected_on_record`,
+`hold_matches_current_token`, the `refresh_skipped.reason` values that
+name a hold, the `required_action` and `required_action_on_record` state
+reasons, and holds that only an operator clears join it rather than a
+revision 13.
 
 ### Traffic policy switches
 
@@ -986,7 +1157,7 @@ Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
 - `get_capabilities` reports
   `traffic_policy: {"thread_discovery", "inventory_refresh_interval_seconds"}`
   at the top level, and `methods.start_account_sync.defaults` and `.ceilings`
-  (tool contract revision 11).
+  (since tool contract revision 11).
 
 Request counts before and after are in [traffic-policy.md](traffic-policy.md).
 
