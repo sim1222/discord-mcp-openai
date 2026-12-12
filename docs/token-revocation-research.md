@@ -28,9 +28,11 @@ account disabled after token reuse).
 
 ## 0. Summary
 
-**One new hard fact.** The daemon's TLS is not "unknown bot TLS". It is,
-byte for byte at the JA4 level, the TLS of Discord's own new Rust desktop
-client, Phoenix [M]/[S]:
+**One new hard fact.** The daemon's TLS is not "unknown bot TLS". It has
+the same JA4 as Discord's own new Rust desktop client, Phoenix [M]/[S]. The
+ClientHellos are not identical: ours puts X25519MLKEM768 first and sends
+an ML-KEM key share as well as x25519, so it is about 1.2 KB larger
+(§2.1).
 
 | Connection | Daemon (rustls 0.23.45, aws-lc-rs) [M] | Phoenix stable, client 687742 [S] |
 |---|---|---|
@@ -46,15 +48,16 @@ Edge (or `Discord Reader`)", not "a scripting library's TLS".
 
 **The client side has not changed.** `Cargo.lock` has pinned rustls
 0.23.45, reqwest 0.13.5 (HTTP/1.1 only) and, since `a9d8e00` (2026-10-10),
-tokio-tungstenite 0.28 for every commit [L]. Tokens #1 and #2 lived on
-the same TLS, the same IP and, for #3, the same `reader` identity. A
-cause that explains "#1/#2 lived, #3–#5 died" therefore needs a change. Only
-two candidates exist:
+tokio-tungstenite 0.28 for every commit [L]. Tokens #1 and #2 lived with
+the same TLS and the same IP as #3–#5, and with the same `reader`
+identity as #3. A cause that explains "#1/#2 lived, #3–#5 died" therefore
+needs a change. Only two candidates exist:
 
 - **A state change on our side of Discord's ledger:** #2 was revoked on
-  2026-12-10 between 02:17 and 02:47 UTC. The daemon then sent about 33 h
-  of 401 traffic (about 2,000 discovery and 3,150 round requests) before
-  #3 [L, daemon-request-behavior.md §5.3].
+  2026-12-10 between 02:17 and 02:47 UTC. The daemon then sent 401 traffic
+  for about 29 h until #3 was loaded (12-10 02:47 → 12-11 07:37), and on
+  to 12-11 12:04: about 2,000 discovery and 3,150 round requests in all
+  [L, daemon-request-behavior.md §5.3].
 - **A change on Discord's side around 2026-12-10:** Phoenix early access
   was announced that day (21:44 UTC) [S]. The web bundle carries two
   per-user experiments named `2026-12-super-lettuce` and
@@ -80,13 +83,20 @@ two candidates exist:
    fails fact 1 or a recorded fact.
 
 **Recommended next step.** No more IDENTIFY with this account for now.
-First the zero-token checks in §5 step 0: the Devices list, whether the
-#4/#5 windows were open, `X-Discord-TC`. Then let token #6 run REST-only at
-the stage-1 volume. As of 19:41 UTC on 12-12 it had sent nothing [coordinator],
-so the REST-vs-IDENTIFY question is still open. If the operator owns a
-second account, the most informative single test is §5 test T1:
-the unchanged daemon on that account. It separates "this account" from
-"this daemon" without spending one more token of the main account.
+
+1. **Time-sensitive:** token #6 had sent nothing as of 19:41 UTC on 12-12
+   [coordinator]. Before its first request, the operator confirms in
+   Settings → Devices that its session still exists. That makes #6 a free
+   login-only control. Any scheduled RPC caller that reaches the reader
+   first spends the control.
+2. The other zero-token checks in §5 step 0: the Devices list for #3–#5,
+   whether the #4/#5 windows were open, `X-Discord-TC`.
+3. Then let #6 run REST-only at the stage-1 volume. That answers the
+   REST-vs-IDENTIFY question, which is still open.
+4. If the operator owns a second account, §5 test T1 (the unchanged daemon
+   on that account) costs no main-account token. If that token survives,
+   the cause is this account's state. If it dies, the cause is the daemon
+   or the shared IP.
 
 ---
 
@@ -101,7 +111,7 @@ the unchanged daemon on that account. It separates "this account" from
 | ~2026-11-28 | Token #2 loaded; about 96 IDENTIFYs a day plus the thread-search crawl | [L] daemon-request-behavior.md |
 | 2026-12-02 / 12-03 | discord-client-rs #24 publishes Phoenix TLS/H2 fingerprints; dpys #951 asks for them | [S] |
 | 2026-12-10 02:17–02:47 | Token #2 rejected during a scheduled run | [L] daemon-request-behavior.md §5.3 |
-| 2026-12-10 → 12-11 12:04 | About 33 h of 401 traffic from the daemon with dead #2 | [L] ibid. |
+| 2026-12-10 02:47 → 12-11 12:04 | 401 traffic from the daemon with dead #2: about 29 h before #3 was loaded, about 33 h in all | [L] ibid. |
 | 2026-12-10 21:44 | MacRumors: Phoenix early access for Nitro subscribers "over the next few days" | [S] |
 | 2026-12-11 07:37 | Token #3 (reader, one-shot). READY 07:37:49; all 401 by 07:47:54. Taken from an **InPrivate** window that was **closed before the server started** | [L]/operator via coordinator |
 | 2026-12-11 20:19 | Web build 693686 goes live (`Last-Modified` of `/login`) | [L] |
@@ -136,15 +146,18 @@ the `/login` HTML (`858a4c45…dcd264`), all fetched 2026-12-12 19:26 UTC.
 | REST JA4 | `t13d1517h2_8daaf6152771_…` [S] | `t13d1011h2_61a7ad8aa9b6_0d308c48d2a3` [S] | `t13d1011h1_61a7ad8aa9b6_0d308c48d2a3` [M] | same [M] |
 | GREASE, extension shuffling | yes / yes [S, FoxIO] | no / yes [S] | no / yes (order differed on all 3 captures) [M] | same |
 | `supported_groups` order | X25519MLKEM768 first [I] | `29,23,24,4588` (X25519 first, ML-KEM last) [S] | `4588,29,23,24` (rustls `prefer-post-quantum`, a default feature) [M] | same |
+| `key_share` entries | X25519MLKEM768 + x25519 [I] | x25519 only [S] | X25519MLKEM768 (1,216 bytes) + x25519 (32 bytes) [M] | same |
+| ClientHello record size | over 1.5 KB with its ML-KEM share [I] | about 255 bytes: ours without the 1,220-byte ML-KEM entry [I] | 1,475 bytes (Gateway), 1,486 bytes (REST with `http2`) [M] | same |
 | REST HTTP version | h2 (or h3 via `alt-svc: h3`) [L header]/[I] | HTTP/2 [S] | **HTTP/1.1 only** (reqwest built without `http2`, no `h2` crate in the lock) [L] | same |
 | HTTP/2 SETTINGS | Chrome's [I] | `2:0;4:2097152;5:16384;6:16384\|5177345\|0\|m,s,a,p` [S] = hyper 1.x defaults (5 MiB conn window, 2 MiB stream, 16 KiB frame and header list) [L hyper source] | none (HTTP/1.1) | none |
 | WebSocket HTTP version | HTTP/1.1 (a new connection to a host the page has no H2 connection to) [I] | HTTP/1.1 [S] | HTTP/1.1 [L] | HTTP/1.1 |
-| REST cookies | `__dcfduid`, `__sdcfduid` (set by `/login`, 5 years), plus Cloudflare cookies [L headers] | not recorded | **none** [L] | none |
+| REST cookies | `__dcfduid`, `__sdcfduid` (set by `/login`, 5 years) [L headers]; Cloudflare's own cookies too, likely [I] | not recorded | **none** [L] | none |
 | REST `Accept-Encoding` | `gzip, deflate, br, zstd` [I] | `zstd,gzip,deflate,br` [S] | none (reqwest without decoders) [L] | none |
 
-**Reading [I].** At the TLS layer the daemon is indistinguishable from
-Phoenix on the Gateway, and differs from Phoenix only in ALPN on REST. It
-is plainly not Chromium on either. The browser profile claims Edge 159 in
+**Reading [I].** By JA4 the daemon is Phoenix on the Gateway, and differs
+from Phoenix only in ALPN on REST. A finer look (group order, the ML-KEM
+key share, about 1.2 KB of size) still tells them apart. It is plainly not
+Chromium on either connection. The browser profile claims Edge 159 in
 every header and property. A server that keys on JA4 sees "Phoenix
 transport, Edge claims". Before Phoenix shipped, that JA4 meant "some
 rustls program".
@@ -211,11 +224,12 @@ From build 693686 [L]:
    (stored as `installation_id_v3`). Without an installation id it then
    fetches installation experiments.
 2. **Login.** `POST /auth/login` with `X-Fingerprint`, after the CAPTCHA
-   here. `LOGIN_SUCCESS` stores the token and drops the fingerprint
-   [`web@12032876`].
-3. **IDENTIFY follows at once** on the main socket with `installation_id`,
-   `qos_token`, presence and capabilities 1767421. `SESSION_START_CLIENT`
-   is tracked at the same moment [`web@7684431`]; `/science` batches follow.
+   here [`/auth/login` path: I]. `LOGIN_SUCCESS` stores the token and drops
+   the fingerprint [`web@12032876`].
+3. **IDENTIFY follows** on the main socket with `installation_id`,
+   `qos_token`, presence and capabilities 1767421 [L]. That it follows
+   within about a second of login is [I]. `SESSION_START_CLIENT` is tracked
+   in the same function [`web@7684431`]; `/science` batches follow.
 4. **Every later page load with a stored token** opens the socket from an
    inline script in the HTML, before the main bundle runs, and sends the
    fast-connect IDENTIFY [`login@32050`–`32900`, `fc@32232`]. **No REST
@@ -302,15 +316,38 @@ reputation alone. Login and daemon share one IP here.
 
 ### 3.5 Late-2026 reports of tokens dying at the first IDENTIFY
 
-**None found.** dpys's latest token issue is #950 (REST, IP change).
-discord.js-selfbot-v13's tracker has been quiet since 2025-10. arikawa's
-newest token issue is from 2024. endcord, dissent, abaddon, discordo and
-discord-client-rs have no report of logouts or 4004 since 2026-12-01. The
-trackers are small and the window since 12-10 is two days, so this is weak
-evidence. Most of those clients use their own TLS (Python OpenSSL, Go,
-C++), so their silence argues against a broad rule against non-browser
+**None found.**
+
+- dpys's latest token issue is #950 (REST, IP change).
+- discord.js-selfbot-v13's tracker has been quiet since 2025-10.
+- arikawa's newest token issue is from 2024.
+- endcord, dissent, abaddon, discordo and discord-client-rs have no issue
+  about logouts or 4004 since 2026-12-01. abaddon #432 (2026-11-11/12, two
+  users) is a connect failure shown only in screenshots, so it cannot be
+  read.
+- The GitHub Discussions of dpys and discordo have nothing since 12-01;
+  endcord has none.
+- No project called "discord-self" was found.
+
+The trackers are small and the window since 12-10 is two days, so this is
+weak evidence. Most of those clients use their own TLS (Python OpenSSL,
+Go, C++). Their silence argues against a broad rule against non-browser
 TLS. It says nothing about a rule aimed at rustls/Phoenix JA4 with
 non-Phoenix claims.
+
+**Instant 4004 revocation does exist as a mechanism**, for spam-like
+actions. These are dpys Discussions:
+
+| Discussion | Date | What happened |
+|---|---|---|
+| [#938](https://github.com/dolfies/discord.py-self/discussions/938) | 2026-08-17 | After a solver-passed hCaptcha, "the exact second it executes `await target_user.send()`, the websocket drops and the token gets permanently revoked with a 4004 error". The maintainer blames the solver's poor CAPTCHA solutions |
+| [#932](https://github.com/dolfies/discord.py-self/discussions/932) | 2026-07-15 | "u get a dm for violation and get limited for some time + email to reset pass + token revoke" |
+| [#910](https://github.com/dolfies/discord.py-self/discussions/910) | 2026-04-22 | logged out at once after a solver-assisted action, and asked to verify by email; repeated, suspended |
+
+These show that Discord revokes a token within a second of an action it
+scores, without any email in #938. The trigger in all three is an active
+action (DM, friend request) after a low-trust CAPTCHA. Our daemon only
+reads, but its login passed a CAPTCHA too [I].
 
 ---
 
@@ -323,22 +360,26 @@ them.
 
 | Rank | Hypothesis | Fact 1 | Fact 2 | What changed | Evidence for | Against |
 |---|---|---|---|---|---|---|
-| 1 | **H-A. Account or account-plus-IP risk state.** After #2 was revoked and the daemon then sent ~33 h of 401s, Discord treats any session of this account that shows a non-official-client signal as stolen | yes: risk was low then | yes, under every profile, and faster each time | #2's revocation and the 401 storm [L, confirmed] | the escalating lifetimes; #3 followed the InPrivate-and-close practice and still died; dpys #930 ("suspicious activity detection"); the login CAPTCHA shows Discord already rates the login risky | no email, lock or reset (#930 had one); no source documents such a state [I] |
+| 1 | **H-A. Account or account-plus-IP risk state.** After #2 was revoked and the daemon then sent ~29 h of 401s before #3, Discord treats any session of this account that shows a non-official-client signal as stolen | yes: risk was low then | yes, under every profile, and faster each time | #2's revocation and the 401 storm [L, confirmed] | the escalating lifetimes; #3 followed the InPrivate-and-close practice and still died; dpys #930 ("suspicious activity detection"); the login CAPTCHA shows Discord already rates the login risky | no email, lock or reset (#930 had one); no source documents such a state [I] |
 | 2 | **H-B. A server-side rule from about 2026-12-10** that revokes a session whose transport contradicts its claim (now that Phoenix ships rustls, "rustls JA4 + Edge/Reader claims" is a clean signal) | yes: before the rule | yes | the rule, dated by #2's death (12-10 02:17–02:47) and the Phoenix rollout (announced 12-10 21:44) [I] | timing; dpys maintainer: Cloudflare scores Gateway traffic; Phoenix-JA4 identity is new in December | two date points; no public report; silence from non-impersonating clients weakens the broad version (§3.5); #2 died before the public Phoenix announcement |
 | 3 | **H-C. Per-context rejection, not revocation.** Discord refuses the token from the daemon's context; the token stays valid elsewhere | — | — | — | dpys #950 | the 90-minute retry of #5 also got 4004, but from the same context |
 | 4 | **H-D. Concurrent use** with the open browser tab | only if the browser was closed for #1/#2 | **no for #3**: window closed before the server started; unknown for #4/#5 | — | dpys #930, endcord FAQ | operator fact for #3 |
 | 5 | **H-E. IP reputation alone** | no: same IP for #1/#2 | — | only if the 401 storm worsened the IP's score, which folds into H-A | CAPTCHAs at login | the browser on the same IP works |
 | 6 | **H-F. Stale build, missing or impossible IDENTIFY fields** (§2.3) | no: the reader IDENTIFY had fewer fields and lived | not for #3 (reader) | only via H-B | userdoccers/dpys "matters to anti-abuse" | #3 |
 | 7 | **H-G. READY `auth_token` rotation, op 40** | — | no | — | — | #5's READY had no `auth_token`; #4 died before any heartbeat; #5's retry got 4004 |
+| 8 | **H-H. The session dies by itself**, without the daemon (a risky login revoked later) | — | untested | — | the login CAPTCHA | #3–#5 were each valid at first use and died within seconds to minutes of the daemon's first use; untested only because no token was ever left unused |
 
 **How H-A and H-B differ in prediction.**
 
-- Under H-A, a clean second account with the *unchanged* daemon survives;
-  REST-only #6 may die too, because any non-official signal counts; waiting
-  may help.
-- Under H-B, the clean account dies at its first IDENTIFY as well; REST-only
-  #6 survives if the rule sits on the Gateway; a transport-consistent client
+- Under account-keyed H-A, a clean second account with the *unchanged*
+  daemon survives. REST-only #6 may die too, because any non-official
+  signal counts. Waiting may help.
+- Under H-B, the clean account dies at its first IDENTIFY as well. REST-only
+  #6 survives if the rule sits on the Gateway. A transport-consistent client
   survives.
+- Under IP-keyed H-A, the clean account also dies, because it would share
+  the IP. A death of the second account therefore cannot separate H-B from
+  IP-keyed H-A. Only its survival is a clean result.
 
 **What #4 says.** `GET /users/@me` returned 200, and the IDENTIFY 7 s later
 got 4004. Either the REST call triggered an asynchronous revocation within
@@ -362,7 +403,8 @@ to account action, §3.2) and **implementation cost**.
 
 | Check | Who | Confirms | Rejects |
 |---|---|---|---|
-| Settings → Devices in the operator's own client: are the sessions created for #3, #4 and #5 still listed? | operator | listed and the token works in that browser → **H-C**: the daemon's context is refused, the account is fine | gone → revoked (H-A or H-B) |
+| **Time-sensitive. Token #6 before its first request:** is its session still listed under Settings → Devices (and the window still logged in, if it was left open)? Keep every RPC caller, including scheduled ones, away from the reader until this is checked | operator | listed → #6 is a valid login-only control, and step 1 can tell "the first REST killed it" from "it was dead already" | gone → **H-H**: sessions from these logins die by themselves |
+| Settings → Devices in the operator's own client: are the sessions created for #3, #4 and #5 still listed? #3's InPrivate window is gone, so for #3 only this list applies | operator | listed, and for #4/#5 the token still works in its window if one is open → **H-C**: the daemon's context is refused, the account is fine | gone → revoked (H-A or H-B) |
 | Were the #4/#5 InPrivate windows still open when the daemon started? | operator | open → H-D possible for #4/#5 | closed → H-D out everywhere |
 | Is the operator's everyday session (other devices) unaffected? | operator | unaffected → the rule is per session, not "revoke the account" | — |
 | DevTools: does REST carry `X-Discord-TC: sl-v1`? Also a HAR with WebSocket frames from one fresh InPrivate login, `Authorization` and cookies stripped | operator | present → the operator is in a December experiment bucket the daemon never matches (weak support for H-B); the HAR turns §2's [I] rows into recorded facts | absent → drop the lettuce line |
@@ -413,11 +455,16 @@ thing. Two coherent targets exist; a mix is worse than either.
 **2b. Phoenix-consistent (matches the transport we already have).**
 
 - Enable reqwest's `http2`, which gives Phoenix's REST JA4 [M] and,
-  through hyper's defaults, Phoenix's H2 SETTINGS [L/S]. Set the rustls
-  key-exchange order to Phoenix's (X25519 first). Ask for `zstd-stream`.
-  Send Phoenix's properties, `qos_token` `"CgIIAQ=="`, op 40
-  `active:true`, capabilities 1767421.
-- Cost: small to medium (a zstd stream decoder, properties, a profile).
+  through hyper's defaults, Phoenix's H2 SETTINGS [L/S].
+- Configure the rustls provider's key-exchange groups as Phoenix has them:
+  X25519, P-256, P-384, X25519MLKEM768. Without `prefer-post-quantum`
+  ordering, the key share becomes x25519 only and the ClientHello drops by
+  about 1.2 KB (§2.1). Both connections need it, so the WebSocket needs its
+  own `rustls::ClientConfig` passed to tokio-tungstenite.
+- Ask for `zstd-stream`. Send Phoenix's properties, `qos_token`
+  `"CgIIAQ=="`, op 40 `active:true`, capabilities 1767421.
+- Cost: small to medium (a zstd stream decoder, a TLS config, properties, a
+  profile).
 - Caveats [I]:
   - the token comes from an Edge login, so the session's client info would
     jump from Edge to "Discord Client", the #930 pattern;
@@ -430,11 +477,23 @@ thing. Two coherent targets exist; a mix is worse than either.
 report. If step 1 points at the Gateway, prefer 2a, because it agrees with
 the login that created the session.
 
+**Verdicts on the partial fixes named in the task.** Each is cheap, but
+none is worth a token on its own:
+
+- **Build number and IDENTIFY fields only** (693686, capabilities 1767421,
+  `qos_token`, `installation_id`, op 41). #3 died while claiming no web
+  client at all, so these fields cannot be the whole cause (H-F). They also
+  leave the transport saying "Phoenix". They belong inside 2a or 2b.
+- **`zlib-stream` only.** The same argument applies. Tokens #1 and #2 lived
+  without it for about 30 and 12 days. It is part of 2a.
+- **op 1 instead of op 40.** Already done in `d0e5a26`; #4 died before any
+  heartbeat, so the heartbeat was not the trigger (H-G).
+
 ### Step 3. Token-risking tests, one token each, ordered by information per token
 
-| Test | What it costs | Confirms | Rejects |
+| Test | What it costs | One result means | The other result means |
 |---|---|---|---|
-| **T1. A second account the operator owns, unchanged daemon** (browser profile, one-shot, same server). It risks that account's token, none of the main account's. Note that the two accounts would share an IP | operator consent; no code | dies at first IDENTIFY → **H-B** (the daemon is the trigger) | lives for days → **H-A** (this account's state) |
+| **T1. A second account the operator owns, unchanged daemon** (browser profile, one-shot, same server). It risks that account's token, none of the main account's. Note that the two accounts would share an IP | operator consent; no code | lives for days → **account-keyed H-A** (this account's state) | dies at first IDENTIFY → **H-B, or an IP-keyed H-A** (the accounts share the IP); this outcome cannot separate the two |
 | **T2. Real Chromium on the server** (headed under Xvfb, a persistent profile, InPrivate-equivalent fresh login, window kept as the only client) | a few hours of setup; one main-account token | dies → no fingerprint work can help: H-A or IP. Stop Gateway work | lives → the daemon's client-level fingerprint is the trigger; go to T3 |
 | **T3. Step 2's consistent client**, fresh InPrivate login, window closed, first IDENTIFY after a quiet hour | step 2's cost; one main-account token | lives ≥ 7 days → H-B/H-F, fixed | dies → H-A, or a signal not yet matched (cookies, installation id, `/science`) |
 | **T4. Headless browser holding the Gateway** for the daemon (last resort): the daemon reads READY and dispatches from a real Chromium page through CDP | large: a browser process, a bridge, ongoing upkeep; one token | — | — |
