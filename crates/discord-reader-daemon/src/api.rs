@@ -341,13 +341,18 @@ impl DaemonApi {
     /// Serve reads through `client` and `store` under the default
     /// [`TrafficPolicy`](crate::TrafficPolicy); `gateway_observation`
     /// decides whether `get_read_state` may open a Gateway session.
+    ///
+    /// The API reports and honours the Gateway holds of `ledger`, and a
+    /// short session records there what it learns. Give the client the same
+    /// ledger (`DiscordClient::with_hold_ledger`) so a REST 401 counts here
+    /// at once, and the persistent session too.
     pub fn new(
         client: SharedDiscordClient,
         store: Arc<Store>,
         gateway_observation: GatewayObservation,
+        ledger: Arc<crate::StoreSessionLedger>,
     ) -> Self {
         let traffic = crate::traffic_policy::TrafficPolicy::default();
-        let ledger = Arc::new(crate::StoreSessionLedger::unread(Arc::clone(&store)));
         Self {
             channels: Self::channel_directory(&client, &store, &traffic),
             client,
@@ -373,12 +378,10 @@ impl DaemonApi {
         self
     }
 
-    /// Report and honour the Gateway holds of `ledger`, and record there
-    /// what a short session learns. Give the client the same ledger
-    /// (`DiscordClient::with_hold_ledger`) so a REST 401 counts here at once.
-    /// Without it, nothing counts as on record until a short session records
-    /// a hold.
-    pub fn with_session_ledger(mut self, ledger: Arc<crate::StoreSessionLedger>) -> Self {
+    /// Replace the ledger, for a test that records holds after building the
+    /// API.
+    #[cfg(test)]
+    pub(crate) fn with_session_ledger(mut self, ledger: Arc<crate::StoreSessionLedger>) -> Self {
         self.holds = ledger.holds_on_record();
         self.ledger = ledger;
         self
@@ -3190,10 +3193,13 @@ pub(crate) mod tests {
                     .get_sync_progress(SyncProgressParams { job_id: id.clone() })
                     .await
                     .unwrap();
+                // The next start needs the job's permit, released after the
+                // terminal status is visible (§12).
                 if matches!(
                     progress["progress"]["status"].as_str(),
                     Some("finished" | "partial" | "failed")
-                ) {
+                ) && api.account_sync_lock.try_lock().is_ok()
+                {
                     break progress;
                 }
                 tokio::task::yield_now().await;
@@ -3478,8 +3484,9 @@ pub(crate) mod tests {
         let (base, _) = api_for(&mock.base);
         let api = DaemonApi::new(
             base.client,
-            store,
+            Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         *api.me_id.lock().unwrap() = Some("7".into());
         let error = api
@@ -3565,8 +3572,9 @@ pub(crate) mod tests {
             let (base, _) = api_for(&mock.base);
             let api = DaemonApi::new(
                 base.client,
-                store,
+                Arc::clone(&store),
                 crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+                test_ledger(&store),
             );
             *api.me_id.lock().unwrap() = Some("7".into());
             let error = api
@@ -3752,6 +3760,7 @@ pub(crate) mod tests {
             base_api.client,
             Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         let started = api
             .start_sync(SyncStartParams {
@@ -4165,7 +4174,26 @@ pub(crate) mod tests {
         (api_with_store(base, Arc::clone(&store)), store)
     }
 
+    /// A ledger over `store` for a test API; it reads the holds on record.
+    pub(super) fn test_ledger(store: &Arc<discord_store::Store>) -> Arc<crate::StoreSessionLedger> {
+        Arc::new(crate::StoreSessionLedger::new(
+            Arc::clone(store),
+            "test-fingerprint".into(),
+        ))
+    }
+
     pub(super) fn api_with_store(base: &str, store: Arc<discord_store::Store>) -> DaemonApi {
+        let ledger = test_ledger(&store);
+        api_with_ledger(base, store, ledger)
+    }
+
+    /// [`api_with_store`] with a ledger built earlier, e.g. before every
+    /// reader of `store` was leased.
+    pub(super) fn api_with_ledger(
+        base: &str,
+        store: Arc<discord_store::Store>,
+        ledger: Arc<crate::StoreSessionLedger>,
+    ) -> DaemonApi {
         let client = DiscordClient::with_options(
             Token::new(SECRET).unwrap(),
             TokenKind::User,
@@ -4177,6 +4205,7 @@ pub(crate) mod tests {
             Arc::new(client),
             store,
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            ledger,
         )
     }
 
@@ -4204,6 +4233,7 @@ pub(crate) mod tests {
             base_api.client,
             Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         *api.me_id.lock().unwrap() = Some("7".into());
         let filter = InboxFilter {
@@ -4845,6 +4875,7 @@ pub(crate) mod tests {
             Arc::clone(&api.client),
             Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         let resumed = restarted
             .get_sync_progress(SyncProgressParams { job_id: id })
@@ -4962,8 +4993,9 @@ pub(crate) mod tests {
         .unwrap();
         let browser = DaemonApi::new(
             Arc::new(client),
-            store,
+            Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         *browser.me_id.lock().unwrap() = Some("7".into());
         let value = browser.get_capabilities().await.unwrap();
@@ -5320,8 +5352,9 @@ pub(crate) mod tests {
         let (base_api, _) = api_for(&mock.base);
         let api = DaemonApi::new(
             base_api.client,
-            store,
+            Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         let response = crate::rpc::dispatch(
             &api,
@@ -5357,8 +5390,9 @@ pub(crate) mod tests {
         let (base_api, _) = api_for(&mock.base);
         let api = DaemonApi::new(
             base_api.client,
-            store,
+            Arc::clone(&store),
             crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            test_ledger(&store),
         );
         let response = crate::rpc::dispatch(
             &api,

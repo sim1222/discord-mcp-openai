@@ -554,7 +554,7 @@ and no existing row.
 
 | Table | Holds | Written by |
 |---|---|---|
-| `gateway_identifies(identified_at, ready, stable)` | one row per IDENTIFY admitted (removed again if op 2 was certainly not sent); `ready` once its READY parsed; `stable` once the session lasted long enough to count as healthy | the session, before every IDENTIFY; the rolling 24-hour cap (6) and the two-without-READY rule are counted from it. `gateway-holds clear --hold identify_without_ready` deletes the rows of the last 24 h after the newest READY one that never reached READY |
+| `gateway_identifies(identified_at, ready, stable, waived)` | one row per IDENTIFY admitted (removed again if op 2 was certainly not sent); `ready` once its READY parsed; `stable` once the session lasted long enough to count as healthy; `waived` once an operator waived it for the two-without-READY rule | the session, before every IDENTIFY; the rolling 24-hour cap (6) and the spacing count every row, the two-without-READY rule skips waived rows. `gateway-holds clear --hold identify_without_ready` marks `waived` the rows of the last 24 h after the newest READY one that never reached READY, and keeps them |
 | `gateway_holds(hold, token_fingerprint, recorded_at)` | `credential_rejected` (a 4004 or another credential rejection; the secret-file token's 16-hex-digit SHA-256 prefix is kept for information, never the token) and `required_action` (Discord requires an action of the account; it also pauses background rounds). Either blocks every IDENTIFY in any mode, with any token, until an operator clears it; no READY clears it | the persistent session and the `on_demand` one-shot; read at every IDENTIFY admission and at startup. List and clear them with `discord-reader-daemon gateway-holds list` / `clear --hold …` while the daemon is stopped ([persistent-gateway.md](persistent-gateway.md) §9) |
 | `gateway_read_states(account_user_id, channel_id, observed_at, row_json)` | the read-state rows that changed since the retained observation was saved, one per channel | the cache writer, at most once a minute; a newer observation deletes the rows it supersedes |
 | `gateway_sessions(account_user_id, record_json, updated_at)` | the last session record per account: `last_live_at`, state, `session_started_at`, `identifies_last_24h`, `required_action_present` | the cache writer, on state changes, every 10 minutes and at shutdown |
@@ -577,6 +577,11 @@ and no existing row.
   own objects and the version 7 history row exists, but upgrading again
   later fails: recording version 8 in `schema_migrations` a second time
   violates its primary key. No such path is tested.
+- **`waived` was added inside version 8.** Version 8 was not released before
+  the column was added, so it keeps its number. A database created by an
+  earlier version 8 build lacks `gateway_identifies.waived` and is refused at
+  open as an incompatible schema; restore the version 7 backup taken by that
+  build and upgrade again.
 - **The session lock.** In `persistent` mode the daemon holds an exclusive
   transaction on a sidecar SQLite file, `<database>.gateway-session.lock`, so
   that only one process per database runs a Gateway session. The file is

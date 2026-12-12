@@ -117,9 +117,10 @@ fn clear(
         OperatorHold::RequiredAction => GatewayHold::RequiredAction,
         OperatorHold::CredentialRejected => GatewayHold::CredentialRejected,
         OperatorHold::IdentifyWithoutReady => {
-            let cleared = store.clear_unready_gateway_identifies(since)?;
+            let waived = store.waive_unready_gateway_identifies(since)?;
             return Ok(format!(
-                "cleared {cleared} IDENTIFYs without READY; {APPLY}\n"
+                "waived {waived} IDENTIFYs without READY; they still count for the daily cap \
+                 and the spacing; {APPLY}\n"
             ));
         }
     };
@@ -259,7 +260,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            text.starts_with("cleared 2 IDENTIFYs without READY"),
+            text.starts_with("waived 2 IDENTIFYs without READY"),
             "{text}"
         );
         let store = Store::open(&path).unwrap();
@@ -267,19 +268,22 @@ mod tests {
             .gateway_hold(GatewayHold::RequiredAction)
             .unwrap()
             .is_none());
-        let left: Vec<_> = store
+        let kept: Vec<_> = store
             .gateway_identifies_since(at("2026-12-01T00:00:00Z"))
             .unwrap()
             .into_iter()
-            .map(|entry| (entry.at, entry.ready))
+            .map(|entry| (entry.at, entry.ready, entry.waived))
             .collect();
         assert_eq!(
-            left,
+            kept,
             [
-                (at("2026-12-10T00:00:00Z"), false),
-                (at("2026-12-12T00:00:00Z"), true)
+                (at("2026-12-10T00:00:00Z"), false, false),
+                (at("2026-12-12T00:00:00Z"), true, false),
+                (at("2026-12-12T01:00:00Z"), false, true),
+                (at("2026-12-12T02:00:00Z"), false, true)
             ],
-            "an IDENTIFY outside the window defers nothing and stays"
+            "waived IDENTIFYs stay and still count for the cap and the spacing; \
+             one outside the window defers nothing and is left as it was"
         );
         drop(store);
         let again = run(&path, HoldsCommand::Clear(OperatorHold::RequiredAction)).unwrap();

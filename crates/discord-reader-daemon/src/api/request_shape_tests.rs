@@ -345,7 +345,12 @@ fn api_observing(base: &str, gateway: GatewayObservation) -> DaemonApi {
         2,
     )
     .unwrap();
-    let api = DaemonApi::new(Arc::new(client), store, gateway);
+    let api = DaemonApi::new(
+        Arc::new(client),
+        Arc::clone(&store),
+        gateway,
+        super::tests::test_ledger(&store),
+    );
     *api.me_id.lock().unwrap() = Some("7".into());
     api
 }

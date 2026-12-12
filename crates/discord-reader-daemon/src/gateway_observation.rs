@@ -56,6 +56,8 @@ pub(crate) enum ShortObservation {
 pub struct GatewayObservation {
     mode: GatewayMode,
     session_started: AtomicBool,
+    /// Held by a short session until its task ends: one at a time.
+    short_session: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GatewayObservation {
@@ -63,6 +65,7 @@ impl GatewayObservation {
         Self {
             mode,
             session_started: AtomicBool::new(false),
+            short_session: Arc::default(),
         }
     }
 
@@ -79,6 +82,10 @@ impl GatewayObservation {
     /// `ledger` has no hold on record; otherwise refuse without touching
     /// `observer`, so no IDENTIFY is sent. A hold the short session meets
     /// is recorded in `ledger`.
+    ///
+    /// One short session at a time: a session keeps the gate until its task
+    /// ends, also when its caller stopped waiting, and the next one checks
+    /// the holds only once it has the gate.
     #[allow(clippy::disallowed_methods)]
     pub(crate) async fn observe<O: AccountObserver>(
         &self,
@@ -88,27 +95,32 @@ impl GatewayObservation {
         if self.mode != GatewayMode::OnDemand {
             return ShortObservation::Refused("gateway_observation_disabled");
         }
+        let gate = Arc::clone(&self.short_session).lock_owned().await;
         if let Some(hold) = ledger.holds_on_record().identify_refusal() {
             return ShortObservation::Refused(hold);
         }
         let holds: Arc<dyn HoldLedger> = Arc::clone(ledger) as _;
-        ShortObservation::Observed(observer.observe_account(holds).await)
+        ShortObservation::Observed(observer.observe_account(holds, gate).await)
     }
 
     /// Start the persistent session through `starter` in `persistent` mode,
     /// the first time only; otherwise return `None` without touching
-    /// `starter`.
+    /// `starter`. The database's session lock is taken first, so this
+    /// process holds it from the start, also if the session stops before
+    /// its first IDENTIFY.
     #[allow(clippy::disallowed_methods)]
     pub fn start_session<S: GatewaySessionStarter>(
         &self,
         starter: &S,
-        ledger: Arc<dyn SessionLedger>,
+        ledger: &Arc<StoreSessionLedger>,
         config: SessionConfig,
     ) -> Option<Result<SessionHandle, SessionStartError>> {
         if self.mode != GatewayMode::Persistent || self.session_started.swap(true, Ordering::SeqCst)
         {
             return None;
         }
+        ledger.take_session_lock();
+        let ledger: Arc<dyn SessionLedger> = Arc::clone(ledger) as _;
         Some(starter.start_gateway_session(ledger, config))
     }
 }
@@ -134,12 +146,38 @@ mod tests {
         fn observe_account(
             &self,
             holds: Arc<dyn HoldLedger>,
+            _lease: impl Send + 'static,
         ) -> impl Future<Output = Result<AccountObservation, ObservationError>> + Send {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(hold) = self.learns {
                 holds.record_hold(hold, chrono::Utc::now()).unwrap();
             }
             async { Err(ObservationError::Timeout) }
+        }
+    }
+
+    /// A short session whose caller gives up after its IDENTIFY: the
+    /// session goes on in its own task, keeps the lease, and records
+    /// `learns` when released.
+    struct AbandonedSession {
+        learns: Hold,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl AccountObserver for AbandonedSession {
+        fn observe_account(
+            &self,
+            holds: Arc<dyn HoldLedger>,
+            lease: impl Send + 'static,
+        ) -> impl Future<Output = Result<AccountObservation, ObservationError>> + Send {
+            let release = self.release.lock().unwrap().take().unwrap();
+            let learns = self.learns;
+            tokio::spawn(async move {
+                let _ = release.await;
+                holds.record_hold(learns, chrono::Utc::now()).unwrap();
+                drop(lease);
+            });
+            std::future::pending()
         }
     }
 
@@ -164,7 +202,7 @@ mod tests {
             Arc::new(discord_store::Store::open_in_memory().unwrap()),
             "fp".into(),
         );
-        gate.start_session(starter, Arc::new(ledger), SessionConfig::default())
+        gate.start_session(starter, &Arc::new(ledger), SessionConfig::default())
             .is_some()
     }
 
@@ -296,6 +334,70 @@ mod tests {
         assert_eq!(starter.calls.load(Ordering::SeqCst), 1);
         let other = GatewayObservation::new(GatewayMode::Persistent);
         assert!(start(&other, &starter), "gates do not share the flag");
+    }
+
+    /// A short session whose caller gave up keeps the gate until its task
+    /// ends; the next one waits, then sees the hold the first recorded.
+    #[tokio::test]
+    async fn a_short_session_keeps_the_gate_after_its_caller_gave_up() {
+        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+        let ledger = Arc::new(StoreSessionLedger::new(store, "fp".into()));
+        let gate = GatewayObservation::new(GatewayMode::OnDemand);
+        let (release, released) = tokio::sync::oneshot::channel();
+        let first = AbandonedSession {
+            learns: Hold::RequiredAction,
+            release: std::sync::Mutex::new(Some(released)),
+        };
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            gate.observe(&first, &ledger),
+        )
+        .await;
+        assert!(gave_up.is_err(), "the first caller stopped waiting");
+
+        let next = CountingObserver::default();
+        let mut second = std::pin::pin!(gate.observe(&next, &ledger));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), second.as_mut())
+                .await
+                .is_err(),
+            "waits while the first session runs"
+        );
+        assert_eq!(next.calls.load(Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        assert!(matches!(
+            second.await,
+            ShortObservation::Refused("required_action_on_record")
+        ));
+        assert_eq!(next.calls.load(Ordering::SeqCst), 0, "no second IDENTIFY");
+    }
+
+    /// The persistent session holds the database's session lock from its
+    /// start, also when it stops before its first admission.
+    #[test]
+    fn a_persistent_start_takes_the_session_lock_at_once() {
+        for (mode, taken) in [
+            (GatewayMode::Persistent, true),
+            (GatewayMode::OnDemand, false),
+            (GatewayMode::Disabled, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cache.sqlite3");
+            let store = Arc::new(discord_store::Store::open(&path).unwrap());
+            let ledger = Arc::new(StoreSessionLedger::new(store, "fp".into()));
+            let starter = CountingStarter::default();
+            GatewayObservation::new(mode).start_session(
+                &starter,
+                &ledger,
+                SessionConfig::default(),
+            );
+            let other = discord_store::Store::open(&path).unwrap();
+            assert_eq!(
+                other.try_gateway_session_lock().unwrap().is_none(),
+                taken,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

@@ -88,8 +88,8 @@ async fn a_rest_401_puts_a_credential_hold_on_record_in_every_mode() {
             Arc::new(client),
             Arc::clone(&store),
             GatewayObservation::new(mode),
-        )
-        .with_session_ledger(Arc::clone(&ledger));
+            Arc::clone(&ledger),
+        );
         assert!(
             !api.ping().await.unwrap()["gateway_session"]["credential_rejected_on_record"]
                 .as_bool()

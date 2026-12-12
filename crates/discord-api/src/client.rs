@@ -712,6 +712,7 @@ impl AccountObserver for DiscordClient {
     async fn observe_account(
         &self,
         holds: Arc<dyn crate::gateway_session::HoldLedger>,
+        lease: impl Send + 'static,
     ) -> Result<AccountObservation, ObservationError> {
         if self.credential.kind() != TokenKind::User {
             return Err(ObservationError::Unsupported);
@@ -727,7 +728,7 @@ impl AccountObserver for DiscordClient {
             )));
         }
         let credential: Arc<dyn GatewayCredential> = Arc::clone(&self.credential) as _;
-        crate::account_observation::observe(credential, &self.profile, holds).await
+        crate::account_observation::observe(credential, &self.profile, holds, lease).await
     }
 }
 
@@ -1822,7 +1823,10 @@ mod tests {
             let mock = MockDiscord::start(|_| unauthorized()).await;
             mock.client.execute(messages("1")).await.unwrap_err();
             let holds = Arc::new(test_gateway::RecordedHolds::default());
-            let result = mock.client.observe_account(Arc::clone(&holds) as _).await;
+            let result = mock
+                .client
+                .observe_account(Arc::clone(&holds) as _, ())
+                .await;
             assert!(
                 matches!(result, Err(ObservationError::CredentialRejected(_))),
                 "{result:?}"
@@ -1917,7 +1921,7 @@ mod tests {
             let started = Instant::now();
             let error = mock
                 .client
-                .observe_account(Arc::new(test_gateway::RecordedHolds::default()))
+                .observe_account(Arc::new(test_gateway::RecordedHolds::default()), ())
                 .await
                 .unwrap_err();
             assert!(matches!(error, ObservationError::CredentialRejected(_)));
@@ -1961,6 +1965,8 @@ mod tests {
         }
 
         impl crate::gateway_session::HoldLedger for HoldingLedger {
+            fn note_hold(&self, _hold: crate::gateway_session::Hold) {}
+
             fn record_hold(
                 &self,
                 _hold: Hold,

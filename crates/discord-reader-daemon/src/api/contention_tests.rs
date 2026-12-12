@@ -13,7 +13,7 @@ use discord_api::types::{Guild, Message};
 use discord_store::Store;
 use serde_json::json;
 
-use super::tests::{api_with_store, spawn_mock};
+use super::tests::{api_with_ledger, api_with_store, spawn_mock, test_ledger};
 use crate::rpc::{ChangedChannelsParams, ChannelParams, GuildIdParams, ReaderApi, SearchParams};
 
 fn wire(id: &str) -> serde_json::Value {
@@ -82,6 +82,7 @@ fn seeded_cache(seed: &[&str]) -> (tempfile::TempDir, Arc<Store>) {
 struct BusyReaders {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
+    ledger: Arc<crate::StoreSessionLedger>,
     release: std::sync::mpsc::Sender<()>,
     holder: std::thread::JoinHandle<()>,
 }
@@ -89,6 +90,8 @@ struct BusyReaders {
 impl BusyReaders {
     fn start(seed: &[&str], hold: Duration) -> Self {
         let (dir, store) = seeded_cache(seed);
+        // The ledger reads the holds on record, so it is built before the leases.
+        let ledger = test_ledger(&store);
         let (release, released) = std::sync::mpsc::channel::<()>();
         let (leased_tx, leased) = std::sync::mpsc::channel();
         let holder = {
@@ -105,6 +108,7 @@ impl BusyReaders {
         Self {
             _dir: dir,
             store,
+            ledger,
             release,
             holder,
         }
@@ -215,7 +219,11 @@ async fn list_channels_deadline_fires_while_a_long_write_holds_the_cache() {
 #[tokio::test]
 async fn search_deadline_fires_while_every_reader_is_leased() {
     let busy = BusyReaders::start(&["10"], Duration::from_secs(4));
-    let api = api_with_store("http://127.0.0.1:9", Arc::clone(&busy.store));
+    let api = api_with_ledger(
+        "http://127.0.0.1:9",
+        Arc::clone(&busy.store),
+        Arc::clone(&busy.ledger),
+    );
     let params: SearchParams = serde_json::from_value(json!({"query": "body"})).unwrap();
     assert_deadline_fires(Duration::from_millis(500), api.search_messages(params)).await;
     busy.release();
@@ -224,7 +232,11 @@ async fn search_deadline_fires_while_every_reader_is_leased() {
 #[tokio::test]
 async fn changed_channels_deadline_fires_while_every_reader_is_leased() {
     let busy = BusyReaders::start(&["10"], Duration::from_secs(4));
-    let api = api_with_store("http://127.0.0.1:9", Arc::clone(&busy.store));
+    let api = api_with_ledger(
+        "http://127.0.0.1:9",
+        Arc::clone(&busy.store),
+        Arc::clone(&busy.ledger),
+    );
     let params: ChangedChannelsParams = serde_json::from_value(json!({})).unwrap();
     assert_deadline_fires(
         Duration::from_millis(500),
@@ -237,7 +249,11 @@ async fn changed_channels_deadline_fires_while_every_reader_is_leased() {
 #[tokio::test]
 async fn local_state_deadline_fires_while_every_reader_is_leased() {
     let busy = BusyReaders::start(&[], Duration::from_secs(4));
-    let api = api_with_store("http://127.0.0.1:9", Arc::clone(&busy.store));
+    let api = api_with_ledger(
+        "http://127.0.0.1:9",
+        Arc::clone(&busy.store),
+        Arc::clone(&busy.ledger),
+    );
     *api.me_id.lock().unwrap() = Some("7".into());
     let params: crate::local_state::GapListParams = serde_json::from_value(json!({})).unwrap();
     assert_deadline_fires(Duration::from_millis(500), api.get_account_gaps(params)).await;
@@ -247,7 +263,11 @@ async fn local_state_deadline_fires_while_every_reader_is_leased() {
 #[tokio::test]
 async fn an_expired_cache_budget_is_a_retryable_cache_error() {
     let busy = BusyReaders::start(&[], Duration::from_secs(4));
-    let api = api_with_store("http://127.0.0.1:9", Arc::clone(&busy.store));
+    let api = api_with_ledger(
+        "http://127.0.0.1:9",
+        Arc::clone(&busy.store),
+        Arc::clone(&busy.ledger),
+    );
     let error = api
         .on_cache(Duration::from_millis(100), |store| {
             store.guilds().map_err(super::store_error)

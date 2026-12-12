@@ -53,6 +53,9 @@ pub struct LoggedIdentify {
     pub ready: bool,
     /// Its session stayed ready for 10 minutes.
     pub stable: bool,
+    /// An operator waived it for the rule on IDENTIFYs without READY. It was
+    /// sent, so the daily cap and the spacing still count it.
+    pub waived: bool,
 }
 
 /// Why the next IDENTIFY has to wait, as the session's policy decided it
@@ -98,10 +101,13 @@ impl Hold {
 
 /// Keeps [`Hold`]s across restarts. A persistent session and a short
 /// observation both record what they learn here.
-///
-/// Calls are blocking; callers make them off their task, bounded.
 pub trait HoldLedger: Send + Sync {
-    /// Record `hold`, learned at `at`.
+    /// Count `hold` in this process at once. Never blocks; called before the
+    /// hold is recorded.
+    fn note_hold(&self, hold: Hold);
+
+    /// Record `hold`, learned at `at`. Blocking; callers make it off their
+    /// task, bounded.
     fn record_hold(&self, hold: Hold, at: DateTime<Utc>) -> Result<(), LedgerError>;
 }
 
@@ -596,7 +602,8 @@ pub(crate) fn identify_not_before(logged: &[LoggedIdentify], jitter: f64) -> Opt
 /// The IDENTIFY policy: whether the IDENTIFYs `logged` in the `window`
 /// ending at `now` defer the next one. The daily cap and the IDENTIFYs
 /// without READY defer it until an entry leaves the window; otherwise the
-/// spacing after the last one applies.
+/// spacing after the last one applies. Waived entries count for the cap
+/// and the spacing, not for the rule on IDENTIFYs without READY.
 pub(crate) fn identify_deferral(
     logged: &[LoggedIdentify],
     now: DateTime<Utc>,
@@ -620,7 +627,12 @@ pub(crate) fn identify_deferral(
             reason: "identify_cap_reached",
         });
     }
-    let unready = &newest_first[..MAX_IDENTIFIES_WITHOUT_READY.min(newest_first.len())];
+    let counted: Vec<&LoggedIdentify> = newest_first
+        .iter()
+        .copied()
+        .filter(|entry| !entry.waived)
+        .collect();
+    let unready = &counted[..MAX_IDENTIFIES_WITHOUT_READY.min(counted.len())];
     if unready.len() == MAX_IDENTIFIES_WITHOUT_READY && unready.iter().all(|entry| !entry.ready) {
         return Some(Deferral {
             until: leaves(unready[MAX_IDENTIFIES_WITHOUT_READY - 1].at),
@@ -814,10 +826,20 @@ async fn release_late_admission(ledger: &Arc<dyn SessionLedger>, at: DateTime<Ut
     }
 }
 
-/// Record `hold`, learned at `at`, waiting up to [`SETTLE_TIMEOUT`] for the
-/// write. A write past that keeps running and lands unless the store fails
-/// or the process exits first.
-pub(crate) async fn record_hold(ledger: Arc<dyn HoldLedger>, hold: Hold, at: DateTime<Utc>) {
+/// Note `hold` in `ledger` at once, then record it, learned at `at`: the
+/// returned future waits up to [`SETTLE_TIMEOUT`] for the write. A write
+/// past that keeps running and lands unless the store fails or the process
+/// exits first.
+pub(crate) fn record_hold(
+    ledger: Arc<dyn HoldLedger>,
+    hold: Hold,
+    at: DateTime<Utc>,
+) -> impl Future<Output = ()> + Send {
+    ledger.note_hold(hold);
+    async move { settle_hold(ledger, hold, at).await }
+}
+
+async fn settle_hold(ledger: Arc<dyn HoldLedger>, hold: Hold, at: DateTime<Utc>) {
     let write = tokio::task::spawn_blocking(move || ledger.record_hold(hold, at));
     match tokio::time::timeout(SETTLE_TIMEOUT, write).await {
         Ok(Ok(Ok(()))) => info!(hold = hold.name(), "gateway hold recorded"),
@@ -1806,6 +1828,7 @@ mod tests {
                 at,
                 ready: false,
                 stable: false,
+                waived: false,
             });
             Ok(Admission::Admitted)
         }
@@ -1826,6 +1849,8 @@ mod tests {
     }
 
     impl HoldLedger for MemoryLedger {
+        fn note_hold(&self, _hold: Hold) {}
+
         fn record_hold(&self, hold: Hold, _at: DateTime<Utc>) -> Result<(), LedgerError> {
             self.hold_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = self.hold_gate.lock().unwrap().as_ref() {
@@ -2063,6 +2088,7 @@ mod tests {
             at,
             ready: true,
             stable,
+            waived: false,
         }
     }
 
@@ -2891,6 +2917,7 @@ mod tests {
             at: t0 + chrono::Duration::minutes(minutes),
             ready: false,
             stable: false,
+            waived: false,
         };
         let now = t0 + chrono::Duration::hours(1);
         assert_eq!(
@@ -2909,6 +2936,72 @@ mod tests {
             None,
             "a READY in between resets it"
         );
+    }
+
+    /// An operator waived two IDENTIFYs without READY: they no longer defer
+    /// the next one by that rule, but they were sent, so the daily cap and
+    /// the spacing still count them.
+    #[test]
+    fn waived_identifies_skip_the_without_ready_rule_but_count_for_cap_and_spacing() {
+        let t0: DateTime<Utc> = BASE.parse().unwrap();
+        let day = chrono::Duration::hours(24);
+        let entry = |minutes: i64, waived: bool| LoggedIdentify {
+            at: t0 + chrono::Duration::minutes(minutes),
+            ready: false,
+            stable: false,
+            waived,
+        };
+        let later = t0 + chrono::Duration::hours(1);
+        assert_eq!(
+            identify_deferral(&[entry(0, true), entry(1, true)], later, day, 6, 0.0),
+            None
+        );
+        assert_eq!(
+            identify_deferral(
+                &[entry(0, true), entry(1, true), entry(2, false)],
+                later,
+                day,
+                6,
+                0.0
+            ),
+            None,
+            "one new failure after the waived ones is spacing only"
+        );
+        let again = identify_deferral(
+            &[
+                entry(0, true),
+                entry(1, true),
+                entry(2, false),
+                entry(3, false),
+            ],
+            later,
+            day,
+            6,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(again.reason, "identify_without_ready");
+        assert_eq!(
+            again.until,
+            t0 + chrono::Duration::minutes(2) + day + chrono::Duration::seconds(1)
+        );
+
+        let soon = t0 + chrono::Duration::minutes(2);
+        let spaced =
+            identify_deferral(&[entry(0, true), entry(1, true)], soon, day, 6, 0.0).unwrap();
+        assert_eq!(spaced.reason, "identify_spacing");
+        assert_eq!(
+            spaced.until,
+            t0 + chrono::Duration::minutes(1) + chrono::Duration::seconds(120)
+        );
+
+        let mut six: Vec<_> = (0..6).map(|minutes| entry(minutes, minutes < 2)).collect();
+        for answered in &mut six[2..] {
+            answered.ready = true;
+        }
+        let capped = identify_deferral(&six, later, day, 6, 0.0).unwrap();
+        assert_eq!(capped.reason, "identify_cap_reached");
+        assert_eq!(capped.until, t0 + day + chrono::Duration::seconds(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3394,6 +3487,7 @@ mod tests {
             at: base,
             ready: true,
             stable: false,
+            waived: false,
         });
         let started = Instant::now();
         let mut h = start_jittered(

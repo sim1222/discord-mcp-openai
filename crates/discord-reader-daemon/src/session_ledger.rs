@@ -56,19 +56,6 @@ impl StoreSessionLedger {
         }
     }
 
-    /// A ledger that read no holds and knows no token: nothing counts as on
-    /// record until this process records a hold. For an API that was given
-    /// no ledger.
-    pub(crate) fn unread(store: Arc<Store>) -> Self {
-        Self {
-            store,
-            fingerprint: String::new(),
-            holds: Arc::default(),
-            lock: Mutex::new(None),
-            admission_limit: ADMISSION_LIMIT,
-        }
-    }
-
     /// Bound admissions by `limit` instead of the default, below the
     /// session's ledger timeout.
     pub fn with_admission_limit(mut self, limit: Duration) -> Self {
@@ -79,6 +66,16 @@ impl StoreSessionLedger {
     /// The holds on record as this ledger last read or wrote them.
     pub fn holds_on_record(&self) -> Arc<HoldsOnRecord> {
         Arc::clone(&self.holds)
+    }
+
+    /// Take the database's Gateway session lock now if it is free, as the
+    /// persistent session starts. Best effort: another holder or a store
+    /// error is logged, and each admission tries again.
+    pub(crate) fn take_session_lock(&self) {
+        let store = self
+            .store
+            .bounded(AccessLimit::until(Instant::now() + self.admission_limit));
+        let _ = self.holds_lock(&store);
     }
 
     /// Whether this process holds the session lock, taking it through
@@ -168,7 +165,7 @@ impl HoldsOnRecord {
 
     /// Why no IDENTIFY may be sent, naming the hold; `None` when nothing is
     /// on record. A short session asks here; the persistent session's
-    /// admission reads the same holds from the store.
+    /// admission asks here too, then reads the holds in the store.
     pub fn identify_refusal(&self) -> Option<&'static str> {
         let holds = self.get();
         if holds.unreadable {
@@ -209,6 +206,11 @@ impl SessionLedger for StoreSessionLedger {
         if !self.holds_lock(&store)? {
             return Ok(Admission::Held("session_lock_held"));
         }
+        // What `ping` reports holds too: holds unreadable at startup, or one
+        // learned here whose write failed.
+        if let Some(refusal) = self.holds.identify_refusal() {
+            return Ok(Admission::Held(refusal));
+        }
         let admission = store
             .admit_gateway_identify(since, at, |logged| {
                 let logged: Vec<LoggedIdentify> = logged
@@ -217,6 +219,7 @@ impl SessionLedger for StoreSessionLedger {
                         at: entry.at,
                         ready: entry.ready,
                         stable: entry.stable,
+                        waived: entry.waived,
                     })
                     .collect();
                 policy(&logged)
@@ -252,24 +255,28 @@ impl SessionLedger for StoreSessionLedger {
 }
 
 impl HoldLedger for StoreSessionLedger {
-    /// Counts in this process at once, then is written; a rejection is
-    /// written with the configured token's fingerprint, for information.
+    /// Counts in the in-memory view of the holds on record.
+    fn note_hold(&self, hold: Hold) {
+        match hold {
+            Hold::CredentialRejected => self.holds.update(|holds| {
+                holds.credential_rejected = true;
+                holds.rejection_matches_current_token = Some(true);
+            }),
+            Hold::RequiredAction => self.holds.update(|holds| holds.required_action = true),
+        }
+    }
+
+    /// Counts in this process at once, also when noted before, then is
+    /// written; a rejection is written with the configured token's
+    /// fingerprint, for information.
     fn record_hold(&self, hold: Hold, at: DateTime<Utc>) -> Result<(), LedgerError> {
+        self.note_hold(hold);
         let (record, fingerprint) = match hold {
-            Hold::CredentialRejected => {
-                self.holds.update(|holds| {
-                    holds.credential_rejected = true;
-                    holds.rejection_matches_current_token = Some(true);
-                });
-                (
-                    GatewayHold::CredentialRejected,
-                    Some(self.fingerprint.as_str()),
-                )
-            }
-            Hold::RequiredAction => {
-                self.holds.update(|holds| holds.required_action = true);
-                (GatewayHold::RequiredAction, None)
-            }
+            Hold::CredentialRejected => (
+                GatewayHold::CredentialRejected,
+                Some(self.fingerprint.as_str()),
+            ),
+            Hold::RequiredAction => (GatewayHold::RequiredAction, None),
         };
         self.store
             .record_gateway_hold(record, fingerprint, at)
@@ -320,8 +327,33 @@ mod tests {
             [LoggedIdentify {
                 at: first,
                 ready: true,
-                stable: true
+                stable: true,
+                waived: false
             }]
+        );
+    }
+
+    #[test]
+    fn waived_identifies_reach_the_policy_as_waived() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ledger = StoreSessionLedger::new(Arc::clone(&store), "fp".into());
+        let first = at("2026-12-12T00:00:00Z");
+        let second = at("2026-12-12T00:10:00Z");
+        assert_eq!(admit(&ledger, first), Admission::Admitted);
+        assert_eq!(admit(&ledger, second), Admission::Admitted);
+        let since = first - chrono::Duration::hours(1);
+        assert_eq!(store.waive_unready_gateway_identifies(since).unwrap(), 2);
+        let mut seen = Vec::new();
+        let now = at("2026-12-12T01:00:00Z");
+        ledger
+            .admit_identify(since, now, &mut |logged| {
+                seen = logged.to_vec();
+                None
+            })
+            .unwrap();
+        assert_eq!(
+            seen.iter().map(|e| (e.at, e.waived)).collect::<Vec<_>>(),
+            [(first, true), (second, true)]
         );
     }
 
@@ -564,6 +596,52 @@ mod tests {
             holds.identify_refusal(),
             Some("credential_rejected_on_record")
         );
+    }
+
+    /// The admission agrees with `ping`: holds unreadable at startup, or a
+    /// hold this process learned but could not write, hold it although the
+    /// store shows none.
+    #[test]
+    fn the_holds_this_process_counts_hold_the_admission_too() {
+        let now = at("2026-12-12T00:00:00Z");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .execute_batch_for_test("ALTER TABLE gateway_holds RENAME TO gateway_holds_away")
+            .unwrap();
+        let unreadable = StoreSessionLedger::new(Arc::clone(&store), "fp".into());
+        store
+            .execute_batch_for_test("ALTER TABLE gateway_holds_away RENAME TO gateway_holds")
+            .unwrap();
+        assert_eq!(
+            admit(&unreadable, now),
+            Admission::Held("gateway_holds_unreadable")
+        );
+        let learned = StoreSessionLedger::new(Arc::clone(&store), "fp".into());
+        learned.note_hold(Hold::RequiredAction);
+        assert_eq!(
+            admit(&learned, now),
+            Admission::Held("required_action_on_record")
+        );
+        assert!(store
+            .gateway_identifies_since(now - chrono::Duration::hours(24))
+            .unwrap()
+            .is_empty());
+        let restarted = StoreSessionLedger::new(store, "fp".into());
+        assert_eq!(admit(&restarted, now), Admission::Admitted);
+    }
+
+    #[test]
+    fn a_noted_hold_counts_at_once_and_writes_nothing() {
+        for (hold, reason) in [
+            (Hold::RequiredAction, "required_action_on_record"),
+            (Hold::CredentialRejected, "credential_rejected_on_record"),
+        ] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let ledger = StoreSessionLedger::new(Arc::clone(&store), "fp".into());
+            ledger.note_hold(hold);
+            assert_eq!(ledger.holds_on_record().identify_refusal(), Some(reason));
+            assert_eq!(HoldsOnRecord::read(&store, "fp").identify_refusal(), None);
+        }
     }
 
     #[test]

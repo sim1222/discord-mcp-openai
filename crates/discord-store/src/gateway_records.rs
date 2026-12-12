@@ -27,6 +27,9 @@ pub struct GatewayIdentify {
     pub ready: bool,
     /// Its session stayed ready long enough to count as stable.
     pub stable: bool,
+    /// An operator waived it for the rule on IDENTIFYs without READY; it was
+    /// sent, so the cap and the spacing still count it.
+    pub waived: bool,
 }
 
 /// A hold kept across restarts.
@@ -83,13 +86,19 @@ fn text(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn identify(at: String, ready: bool, stable: bool) -> Result<GatewayIdentify, StoreError> {
+fn identify(
+    at: String,
+    ready: bool,
+    stable: bool,
+    waived: bool,
+) -> Result<GatewayIdentify, StoreError> {
     let at = DateTime::parse_from_rfc3339(&at)
         .map_err(|_| StoreError::Data("invalid gateway identify time".into()))?;
     Ok(GatewayIdentify {
         at: at.with_timezone(&Utc),
         ready,
         stable,
+        waived,
     })
 }
 
@@ -98,7 +107,7 @@ fn identifies_since(
     since: DateTime<Utc>,
 ) -> Result<Vec<GatewayIdentify>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT identified_at,ready,stable FROM gateway_identifies WHERE identified_at>=?1 ORDER BY identified_at",
+        "SELECT identified_at,ready,stable,waived FROM gateway_identifies WHERE identified_at>=?1 ORDER BY identified_at",
     )?;
     let rows = stmt
         .query_map([text(since)], |row| {
@@ -106,17 +115,19 @@ fn identifies_since(
                 row.get::<_, String>(0)?,
                 row.get::<_, bool>(1)?,
                 row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .map(|(at, ready, stable)| identify(at, ready, stable))
+        .map(|(at, ready, stable, waived)| identify(at, ready, stable, waived))
         .collect()
 }
 
 /// The IDENTIFYs at or after `?1` and after the newest one that reached
-/// READY, not READY themselves. Timestamps are stored in a sortable form.
-const TRAILING_UNREADY: &str = "ready=0 AND identified_at>=?1 AND identified_at > \
+/// READY, not READY themselves and not waived. Timestamps are stored in a
+/// sortable form.
+const TRAILING_UNREADY: &str = "ready=0 AND waived=0 AND identified_at>=?1 AND identified_at > \
      COALESCE((SELECT MAX(identified_at) FROM gateway_identifies WHERE ready=1), '')";
 
 impl Store {
@@ -181,7 +192,8 @@ impl Store {
     }
 
     /// How many IDENTIFYs logged at or after `since`, and after the newest
-    /// one that reached READY, never reached READY themselves.
+    /// one that reached READY, never reached READY themselves and are not
+    /// waived.
     pub fn unready_gateway_identifies(&self, since: DateTime<Utc>) -> Result<usize, StoreError> {
         let count: i64 = self.reader()?.query_row(
             &format!("SELECT COUNT(*) FROM gateway_identifies WHERE {TRAILING_UNREADY}"),
@@ -191,14 +203,16 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Forget the IDENTIFYs [`Store::unready_gateway_identifies`] counts, so
-    /// they no longer defer the session; returns how many.
-    pub fn clear_unready_gateway_identifies(
+    /// Waive the IDENTIFYs [`Store::unready_gateway_identifies`] counts, so
+    /// they no longer defer the session by the rule on IDENTIFYs without
+    /// READY; they stay logged, and the cap and the spacing still count
+    /// them. Returns how many.
+    pub fn waive_unready_gateway_identifies(
         &self,
         since: DateTime<Utc>,
     ) -> Result<usize, StoreError> {
         Ok(self.writer()?.execute(
-            &format!("DELETE FROM gateway_identifies WHERE {TRAILING_UNREADY}"),
+            &format!("UPDATE gateway_identifies SET waived=1 WHERE {TRAILING_UNREADY}"),
             [text(since)],
         )?)
     }
@@ -360,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn identifies_without_ready_since_the_last_ready_one_are_counted_and_cleared() {
+    fn identifies_without_ready_since_the_last_ready_one_are_counted_and_waived() {
         let store = Store::open_in_memory().unwrap();
         let since = at("2026-12-11T12:00:00Z");
         assert_eq!(store.unready_gateway_identifies(since).unwrap(), 0);
@@ -382,22 +396,34 @@ mod tests {
             .mark_gateway_identify_ready(at("2026-12-12T01:00:00Z"))
             .unwrap();
         assert_eq!(store.unready_gateway_identifies(since).unwrap(), 2);
-        assert_eq!(store.clear_unready_gateway_identifies(since).unwrap(), 2);
+        assert_eq!(store.waive_unready_gateway_identifies(since).unwrap(), 2);
         assert_eq!(store.unready_gateway_identifies(since).unwrap(), 0);
-        let left: Vec<_> = store
+        let kept: Vec<_> = store
             .gateway_identifies_since(at("2026-12-01T00:00:00Z"))
             .unwrap()
             .into_iter()
-            .map(|entry| (entry.at, entry.ready))
+            .map(|entry| (entry.at, entry.ready, entry.waived))
             .collect();
         assert_eq!(
-            left,
+            kept,
             [
-                (at("2026-12-10T00:00:00Z"), false),
-                (at("2026-12-12T00:00:00Z"), false),
-                (at("2026-12-12T01:00:00Z"), true)
+                (at("2026-12-10T00:00:00Z"), false, false),
+                (at("2026-12-12T00:00:00Z"), false, false),
+                (at("2026-12-12T01:00:00Z"), true, false),
+                (at("2026-12-12T02:00:00Z"), false, true),
+                (at("2026-12-12T03:00:00Z"), false, true)
             ],
-            "only the trailing IDENTIFYs without READY in the window go"
+            "only the trailing IDENTIFYs without READY in the window are waived, and all stay"
+        );
+        assert_eq!(store.waive_unready_gateway_identifies(since).unwrap(), 0);
+        assert_eq!(
+            admit(&store, at("2026-12-12T04:00:00Z")),
+            GatewayAdmission::Admitted
+        );
+        assert_eq!(
+            store.unready_gateway_identifies(since).unwrap(),
+            1,
+            "a later one without READY counts again"
         );
     }
 
@@ -430,12 +456,14 @@ mod tests {
                 GatewayIdentify {
                     at: at("2026-12-12T00:00:00Z"),
                     ready: true,
-                    stable: true
+                    stable: true,
+                    waived: false
                 },
                 GatewayIdentify {
                     at: at("2026-12-12T01:00:00Z"),
                     ready: false,
-                    stable: false
+                    stable: false,
+                    waived: false
                 },
             ],
             "older than a week is pruned, a released one is gone"

@@ -311,11 +311,12 @@ REST は Web クライアントと同じ API v9 を使い、パラメータの�
 - `disabled` のとき、`get_read_state(refresh=true)` はエラーにせず、保存済みの観測から `refresh=false` と同じ結果を返し、`refresh_skipped: {"reason":"gateway_observation_disabled"}` を付けます。定期実行はそのまま動きます。
 - 保存済みの観測がない場合も `refresh=false` と同じ結果 (`unobserved` の行、`complete:false`) に同じ印を付けます。
 - `on_demand` の 1 回限りのセッションが 4004 を受けたとき (またはその間に credential が拒否扱いになったとき、すでに拒否扱いだったとき) と、READY が操作要求を含んでいたときは、答える前にそれをデータベースに記録します (最大 1 秒待ちます)。記録に失敗するとエラーをログに出しますが、そのプロセスの中では記録があるものとして扱います。
+- `on_demand` の 1 回限りのセッションは同時に 1 本だけです。呼び出し側が待つのをやめても、そのセッションが終わるまで次の `refresh=true` は待ち、前のセッションが残した記録を確かめてから接続します。
 - `on_demand` でも、データベースに credential 拒否か操作要求の記録があるとき、または記録を読めなかったときは、`get_read_state(refresh=true)` は Gateway に接続しません (IDENTIFY を送りません)。保存済みの観測から同じ形で答え、`refresh_skipped.reason` に記録の名前 (`credential_rejected_on_record`、`required_action_on_record`、`gateway_holds_unreadable`) を付けます。daemon は起動時に読んだ記録を使い続けるので、daemon を止めて記録を消し (下記の `gateway-holds clear`)、起動し直すまで続きます。`gateway_holds_unreadable` は、記録を読める状態で起動し直すまで続きます。
 - 停止中は値が現在値になりません。保存済みの観測が 5 分より古くなると全行が `stale` になり、現在の `discord_mention_count` は null (不明であって 0 ではない)、`last_observed` に最後の値が残ります。停止中は再試行しても現在値にはなりません。
 - 同じ保存済みの観測を使う他の読み取りも止まります (印は付きません)。inbox の `read_status` は 5 分後に `unknown` になり、`list_dms` の Gateway 由来のフォールバックと、Gateway で見つかった同期対象は最後の観測のまま増えません。
 - 起動ログに `gateway_observation` が出ます。`get_capabilities` もトップレベルと `methods.get_read_state` に `gateway_observation` を返します。
-- 止まるのは daemon だけです。`discord-api` の example `observe_account` など、token を持つ別のツールを動かせば Gateway に接続します。
+- 止まるのは daemon だけです。`discord-api` の example `observe_account` など、token を持つ別のツールを動かせば Gateway に接続します。この example はデータベースの記録を読まず、IDENTIFY の上限にも数えられないので、本番の token では動かさないでください。
 
 docker compose では `.env` に `DISCORD_GATEWAY_OBSERVATION=disabled` を書いて、イメージを作り直して起動します。
 
@@ -358,11 +359,12 @@ Web クライアントを開いたまま離席した状態 (IDENTIFY の presenc
 - READY を解釈できなかった場合もセッションは止まります (`stopped_fatal`、`state_reason:"ready_unparsable"`)。前のセッションの値を live として返すことはありません。
 - Discord がアカウントに操作を求めると (READY か `USER_REQUIRED_ACTION_UPDATE`)、常駐セッションは close 1000 で切断して止まり (`stopped_fatal`、`state_reason:"required_action"`)、このプロセスでは再接続しません。操作要求はデータベースに記録され、運用者がブラウザで操作を済ませて `gateway-holds clear --hold required_action` で消すまで、どのモードでも、どの token でも IDENTIFY は送られません。再起動しても常駐セッションは `state:"held"`、`state_reason:"required_action_on_record"` のまま接続しません。READY が操作なしと言っても記録は消えません。
   - 記録がある間、`start_account_sync` (dry run 以外) は `gateway_required_action` で失敗します (`gateway_session.required_action_on_record`、`background_paused_by_required_action`)。`on_demand` の `get_read_state(refresh=true)` は接続せず、`refresh_skipped.reason:"required_action_on_record"` を付けて答えます。
-- 1 つのデータベースで Gateway セッションを動かせるのは 1 プロセスだけです。データベースの横の `<データベース>.gateway-session.lock` がそのロックで、2 つ目の daemon は `state:"held"` (`session_lock_held`) のまま接続しません。このファイルは空で、消す必要はありません。
+- 起動時にデータベースの記録を読めなかったときは、常駐セッションも `state:"held"`、`state_reason:"gateway_holds_unreadable"` のまま、起動し直すまで接続しません (`ping` の表示と同じです)。
+- 1 つのデータベースで Gateway セッションを動かせるのは 1 プロセスだけです。データベースの横の `<データベース>.gateway-session.lock` がそのロックで、常駐セッションは起動した時点でロックを取ります。2 つ目の daemon は `state:"held"` (`session_lock_held`) のまま接続しません。このファイルは空で、消す必要はありません。
 
 記録の確認と解除は daemon のバイナリの `gateway-holds` サブコマンドで行います (イメージに `sqlite3` は要りません)。
 - `list` は 3 つの記録を表示します。`clear --hold <名前>` は指定した記録だけを消します。名前は `required_action`、`credential_rejected`、`identify_without_ready` のどれかです。
-- `identify_without_ready` を消すと、直近 24 時間 (セッションが数える窓) のうち、最後に READY が届いた IDENTIFY より後の、READY が届かなかった IDENTIFY の記録を消します。それより古い記録は何も止めないので残します。消した IDENTIFY は 24 時間の上限と間隔にも数えなくなるので、READY が届かなかった原因が分かっているときだけ使ってください。
+- `identify_without_ready` を消すと、直近 24 時間 (セッションが数える窓) のうち、最後に READY が届いた IDENTIFY より後の、READY が届かなかった IDENTIFY に「免除」の印を付けます (記録は消しません)。印の付いた IDENTIFY は「READY が届かないことが 2 回続く」規則には数えませんが、実際に送ったものなので、24 時間 6 回の上限と間隔には数え続けます。そのため、解除して起動し直しても、上限 (`identify_cap_reached`) や間隔 (`identify_spacing`) で待つことがあります。READY が届かなかった原因が分かっているときだけ使ってください。
 - credential を読まず、Discord にも接続しません。token も指紋も表示しません。Docker の entrypoint はいつもどおりシークレットをコンテナ内の tmpfs に写しますが、コマンドはそれを読みません。
 - データベースがないとき、スキーマが現在の版 (v8) でないときは何もせずに失敗します。移行もバックアップもしません。
 - **サービスを止めてから実行してください。** `persistent` の daemon が動いている間は (セッションが止まった後もプロセスが終わるまで)、セッションのロックが取れないので拒否します。`disabled` と `on_demand` の daemon はロックを取らないので検出できません。また、動いている daemon は起動時に読んだ記録を使い続けます。消した後はサービスを起動し直してください。

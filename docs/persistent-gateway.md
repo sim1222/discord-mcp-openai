@@ -74,14 +74,15 @@ startup and names the variable.
 stays the single gate.
 
 - **The gate is a non-`Copy` struct built once in `main` (S16).** It owns the
-  mode and the once-flag (`AtomicBool`). No process-wide `static`, so tests do
+  mode, the once-flag (`AtomicBool`) and the one-shot's slot (a
+  `tokio::sync::Mutex`). No process-wide `static`, so tests do
   not depend on each other's order.
 - It has two entry points:
 
   | Entry point | `on_demand` | `disabled` | `persistent` |
   |---|---|---|---|
-  | `observe(observer, ledger)` (one-shot) | calls `observe_account` unless a hold is on record | refused | refused |
-  | `start_session(starter, …)` | `None` | `None` | starts the session, **at most once per gate** |
+  | `observe(observer, ledger)` (one-shot) | takes the slot, then calls `observe_account` unless a hold is on record | refused | refused |
+  | `start_session(starter, ledger, …)` | `None` | `None` | takes the session lock, then starts the session, **at most once per gate** |
 
 - **One per client, one per database.** Below the gate, a `DiscordClient`
   starts at most one session (a second call fails with
@@ -100,6 +101,20 @@ stays the single gate.
   order. The ledger is a parameter, so no caller can reach `observe_account`
   without its holds. `observe_account` takes the ledger as a `HoldLedger`
   and records there what the one-shot meets (§3.7).
+- **One one-shot at a time, until its task ends (A N1).** `observe` takes the
+  slot's owned guard before it checks the holds and hands it to
+  `observe_account` as the session's `lease`. The session's task keeps the
+  lease until the session has ended, its socket closed, also when the caller
+  stopped waiting after IDENTIFY. The next `refresh=true` therefore waits,
+  then sees a hold the previous session recorded, and two one-shots never
+  overlap. A caller that stops waiting before IDENTIFY still abandons the
+  session (nothing sent), which frees the slot at once. The task is bounded:
+  30 s for connect and READY (`OBSERVATION_TIMEOUT`), at most 1 s per hold
+  write, and 1 s for the close. `get_read_state` serializes its callers on
+  `api.rs`'s `observation_lock`. A caller whose predecessor gave up holds
+  that lock while it waits for the slot, so the calls queued behind it,
+  `refresh=false` included, can wait up to that bound longer than before.
+  `ping` and the other tools do not take either lock.
 - **Persistent consumers.** In `persistent` mode `observe` is refused, so
   `get_read_state` and every other observation consumer reads the live session
   state (§6).
@@ -115,7 +130,7 @@ stays the single gate.
 | `resuming` | Reconnecting to `resume_gateway_url`, or RESUME sent and RESUMED not yet received |
 | `backing_off` | Waiting before the next connect, RESUME or IDENTIFY |
 | `capped` | The next step would IDENTIFY, but a cap defers it: the daily cap, or two IDENTIFYs in the window without READY (§3.6) |
-| `held` | The session ledger holds IDENTIFYs off: a credential rejection or a required action on record, or another process holds the session lock (§3.2, §3.7). Looked at again every 10 minutes; never connects meanwhile |
+| `held` | The session ledger holds IDENTIFYs off: a credential rejection or a required action on record or counted in this process, holds unreadable at startup, or another process holds the session lock (§3.2, §3.7). Looked at again every 10 minutes; never connects meanwhile |
 | `stopped_fatal` | Fatal close, rejected credential, a required action, a READY that does not parse, or an internal error (§3.7). Never reconnects in this process |
 | `stopped` | Shut down with the daemon |
 
@@ -132,16 +147,22 @@ decided from evidence (§6.1, B2).
   `held`), it wakes at least once a minute to check the latch, so a REST
   rejection stops it within a minute (N8).
 - **Admission before connect (§3.6).** Before it opens a socket for an
-  IDENTIFY, the session asks its `SessionLedger` to admit the IDENTIFY. A
-  rejection on record or the session lock of another process holds it
-  (`held`); the cap or the spacing defers it; a ledger that cannot answer
+  IDENTIFY, the session asks its `SessionLedger` to admit the IDENTIFY. The
+  session lock of another process holds it (`held`, `session_lock_held`);
+  so does a hold, first as this process counts it (`ping`'s view: holds
+  unreadable at startup, `gateway_holds_unreadable`, until a restart reads
+  them, or a hold learned here whose write failed), then as the store has
+  it (A N4); the cap or the spacing defers it; a ledger that cannot answer
   keeps it disconnected (`backing_off`, `identify_log_unavailable`).
-- **One process per database (S-4).** The daemon's ledger takes a lock before
-  its first admission: the SQLite sidecar `<database>.gateway-session.lock`,
-  held in an exclusive transaction for the life of the process (the OS
-  releases it if the process dies). A second daemon on the same database
-  stays `held` (`session_lock_held`) and never connects. An in-memory
-  database always gets the lock.
+- **One process per database (S-4).** The daemon's ledger holds a lock: the
+  SQLite sidecar `<database>.gateway-session.lock`, held in an exclusive
+  transaction for the life of the process (the OS releases it if the process
+  dies). The gate's `start_session` takes it before it starts the session
+  (B N-4), so a session that stops before its first admission (a credential
+  latched at start) still holds it. Taking it there is best effort: another
+  holder or a store error is logged, and every admission tries again. A
+  second daemon on the same database stays `held` (`session_lock_held`) and
+  never connects. An in-memory database always gets the lock.
 - The connect uses the profile's Gateway URL and handshake headers, the same
   as the one-shot. Messages and frames above 128 MiB are refused by the
   socket (a transport error).
@@ -311,7 +332,10 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   Chosen over an escalating backoff because a restart could reset an
   in-memory backoff, while the ledger survives it. An operator who knows the
   cause can leave early with `gateway-holds clear --hold
-  identify_without_ready` (§9).
+  identify_without_ready` (§9), which marks those rows `waived` (B F-2):
+  this rule skips waived rows, while the daily cap and the spacing still
+  count them, since they were sent. The cap stays a hard bound on IDENTIFYs
+  per rolling 24 h.
 - **At the cap** (`identify_cap_reached`), the session stays disconnected in
   state `capped`:
   - `next_attempt_at` is when the oldest logged IDENTIFY leaves the window;
@@ -363,8 +387,10 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
     lands later unless the store fails or the process exits first (logged at
     `warn`, "still being recorded"); a store error is logged at `error`
     ("could not be recorded"), and then a restart would IDENTIFY again
-    (§12). Either way the hold counts in this process at once: the ledger
-    sets its in-memory view before it writes.
+    (§12). Either way the hold counts in this process at once:
+    `record_hold` calls the ledger's non-blocking `note_hold` when it is
+    called, before the write is spawned (B N-1), so a starved blocking pool
+    cannot delay the in-memory view.
 - **No IDENTIFY is sent in any mode while a hold is on record (B-R3, scope
   of option A).** Both holds, the credential rejection and the required
   action, refuse every admission of the persistent session (`held`, with
@@ -981,16 +1007,18 @@ discord-reader-daemon [--database <PATH>] gateway-holds clear --hold required_ac
   fingerprint.
 - It takes the Gateway session lock (§3.2) for its duration and refuses while
   another process holds it. A `persistent` daemon holds that lock from its
-  first admission until it exits, also after its session stopped for good
+  session's start until it exits, also after its session stopped for good
   (the `SessionHandle` keeps the ledger). Only a `persistent` daemon takes
   it, so a running `disabled` or `on_demand` daemon is not detected; and a
   running daemon keeps the holds it read at startup. **Stop the service first** and
   start it again afterwards.
-- `clear --hold identify_without_ready` deletes only the IDENTIFYs of the
-  last 24 h (the session's window) logged after the newest one that reached
-  READY and not READY themselves: the rows behind the deferral. They then
-  count toward neither the cap nor the spacing. Older ones defer nothing and
-  stay.
+- `clear --hold identify_without_ready` marks `waived` only the IDENTIFYs
+  of the last 24 h (the session's window) logged after the newest one that
+  reached READY and not READY themselves: the rows behind the deferral. The
+  rows stay. The rule on IDENTIFYs without READY skips them; the daily cap
+  and the spacing still count them, so a restart after the clear may wait
+  in `identify_spacing` or `identify_cap_reached`. Older ones defer nothing
+  and are left as they are.
 
 Docker Compose (service `discord-reader`; the image's entrypoint drops to uid
 10001; `DATABASE_URL` comes from the service):
@@ -1042,9 +1070,11 @@ pub trait GatewaySessionStarter {
 pub enum Hold { CredentialRejected, RequiredAction }
 
 /// Keeps holds across restarts. The persistent session and the one-shot
-/// (`AccountObserver::observe_account(holds)`) both record here, through
-/// `record_hold` on spawn_blocking, bounded to 1 s.
+/// (`AccountObserver::observe_account(holds, lease)`) both record here,
+/// through `record_hold`: `note_hold` at once, then the write on
+/// spawn_blocking, bounded to 1 s.
 pub trait HoldLedger: Send + Sync {
+    fn note_hold(&self, hold: Hold); // in memory, never blocks
     fn record_hold(&self, hold: Hold, at: DateTime<Utc>) -> Result<(), LedgerError>;
 }
 
@@ -1085,7 +1115,8 @@ Crate-private seams for tests: `Connector`, `Clock`, `Jitter`.
   any rejection on record refuses it),
   `release_gateway_identify`, `gateway_identifies_since`,
   `mark_gateway_identify_ready`, `mark_gateway_identify_stable`;
-- `unready_gateway_identifies`, `clear_unready_gateway_identifies` (§9);
+- `unready_gateway_identifies`, `waive_unready_gateway_identifies` (§9;
+  `gateway_identifies.waived` marks the rows an operator waived);
 - `open_existing(path)`: an existing database at the current schema, never
   created, migrated or backed up (operator tools);
 - `record_gateway_hold`, `clear_gateway_hold`, `gateway_hold`;
@@ -1126,14 +1157,16 @@ pub struct WriterHandle { /* start(&LiveAccount, Arc<Store>), async shutdown(sel
 ```
 
 `DaemonApi` holds `Option<Arc<LiveAccount>>`, `None` outside `persistent`
-mode, and the `StoreSessionLedger` that `main` also gives the session
-(`with_session_ledger`): its holds in every mode, and where the one-shot
-records. The client records a REST 401 in the same ledger
+mode, and the `StoreSessionLedger` that `main` also gives the session: its
+holds in every mode, and where the one-shot records. `DaemonApi::new` takes
+that ledger as a required argument, and a `StoreSessionLedger` always reads
+the holds on record when it is built, so no API exists whose ledger reads
+none (B F-1). The client records a REST 401 in the same ledger
 (`with_hold_ledger`). The session modules are `pub(crate)`; `lib.rs`
 re-exports what `main` wires. `main.rs` wires store → ledger → client →
 gate → session → `LiveAccount` → writer → API, and shuts down session, then
 writer (final drain, bounded to 5 s). No test runs `main` itself: the API
-test of row 78 wires the ledger the same way.
+tests of rows 78 and 79 wire the ledger the same way.
 
 The plan had `dyn LiveAccount` as the port. The port is now the narrower
 `AccountSession` trait, and the policy over it is one concrete struct, so the
@@ -1235,6 +1268,12 @@ and store):
 | 76 | The one-shot records a 4004, a rejection latched during or before it, and a READY's required action (also in a READY that does not parse) before it answers, also for a caller that stopped waiting; a slow write holds the answer back 1 s at most; a failed write is logged at `error` and the latch stays | One-shot records holds |
 | 77 | A hold counts in this process even when its write failed; the one-shot's rejection carries the configured token's fingerprint; what a one-shot recorded keeps the next one off | One-shot records holds |
 | 78 | A REST 401 that trips the latch records `credential_rejected` before it answers, in every mode, with the configured token's fingerprint; `ping` shows it at once and a restarted ledger is held; a caller that stopped waiting loses nothing; concurrent 401s write once and a superseded 401 writes nothing; a slow write holds the answer back 1 s at most; a failed write is logged at `error` without the token | REST records the rejection |
+| 79 | `DaemonApi::new` takes the ledger, which always reads the holds on record: built as `main` builds it, `refresh=true` in `on_demand` opens no session while a hold is on record | B F-1 |
+| 80 | `gateway-holds clear --hold identify_without_ready` marks the rows `waived` and keeps them; the rule on IDENTIFYs without READY skips them, the cap and the spacing still count them | B F-2 |
+| 81 | `record_hold` notes the hold in memory when it is called, before any write starts | B N-1 |
+| 82 | A one-shot whose caller gave up keeps the gate until its task ends; the next one waits, then is refused by the hold the first recorded | A N1 |
+| 83 | The persistent start takes the session lock before the session runs; other modes leave it free | B N-4 |
+| 84 | Holds unreadable at startup, or a hold counted in memory whose write failed, hold the persistent admission too; a restart that reads the store admits | A N4 |
 
 ### 11.1 Where the tests are
 
@@ -1331,6 +1370,12 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 76 | obs `a_required_action_in_ready_is_recorded_before_the_answer`, `a_required_action_in_a_ready_that_does_not_parse_is_recorded`, `a_ready_without_an_action_records_nothing`, `a_slow_hold_write_holds_the_answer_back_for_a_second_at_most`; client `close_4004_rejects_the_credential_even_when_the_caller_stopped_waiting`, `a_rest_401_before_hello_keeps_identify_off_the_wire`, `an_observation_after_a_rejection_records_it_without_connecting`, `a_hold_that_cannot_be_recorded_is_logged_and_the_latch_stays` |
 | 77 | ledger `a_hold_learned_counts_in_this_process_even_when_recording_it_failed`, `a_rejection_is_recorded_with_the_configured_tokens_fingerprint`; gate `what_a_short_session_learns_keeps_the_next_one_off` |
 | 78 | client `a_401_records_a_credential_rejected_hold_before_it_is_answered`, `a_401_dropped_while_its_body_is_read_still_records_its_hold`, `concurrent_401s_record_one_hold`, `a_final_401_for_a_replaced_token_is_superseded_not_rejected`, `a_slow_hold_record_delays_the_401_answer_by_at_most_its_bound`, `a_hold_that_cannot_be_recorded_logs_one_error_without_the_token`; credential `rejection_is_terminal_and_first_evidence_wins`, `rejection_of_a_superseded_token_does_not_trip_the_current_one`; api `a_rest_401_puts_a_credential_hold_on_record_in_every_mode` |
+| 79 | switch `an_api_built_as_main_builds_it_keeps_the_short_session_off_a_hold` |
+| 80 | store `identifies_without_ready_since_the_last_ready_one_are_counted_and_waived`; gw `waived_identifies_skip_the_without_ready_rule_but_count_for_cap_and_spacing`; ledger `waived_identifies_reach_the_policy_as_waived`; holds `clear_removes_only_the_named_hold` |
+| 81 | obs `a_hold_is_noted_when_its_record_is_asked_for_before_the_write_starts`; ledger `a_noted_hold_counts_at_once_and_writes_nothing` |
+| 82 | gate `a_short_session_keeps_the_gate_after_its_caller_gave_up`; obs `the_session_keeps_its_lease_until_its_task_ends` |
+| 83 | gate `a_persistent_start_takes_the_session_lock_at_once` |
+| 84 | ledger `the_holds_this_process_counts_hold_the_admission_too` |
 
 Also from the code review: gw `a_latch_while_capped_stops_within_a_minute`
 (N8), `the_spacing_jitter_is_drawn_once_per_identify` (N5),
@@ -1419,6 +1464,23 @@ Implementation residuals (not web-client deviations):
 - `tungstenite` logs frames through the `log` crate at trace level; `main`
   caps transport logging (`TRANSPORT_LOG_CAPS`), and the log test captures
   `tracing` events only.
+- The one-shot gate and `ping` use the holds read at startup plus what this
+  process learned; they do not re-read the table on each call, so a hold
+  another process writes later is not seen (B N-3; one daemon per
+  database). Holds unreadable at startup stay refused until a restart, in
+  the one-shot, the rounds and now also the persistent admission (A N4).
+- `examples/observe_account.rs` reads no holds and counts against no cap:
+  a development tool, never to be run with the production token (B N-2,
+  A N3).
+- Pre-existing (A N2): while an account sync settles, `get_sync_progress`
+  can already show its terminal status although the job still holds the
+  sync permit until `run_account_sync` returns. A `start_account_sync` in
+  that window gets "an account sync job is already running" as
+  `invalid_params`; a caller should retry shortly. The tests wait for the
+  permit too.
+- `gateway_identifies.waived` was added inside v8, which is unreleased: a
+  database created by an earlier v8 build lacks the column and is refused
+  at open (`database-upgrades.md`).
 
 ## 13. Decisions (Q1–Q7)
 

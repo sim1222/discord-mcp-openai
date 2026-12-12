@@ -64,6 +64,7 @@ async fn harness(live: LiveAccount, write: bool) -> Harness {
         Arc::new(client),
         Arc::clone(&store),
         GatewayObservation::new(GatewayMode::Persistent),
+        super::tests::test_ledger(&store),
     )
     .with_live_account(live);
     if write {
@@ -268,8 +269,9 @@ async fn a_restart_within_the_interval_lists_dms_from_the_retained_snapshot() {
     .unwrap();
     let api = DaemonApi::new(
         Arc::new(client),
-        store,
+        Arc::clone(&store),
         GatewayObservation::new(GatewayMode::Persistent),
+        super::tests::test_ledger(&store),
     )
     .with_live_account(Arc::new(restarted));
     let answer = api.list_dms().await.unwrap();

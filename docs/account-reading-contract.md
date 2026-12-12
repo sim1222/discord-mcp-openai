@@ -920,7 +920,12 @@ and how the daemon may open Discord Gateway sessions.
   allow them. `cargo clippy` therefore fails on any other call.
 - The switch covers the daemon process only. The `discord-api` example
   `observe_account`, or any other tool holding the token, still opens a Gateway
-  session when run.
+  session when run. The example reads no holds and counts against no
+  IDENTIFY cap: never run it with the production token.
+- The gate opens one short session at a time. A session keeps the gate until
+  it has ended, its socket closed, also when its caller stopped waiting; the
+  next `refresh=true` waits, then checks the holds on record, so it sees a
+  hold the previous session recorded.
 - With `disabled`, `get_read_state(refresh=true)` is not an error. It answers
   from the retained observation exactly as `refresh=false` does, and adds
   `refresh_skipped: {"reason":"gateway_observation_disabled"}`. The daemon logs
@@ -1004,7 +1009,9 @@ design is [persistent-gateway.md](persistent-gateway.md).
   `held`, `stopped_fatal` or `stopped`. `state_reason` includes
   `identify_spacing`, `identify_cap_reached`, `identify_without_ready`,
   `identify_log_unavailable`, `credential_rejected_on_record`,
-  `required_action_on_record`, `session_lock_held`, `credential_rejected`,
+  `required_action_on_record`, `gateway_holds_unreadable` (the holds could
+  not be read at startup; it lasts until a restart reads them),
+  `session_lock_held`, `credential_rejected`,
   `required_action`, `ready_unparsable`, `close_<code>` and
   `internal_error`. A required action in READY or in
   `USER_REQUIRED_ACTION_UPDATE` closes the session with 1000 and stops it

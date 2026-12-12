@@ -498,7 +498,8 @@ CREATE TABLE IF NOT EXISTS account_discovery_checkpoints (
 CREATE TABLE IF NOT EXISTS gateway_identifies (
     identified_at TEXT NOT NULL,
     stable INTEGER NOT NULL DEFAULT 0,
-    ready INTEGER NOT NULL DEFAULT 0
+    ready INTEGER NOT NULL DEFAULT 0,
+    waived INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS gateway_holds (
     hold TEXT PRIMARY KEY,

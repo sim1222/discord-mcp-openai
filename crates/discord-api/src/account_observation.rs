@@ -46,9 +46,15 @@ pub trait AccountObserver {
     /// Observe the account once. A credential rejection or a required action
     /// the observation meets is recorded in `holds` before it answers, also
     /// when the caller stopped waiting.
+    ///
+    /// The session keeps `lease` until it has ended, its cleanup included,
+    /// also when the caller stopped waiting earlier; an observation that
+    /// opens no session drops it when it answers. A caller that hands in a
+    /// lock guard keeps sessions from overlapping.
     fn observe_account(
         &self,
         holds: Arc<dyn HoldLedger>,
+        lease: impl Send + 'static,
     ) -> impl Future<Output = Result<AccountObservation, ObservationError>> + Send;
 }
 
@@ -299,11 +305,12 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// The session runs in its own task and settles READY and close outcomes
 /// through `credential`, and records a rejection or a required action in
 /// `holds`, before answering, so dropping this future never loses a token
-/// rotation or a hold.
+/// rotation or a hold. The task keeps `lease` until it ends.
 pub(crate) async fn observe(
     credential: Arc<dyn GatewayCredential>,
     profile: &ClientProfile,
     holds: Arc<dyn HoldLedger>,
+    lease: impl Send + 'static,
 ) -> Result<AccountObservation, ObservationError> {
     let profile = profile.clone();
     let request = gateway_request(&profile)?;
@@ -334,6 +341,7 @@ pub(crate) async fn observe(
                     response,
                     deadline,
                     CLEANUP_TIMEOUT,
+                    lease,
                 )
                 .await;
             }
@@ -425,7 +433,8 @@ impl From<ObservationError> for SessionError {
 
 /// Run one session on a connected socket, presented as `profile`: settle its
 /// outcome through `credential`, record what holds IDENTIFYs off in `holds`,
-/// answer the caller, then close the socket.
+/// answer the caller, then close the socket. `_lease` is kept to the end.
+#[allow(clippy::too_many_arguments)]
 async fn observe_socket<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     credential: Arc<dyn GatewayCredential>,
@@ -434,6 +443,7 @@ async fn observe_socket<S>(
     mut response: tokio::sync::oneshot::Sender<Result<AccountObservation, ObservationError>>,
     deadline: tokio::time::Instant,
     cleanup_timeout: Duration,
+    _lease: impl Send,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -544,6 +554,7 @@ pub(crate) mod test_gateway {
     /// is set and wait for a message on `gate` while it is set.
     #[derive(Default)]
     pub(crate) struct RecordedHolds {
+        noted: std::sync::Mutex<Vec<Hold>>,
         holds: std::sync::Mutex<Vec<Hold>>,
         pub(crate) failing: std::sync::atomic::AtomicBool,
         pub(crate) gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -553,9 +564,18 @@ pub(crate) mod test_gateway {
         pub(crate) fn holds(&self) -> Vec<Hold> {
             self.holds.lock().unwrap().clone()
         }
+
+        /// The holds noted, written or not.
+        pub(crate) fn noted(&self) -> Vec<Hold> {
+            self.noted.lock().unwrap().clone()
+        }
     }
 
     impl HoldLedger for RecordedHolds {
+        fn note_hold(&self, hold: Hold) {
+            self.noted.lock().unwrap().push(hold);
+        }
+
         fn record_hold(
             &self,
             hold: Hold,
@@ -609,6 +629,29 @@ pub(crate) mod test_gateway {
             credential,
             holds,
             ClientProfile::Reader,
+            (),
+            observation_timeout,
+            cleanup_timeout,
+        )
+    }
+
+    /// [`spawn_session`] keeping `lease` as [`observe`] does.
+    pub(crate) fn spawn_leased_session<S>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        credential: Arc<dyn GatewayCredential>,
+        lease: impl Send + 'static,
+        observation_timeout: Duration,
+        cleanup_timeout: Duration,
+    ) -> (Answer, tokio::task::JoinHandle<()>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        spawn(
+            socket,
+            credential,
+            Arc::default(),
+            ClientProfile::Reader,
+            lease,
             observation_timeout,
             cleanup_timeout,
         )
@@ -630,6 +673,7 @@ pub(crate) mod test_gateway {
             credential,
             Arc::default(),
             profile,
+            (),
             observation_timeout,
             cleanup_timeout,
         )
@@ -640,6 +684,7 @@ pub(crate) mod test_gateway {
         credential: Arc<dyn GatewayCredential>,
         holds: Arc<RecordedHolds>,
         profile: ClientProfile,
+        lease: impl Send + 'static,
         observation_timeout: Duration,
         cleanup_timeout: Duration,
     ) -> (Answer, tokio::task::JoinHandle<()>)
@@ -655,6 +700,7 @@ pub(crate) mod test_gateway {
             response,
             tokio::time::Instant::now() + observation_timeout,
             cleanup_timeout,
+            lease,
         ));
         (answer, session)
     }
@@ -1687,6 +1733,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hold_is_noted_when_its_record_is_asked_for_before_the_write_starts() {
+        let holds = Arc::new(test_gateway::RecordedHolds::default());
+        let recording = crate::gateway_session::record_hold(
+            Arc::clone(&holds) as _,
+            Hold::RequiredAction,
+            chrono::Utc::now(),
+        );
+        assert_eq!(holds.noted(), [Hold::RequiredAction], "before any poll");
+        assert!(holds.holds().is_empty());
+        recording.await;
+        assert_eq!(holds.holds(), [Hold::RequiredAction]);
+    }
+
+    #[tokio::test]
     async fn a_slow_hold_write_holds_the_answer_back_for_a_second_at_most() {
         let (mut server, answer, session, holds) = recorded_session().await;
         let (release, gate) = std::sync::mpsc::channel::<()>();
@@ -1740,6 +1800,44 @@ mod tests {
                 assert_ne!(op, 2, "IDENTIFY was sent for a caller that was gone");
             }
         }
+    }
+
+    /// A caller that gives up after IDENTIFY does not end the session: its
+    /// task keeps the caller's lease until the session, cleanup included,
+    /// is over.
+    #[tokio::test]
+    async fn the_session_keeps_its_lease_until_its_task_ends() {
+        let (client, mut server) = test_gateway::connection().await;
+        let credential = Arc::new(crate::credential::Credential::new(
+            Token::new("test-token").unwrap(),
+            crate::TokenKind::User,
+        ));
+        let (lease, mut released) = tokio::sync::oneshot::channel::<()>();
+        let (answer, session) = test_gateway::spawn_leased_session(
+            client,
+            credential,
+            lease,
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+        );
+        assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+        drop(answer);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut released)
+                .await
+                .is_err(),
+            "kept while the session runs"
+        );
+        test_gateway::ready(&mut server, None).await;
+        while server.next().await.is_some() {}
+        session.await.unwrap();
+        assert!(
+            matches!(
+                released.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "released when the task ended"
+        );
     }
 
     #[tokio::test]

@@ -608,16 +608,11 @@ async fn run(options: Options) -> anyhow::Result<()> {
         );
     }
     let session = gateway
-        .start_session(
-            client.as_ref(),
-            Arc::clone(&ledger) as _,
-            SessionConfig::default(),
-        )
+        .start_session(client.as_ref(), &ledger, SessionConfig::default())
         .transpose()
         .context("failed to start the persistent gateway session")?;
-    let mut api = DaemonApi::new(Arc::clone(&client), Arc::clone(&store), gateway)
-        .with_traffic_policy(config.traffic)
-        .with_session_ledger(ledger);
+    let mut api = DaemonApi::new(Arc::clone(&client), Arc::clone(&store), gateway, ledger)
+        .with_traffic_policy(config.traffic);
     let mut writer = None;
     if let Some(session) = &session {
         let recorded = store

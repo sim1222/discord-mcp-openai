@@ -27,7 +27,12 @@ fn tripwire_api(base: &str, gateway: GatewayObservation) -> (DaemonApi, Arc<disc
         2,
     )
     .unwrap();
-    let api = DaemonApi::new(Arc::new(client), Arc::clone(&store), gateway);
+    let api = DaemonApi::new(
+        Arc::new(client),
+        Arc::clone(&store),
+        gateway,
+        super::tests::test_ledger(&store),
+    );
     *api.me_id.lock().unwrap() = Some("7".into());
     (api, store)
 }
@@ -124,6 +129,47 @@ async fn on_demand_refresh_with_a_hold_on_record_opens_no_session() {
             .expect("the observer, which would fail for a bot token, is never reached");
         assert_eq!(refreshed["refresh_skipped"], json!({"reason": reason}));
         assert_eq!(refreshed["read_state"], cached["read_state"], "{reason}");
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+/// F-1: the API has no ledger but the one it is built with, and `main`
+/// builds that one over the store, which reads the holds on record. Built
+/// that way, `refresh=true` in `on_demand` opens no session while a hold is
+/// on record.
+#[tokio::test]
+async fn an_api_built_as_main_builds_it_keeps_the_short_session_off_a_hold() {
+    let mock = spawn_mock(VecDeque::new()).await;
+    for (hold, reason) in [
+        (
+            GatewayHold::CredentialRejected,
+            "credential_rejected_on_record",
+        ),
+        (GatewayHold::RequiredAction, "required_action_on_record"),
+    ] {
+        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+        store.record_gateway_hold(hold, None, Utc::now()).unwrap();
+        retain_observation(&store, Utc::now());
+        let token = Token::new("FAKE-gateway-switch-token").unwrap();
+        let ledger = Arc::new(StoreSessionLedger::new(
+            Arc::clone(&store),
+            crate::token_fingerprint(&token),
+        ));
+        let client = DiscordClient::with_options(token, TokenKind::Bot, mock.base.clone(), 2)
+            .unwrap()
+            .with_hold_ledger(Arc::clone(&ledger) as _);
+        let api = DaemonApi::new(
+            Arc::new(client),
+            Arc::clone(&store),
+            GatewayObservation::new(crate::GatewayMode::OnDemand),
+            ledger,
+        );
+        *api.me_id.lock().unwrap() = Some("7".into());
+        let refreshed = api
+            .get_read_state(read_state(true, Some("200")))
+            .await
+            .expect("the observer, which would fail for a bot token, is never reached");
+        assert_eq!(refreshed["refresh_skipped"], json!({"reason": reason}));
     }
     assert!(mock.requests.lock().unwrap().is_empty());
 }
@@ -299,8 +345,9 @@ async fn capabilities_report_the_gateway_observation_setting() {
 
     let disabled = DaemonApi::new(
         Arc::clone(&enabled.client),
-        store,
+        Arc::clone(&store),
         GatewayObservation::new(crate::GatewayMode::Disabled),
+        super::tests::test_ledger(&store),
     );
     *disabled.me_id.lock().unwrap() = Some("7".into());
     let value = disabled.get_capabilities().await.unwrap();
