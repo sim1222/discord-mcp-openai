@@ -132,13 +132,10 @@ async fn finished_sync_with(api: &DaemonApi, params: AccountSyncParams) -> Value
                 .get_sync_progress(SyncProgressParams { job_id: id.clone() })
                 .await
                 .unwrap();
-            // The round saves a terminal status before the job adds its
-            // own fields to the record; wait for the final record.
-            let terminal = matches!(
+            if matches!(
                 progress["progress"]["status"].as_str(),
                 Some("finished" | "partial" | "failed")
-            );
-            if terminal && progress["progress"].get("skipped_known_gone").is_some() {
+            ) {
                 break progress["progress"].clone();
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -412,6 +409,57 @@ async fn a_scheduled_round_skips_inventory_and_targets_known_gone() {
     );
 }
 
+/// `get_sync_progress` never shows a terminal status without the job's own
+/// fields: the record carrying it is written once, complete.
+#[tokio::test]
+async fn a_terminal_status_is_saved_only_in_the_complete_record() {
+    let session = FakeSession::live();
+    let h = harness(live_now(&session), true).await;
+    h.store
+        .execute_batch_for_test(
+            "CREATE TRIGGER complete_terminal_record BEFORE UPDATE ON account_sync_jobs
+             WHEN NEW.status IN ('finished','partial','paused','cancelled')
+              AND (json_type(NEW.progress_json,'$.inventory_refresh_skipped') IS NULL
+                OR json_type(NEW.progress_json,'$.skipped_known_gone') IS NULL
+                OR json_type(NEW.progress_json,'$.inventory_refresh_in_progress') IS NULL
+                OR json_type(NEW.progress_json,'$.budgets') IS NULL
+                OR json_type(NEW.progress_json,'$.coverage') IS NULL)
+             BEGIN SELECT RAISE(ABORT,'incomplete terminal record'); END;",
+        )
+        .unwrap();
+    let logs = crate::account_sync::tests::LogCapture::start();
+    let report = finished_sync(&h.api).await;
+    assert_eq!(report["status"], "finished", "{report}");
+    assert_eq!(
+        report["inventory_refresh_skipped"]["reason"],
+        "gateway_session_inventory"
+    );
+    let skipped = logs.line("account inventory refresh skipped");
+    assert!(
+        skipped.contains("reason=\"gateway_session_inventory\""),
+        "{skipped}"
+    );
+}
+
+/// A cache failure after the round, such as an unreadable coverage, settles
+/// the job like any other failure: never left running, never terminal
+/// without its fields.
+#[tokio::test]
+async fn a_round_whose_record_cannot_be_written_ends_failed_not_running() {
+    let session = FakeSession::live();
+    let h = harness(live_now(&session), true).await;
+    h.store
+        .execute_batch_for_test(
+            "CREATE TRIGGER no_finished_record BEFORE UPDATE ON account_sync_jobs
+             WHEN NEW.status='finished'
+             BEGIN SELECT RAISE(ABORT,'no finished record'); END;",
+        )
+        .unwrap();
+    let report = finished_sync(&h.api).await;
+    assert_eq!(report["status"], "failed", "{report}");
+    assert_eq!(report["error"]["error_source"], "cache");
+}
+
 #[tokio::test]
 async fn nothing_is_skipped_when_the_session_is_not_live() {
     let session = FakeSession::live();
@@ -527,14 +575,26 @@ async fn required_action_is_reported_and_pauses_background_rounds() {
     assert_eq!(preview["dry_run"], true);
 }
 
+/// Only an operator lifts a required action on record: a READY that says
+/// none does not resume rounds.
 #[tokio::test]
-async fn a_required_action_on_record_pauses_rounds_until_a_ready_says_otherwise() {
+async fn a_required_action_on_record_pauses_rounds_even_when_a_ready_says_none() {
     let session = FakeSession::connecting();
     session.status.lock().unwrap().required_action_present = None;
     let Harness {
         api, store, mock, ..
     } = harness(live_account(&session), false).await;
-    let api = api.with_required_action_on_record(true);
+    store
+        .record_gateway_hold(
+            discord_store::sqlite::gateway_records::GatewayHold::RequiredAction,
+            None,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let api = api.with_session_ledger(Arc::new(crate::StoreSessionLedger::new(
+        Arc::clone(&store),
+        "fp".into(),
+    )));
     *api.me_id.lock().unwrap() = Some(ME.into());
     let ping = api.ping().await.unwrap();
     assert_eq!(ping["gateway_session"]["required_action_on_record"], true);
@@ -556,13 +616,20 @@ async fn a_required_action_on_record_pauses_rounds_until_a_ready_says_otherwise(
     session.set_state(SessionState::Ready, Some(chrono::Utc::now()));
     session.status.lock().unwrap().required_action_present = Some(false);
     let ping = api.ping().await.unwrap();
+    assert_eq!(ping["gateway_session"]["required_action_on_record"], true);
     assert_eq!(
         ping["gateway_session"]["background_paused_by_required_action"],
-        false
+        true
     );
-    api.start_account_sync(AccountSyncParams::default())
+    let error = api
+        .start_account_sync(AccountSyncParams::default())
         .await
-        .expect("a READY without an action resumes rounds");
+        .unwrap_err();
+    assert_eq!(
+        error.data.unwrap()["error"]["code"],
+        "gateway_required_action",
+        "a READY without an action does not resume rounds"
+    );
     drop((store, mock));
 }
 

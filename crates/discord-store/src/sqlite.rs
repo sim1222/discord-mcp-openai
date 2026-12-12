@@ -605,6 +605,17 @@ impl Store {
         Ok(Self::with_connections(conn, Readers::open(path, READERS)?))
     }
 
+    /// Open an existing database already at the current schema, for
+    /// operator tools: it never creates, migrates or backs up the file.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        crate::migration::require_current(&conn, SCHEMA)?;
+        Ok(Self::with_connections(conn, Readers::none()))
+    }
+
     /// In-memory database, used by tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
@@ -623,9 +634,9 @@ impl Store {
     /// A handle to the same database whose cache work stops at `limit`.
     ///
     /// Reads through the handle are interrupted once the limit is exceeded and
-    /// waits for a busy connection give up with `CACHE_BUSY`; a write that has
-    /// started always completes. The handle owns no borrow of `self`, so it can
-    /// be moved onto a blocking thread.
+    /// waits for a busy connection give up with `CACHE_BUSY`; a write commits
+    /// only within the limit and rolls back otherwise. The handle owns no
+    /// borrow of `self`, so it can be moved onto a blocking thread.
     pub fn bounded(&self, limit: AccessLimit) -> Store {
         Self {
             conn: Arc::clone(&self.conn),
@@ -2531,7 +2542,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let now = chrono::Utc::now();
         store
-            .admit_gateway_identify("fp", now, now, |_| None::<()>)
+            .admit_gateway_identify(now, now, |_| None::<()>)
             .unwrap();
         store
             .record_gateway_hold(gateway_records::GatewayHold::RequiredAction, None, now)
@@ -2553,6 +2564,45 @@ mod tests {
             )
             .unwrap();
         assert!(backup.is_some(), "the upgrade backs up first");
+    }
+
+    #[test]
+    fn open_existing_never_creates_migrates_or_backs_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite3");
+        assert!(Store::open_existing(&missing).is_err());
+        assert!(!missing.exists(), "nothing is created");
+
+        let old = dir.path().join("v7.sqlite3");
+        let conn = Connection::open(&old).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "DROP TABLE gateway_holds;
+             CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, backup_path TEXT);
+             INSERT INTO schema_migrations VALUES(7,'2026-01-01',NULL); PRAGMA user_version=7;",
+        )
+        .unwrap();
+        drop(conn);
+        let error = Store::open_existing(&old)
+            .err()
+            .expect("an old schema is refused");
+        assert_eq!(error.code(), "CACHE_SCHEMA_MISMATCH", "{error}");
+        let version: i64 = Connection::open(&old)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7, "not migrated");
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("backup") || name.contains("bak"))
+            .collect();
+        assert!(files.is_empty(), "no backup: {files:?}");
+
+        let current = dir.path().join("current.sqlite3");
+        drop(Store::open(&current).unwrap());
+        let store = Store::open_existing(&current).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 8);
     }
 
     #[test]

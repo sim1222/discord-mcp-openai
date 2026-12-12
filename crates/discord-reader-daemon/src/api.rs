@@ -24,7 +24,7 @@ use crate::cache_write::{CacheWrite, CacheWriteTally};
 use crate::cached_reads::{
     self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
 };
-use crate::gateway_observation::{GatewayMode, GatewayObservation};
+use crate::gateway_observation::{GatewayMode, GatewayObservation, ShortObservation};
 use crate::live_account::LiveAccount;
 use crate::live_page::LivePage;
 use crate::message_lookup::{parse_message, DiscordMessageLookup, LookupError, MessageLookup};
@@ -63,9 +63,11 @@ pub struct DaemonApi {
     gateway_observation: GatewayObservation,
     /// The persistent session, in `persistent` mode.
     live_account: Option<Arc<LiveAccount>>,
-    /// Discord required an action of the account when a session last said,
-    /// in this process or an earlier one.
-    required_action_on_record: bool,
+    /// The Gateway ledger: holds on record in every mode, and where a short
+    /// session records what it learns.
+    ledger: Arc<crate::StoreSessionLedger>,
+    /// The ledger's view of the holds.
+    holds: Arc<crate::HoldsOnRecord>,
 }
 
 impl std::fmt::Debug for DaemonApi {
@@ -345,6 +347,7 @@ impl DaemonApi {
         gateway_observation: GatewayObservation,
     ) -> Self {
         let traffic = crate::traffic_policy::TrafficPolicy::default();
+        let ledger = Arc::new(crate::StoreSessionLedger::unread(Arc::clone(&store)));
         Self {
             channels: Self::channel_directory(&client, &store, &traffic),
             client,
@@ -359,7 +362,8 @@ impl DaemonApi {
             observation_lock: tokio::sync::Mutex::new(()),
             gateway_observation,
             live_account: None,
-            required_action_on_record: false,
+            holds: ledger.holds_on_record(),
+            ledger,
         }
     }
 
@@ -369,20 +373,26 @@ impl DaemonApi {
         self
     }
 
-    /// Whether a required action was on record at startup; see
-    /// [`StoreSessionLedger`](crate::StoreSessionLedger).
-    pub fn with_required_action_on_record(mut self, on_record: bool) -> Self {
-        self.required_action_on_record = on_record;
+    /// Report and honour the Gateway holds of `ledger`, and record there
+    /// what a short session learns. Give the client the same ledger
+    /// (`DiscordClient::with_hold_ledger`) so a REST 401 counts here at once.
+    /// Without it, nothing counts as on record until a short session records
+    /// a hold.
+    pub fn with_session_ledger(mut self, ledger: Arc<crate::StoreSessionLedger>) -> Self {
+        self.holds = ledger.holds_on_record();
+        self.ledger = ledger;
         self
     }
 
-    /// Background rounds pause while Discord requires an action of the
-    /// account: as the live session knows it, else as on record.
+    /// Background rounds pause while a required action is on record or the
+    /// live session sees one; only an operator clears the record.
     fn required_action_pauses(&self) -> bool {
-        self.live_account
-            .as_ref()
-            .and_then(|live| live.required_action_present())
-            .unwrap_or(self.required_action_on_record)
+        self.holds.required_action()
+            || self
+                .live_account
+                .as_ref()
+                .and_then(|live| live.required_action_present())
+                == Some(true)
     }
 
     /// The `gateway_session` status object of `ping` and `get_capabilities`.
@@ -391,7 +401,9 @@ impl DaemonApi {
             Some(live) => live.status_report(Utc::now()),
             None => json!({"mode": self.gateway_observation.name(), "state": null}),
         };
-        report["required_action_on_record"] = json!(self.required_action_on_record);
+        report["required_action_on_record"] = json!(self.holds.required_action());
+        report["credential_rejected_on_record"] = json!(self.holds.credential_rejected());
+        report["hold_matches_current_token"] = json!(self.holds.rejection_matches_current_token());
         report["background_paused_by_required_action"] = json!(self.required_action_pauses());
         report
     }
@@ -1874,11 +1886,18 @@ impl ReaderApi for DaemonApi {
         } else {
             None
         };
-        let fresh = if params.refresh {
-            self.gateway_observation.observe(self.client.as_ref()).await
-        } else {
-            None
-        };
+        let mut fresh = None;
+        let mut refused = None;
+        if params.refresh {
+            match self
+                .gateway_observation
+                .observe(self.client.as_ref(), &self.ledger)
+                .await
+            {
+                ShortObservation::Observed(observation) => fresh = Some(observation),
+                ShortObservation::Refused(reason) => refused = Some(reason),
+            }
+        }
         let refresh_skipped = if self.persistent() {
             let state = match &session {
                 Some((_, true, _)) => None,
@@ -1887,12 +1906,12 @@ impl ReaderApi for DaemonApi {
             };
             state.map(|state| json!({"reason": "gateway_session_not_live", "session_state": state}))
         } else {
-            (params.refresh && fresh.is_none())
-                .then(|| json!({"reason": "gateway_observation_disabled"}))
+            refused.map(|reason| json!({"reason": reason}))
         };
-        if refresh_skipped.is_some() && !self.persistent() {
+        if let (Some(reason), false) = (refused, self.persistent()) {
             tracing::info!(
-                "get_read_state refresh skipped: gateway observation is disabled; \
+                reason,
+                "get_read_state refresh skipped: no Gateway session opened; \
                  answering from the retained observation"
             );
         }
@@ -3171,11 +3190,10 @@ pub(crate) mod tests {
                     .get_sync_progress(SyncProgressParams { job_id: id.clone() })
                     .await
                     .unwrap();
-                let terminal = matches!(
+                if matches!(
                     progress["progress"]["status"].as_str(),
                     Some("finished" | "partial" | "failed")
-                );
-                if terminal && progress["progress"].get("skipped_known_gone").is_some() {
+                ) {
                     break progress;
                 }
                 tokio::task::yield_now().await;

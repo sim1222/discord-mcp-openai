@@ -80,7 +80,7 @@ stays the single gate.
 
   | Entry point | `on_demand` | `disabled` | `persistent` |
   |---|---|---|---|
-  | `observe(observer)` (one-shot) | calls `observe_account` | `None` | `None` |
+  | `observe(observer, ledger)` (one-shot) | calls `observe_account` unless a hold is on record | refused | refused |
   | `start_session(starter, …)` | `None` | `None` | starts the session, **at most once per gate** |
 
 - **One per client, one per database.** Below the gate, a `DiscordClient`
@@ -92,7 +92,15 @@ stays the single gate.
   `GatewaySessionStarter::start_gateway_session`. `lib.rs` and `main.rs` keep
   `#![deny(clippy::disallowed_methods)]`, and only the two gate methods carry
   `#[allow]`.
-- **Persistent consumers.** In `persistent` mode `observe` returns `None`, so
+- **`observe` refuses without touching the observer.** It answers
+  `Observed` or `Refused(reason)`: `gateway_observation_disabled` outside
+  `on_demand`, else the hold on record that keeps the one-shot from
+  IDENTIFYing (§3.7): `gateway_holds_unreadable`,
+  `credential_rejected_on_record` or `required_action_on_record`, in that
+  order. The ledger is a parameter, so no caller can reach `observe_account`
+  without its holds. `observe_account` takes the ledger as a `HoldLedger`
+  and records there what the one-shot meets (§3.7).
+- **Persistent consumers.** In `persistent` mode `observe` is refused, so
   `get_read_state` and every other observation consumer reads the live session
   state (§6).
 
@@ -107,8 +115,8 @@ stays the single gate.
 | `resuming` | Reconnecting to `resume_gateway_url`, or RESUME sent and RESUMED not yet received |
 | `backing_off` | Waiting before the next connect, RESUME or IDENTIFY |
 | `capped` | The next step would IDENTIFY, but a cap defers it: the daily cap, or two IDENTIFYs in the window without READY (§3.6) |
-| `held` | The session ledger holds IDENTIFYs off: a rejection of this token on record, or another process holds the session lock (§3.2, §3.7). Looked at again every 10 minutes; never connects meanwhile |
-| `stopped_fatal` | Fatal close, rejected credential, a READY that does not parse, or an internal error (§3.7). Never reconnects in this process |
+| `held` | The session ledger holds IDENTIFYs off: a credential rejection or a required action on record, or another process holds the session lock (§3.2, §3.7). Looked at again every 10 minutes; never connects meanwhile |
+| `stopped_fatal` | Fatal close, rejected credential, a required action, a READY that does not parse, or an internal error (§3.7). Never reconnects in this process |
 | `stopped` | Shut down with the daemon |
 
 `ready` is the state, not the health. Whether the session is **live** is
@@ -269,13 +277,29 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   for an IDENTIFY, the ledger admits it in one SQLite write transaction:
   it checks the holds, runs the policy below over the window, and logs the
   IDENTIFY when nothing defers it. The call runs on `spawn_blocking` with a
-  5 s timeout. An error or a timeout fails closed: **the session does not
-  connect at all**, state `backing_off`, reason `identify_log_unavailable`,
-  retried after the transport backoff. A broken ledger therefore never
-  becomes a connect–HELLO–close loop.
+  5 s timeout (`LEDGER_TIMEOUT`). An error or a timeout fails closed: **the
+  session does not connect at all**, state `backing_off`, reason
+  `identify_log_unavailable`, retried after the transport backoff. A broken
+  ledger therefore never becomes a connect–HELLO–close loop.
+- **An admission the session gave up on never counts (A-R1).** A timeout
+  does not stop the blocking call, so it could still log an IDENTIFY that
+  was never sent. Two guards:
+  - the store ledger bounds its own work, session lock included, at 4 s from
+    the call's start (`AccessLimit`): a commit past it is refused and rolls
+    back;
+  - the session keeps the timed-out call. Before it asks for another
+    admission it waits for that one (up to 5 s at a time; meanwhile it counts
+    as `identify_log_unavailable`) and releases it if it was admitted. A call
+    still running at shutdown, or when the session task is aborted, is
+    handed to a task of its own that does the same when it lands. So there
+    is never more than one admission in flight, and a stalled store cannot
+    turn into `identify_without_ready`.
 - **Release.** When op 2 was certainly not sent (the connect failed, HELLO
   was missing or invalid, the latch tripped before IDENTIFY), the admission
-  is released and does not count. Once the send started, it counts.
+  is released and does not count. Once the send started, it counts. The
+  release gets 1 s; past that it keeps running and lands later (logged as
+  "still running"), and only a store error leaves the IDENTIFY counted
+  (logged as "still logged").
 - **READY marks the entry.** A READY that parses marks its IDENTIFY `ready`;
   a session that stays ready for 10 minutes marks it `stable`.
 - **IDENTIFYs without READY (F5): two, then wait for the window.** When the
@@ -285,7 +309,9 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   timeout, an oversized or unparsable READY) therefore spends about two
   IDENTIFYs per rolling 24 hours, never the whole cap, also across restarts.
   Chosen over an escalating backoff because a restart could reset an
-  in-memory backoff, while the ledger survives it.
+  in-memory backoff, while the ledger survives it. An operator who knows the
+  cause can leave early with `gateway-holds clear --hold
+  identify_without_ready` (§9).
 - **At the cap** (`identify_cap_reached`), the session stays disconnected in
   state `capped`:
   - `next_attempt_at` is when the oldest logged IDENTIFY leaves the window;
@@ -305,13 +331,60 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   generation of §3.5. That trips the latch (unless the token was already
   rotated past it), and the session stops in `stopped_fatal`
   (`credential_rejected`).
-- **The rejection is kept across restarts (F6, S-2).** The session records it
-  in `gateway_holds` (`credential_rejected`) with the fingerprint of the
-  token as the client sends it (surrounding whitespace of the token file
-  trimmed): the first 8 bytes of its SHA-256, in hex, never the token itself. A restart with the same token file stays `held`
-  (`credential_rejected_on_record`) and never connects. A different token
-  file (another fingerprint) clears the hold at the next admission; so does
-  the operator (§9).
+- **The rejection is kept across restarts and blocks every token (F6, S-2,
+  B-R3).** The session records it in `gateway_holds` (`credential_rejected`).
+  While it is on record, no admission succeeds, whatever the token: a restart
+  stays `held` (`credential_rejected_on_record`) and never connects, also
+  with a new token file. Only the operator lifts it (§9). Strict fail-closed
+  was chosen over clearing on a new token: a token file can change without
+  anyone deciding that the account may connect again.
+- **A REST 401 records the rejection at once, in every mode.** `main` gives
+  the client the same ledger as the API (`DiscordClient::with_hold_ledger`),
+  in `disabled`, `on_demand` and `persistent` alike. The request whose 401
+  trips the latch starts the `credential_rejected` write right away (one
+  write of at most 1 s, below), before it reads the body, and answers once
+  the write is done or the bound is reached; a caller that stops waiting
+  loses nothing. Only the request that tripped the latch writes: concurrent
+  401s write once, and a 401 for a token READY had already replaced writes
+  nothing. A restart in any mode, also after a switch to `persistent`, is
+  then held (`credential_rejected_on_record`) instead of IDENTIFYing with a
+  token REST saw rejected, and `ping` reports the hold at once. A running
+  persistent session or a later one-shot that finds the latch tripped
+  records the same hold again; the write is an upsert.
+  - The record carries the fingerprint of the token as the client sends it
+    (surrounding whitespace of the token file trimmed): the first 8 bytes of
+    its SHA-256, in hex, never the token itself. It is information only:
+    `ping` reports `hold_matches_current_token` (§8.1).
+  - The fingerprint is that of the **secret-file token**, also when READY
+    had rotated in another token and Discord rejected that one (A-R5). The
+    file token may then show as matching although Discord never answered it.
+  - **Every hold gets one write of at most 1 s** (`record_hold`, shared by
+    the session, the one-shot and the REST 401). Past that the write keeps running and
+    lands later unless the store fails or the process exits first (logged at
+    `warn`, "still being recorded"); a store error is logged at `error`
+    ("could not be recorded"), and then a restart would IDENTIFY again
+    (§12). Either way the hold counts in this process at once: the ledger
+    sets its in-memory view before it writes.
+- **No IDENTIFY is sent in any mode while a hold is on record (B-R3, scope
+  of option A).** Both holds, the credential rejection and the required
+  action, refuse every admission of the persistent session (`held`, with
+  `credential_rejected_on_record` or `required_action_on_record`, the
+  rejection named first). The `on_demand` one-shot of
+  `get_read_state(refresh=true)` goes through the gate (§2), which reads the
+  holds the daemon read at startup and keeps current. With a hold on record,
+  or with holds that could not be read, it opens no connection and answers
+  from the retained observation with `refresh_skipped.reason` naming the
+  hold (`credential_rejected_on_record`, `required_action_on_record`,
+  `gateway_holds_unreadable`).
+- **The one-shot records what it meets.** A 4004, a rejection latched while
+  it runs, or a rejection latched before it started (it then does not
+  connect) is recorded as `credential_rejected`, with the secret-file
+  token's fingerprint; a READY that plainly carries a required action, also
+  one that does not parse otherwise, is recorded as `required_action`. The
+  write runs in the one-shot's own task before it answers, so a caller that
+  stopped waiting loses nothing; it gets the same 1 s bound. A failed write
+  is logged at `error`; the credential latch and the ledger's in-memory view
+  still keep this process from IDENTIFYing again.
 - **A READY that does not parse is fatal (F1).** The session publishes no
   state (a reader gets nothing; the previous session's state is dropped, never
   served as live), forgets its session id and sequence, closes with 1000 and
@@ -327,19 +400,26 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
     entry with an invalid id is skipped, every entry of an id listed twice is
     dropped, and either makes the read states `partial`; a channel entry that
     does not parse makes its guild's listing incomplete.
-- **`required_action` is kept across restarts (S-3).** The session records the
-  value of every READY and every `USER_REQUIRED_ACTION_UPDATE` in
-  `gateway_holds` (`required_action`), retrying every 5 s until written. At
-  startup the daemon reads it in every mode. While it is on record and no
-  READY of this process said otherwise, background rounds stay paused
-  (§8.1). A read error counts as on record (fail closed). Outside
-  `persistent` mode no READY updates the record, so only the operator lifts
-  it (§9): a decision, so that switching to `disabled` after an action was
-  required does not resume rounds by itself.
-- **`USER_REQUIRED_ACTION_UPDATE` (F3).** Only an explicit
-  `"required_action": null` clears the flag; any other value sets it. An
-  update without the key is malformed: counted in `malformed_events`, and the
-  flag is unchanged.
+- **A required action stops the session and is kept until the operator
+  clears it (S-3, decision (b)).** A READY or a `USER_REQUIRED_ACTION_UPDATE`
+  that says Discord requires an action of the account closes the connection
+  with 1000, records the `required_action` hold (one write of at most 1 s,
+  as above) and stops in `stopped_fatal` (`required_action`); the session
+  never reconnects in this process. A parsed READY still marks its IDENTIFY
+  ready first, so a later restart does not count it as one without READY. A
+  READY that does not parse but plainly carries an action stops as
+  `ready_unparsable` and records the hold too. Nothing Discord says lifts the
+  hold: only `gateway-holds clear --hold required_action` does, after the
+  operator resolved the action in a browser (§9). At startup the daemon
+  reads it in every mode; while it is on record, or the live session sees an
+  action, background rounds stay paused (§8.1). A read error counts as on
+  record (fail closed). This matches the stage-2 stop rule, which reverts to
+  `disabled` on a required action anyway.
+- **`USER_REQUIRED_ACTION_UPDATE` (F3).** Any value but an explicit
+  `"required_action": null` is a required action and stops the session as
+  above; `null` sets `required_action_present` to `false` and records
+  nothing. An update without the key is malformed: counted in
+  `malformed_events`, and the flag is unchanged.
 - **4010–4014** stop in `stopped_fatal` (`close_<code>`) without latching.
 - **4015** stops without latching too, visible in the status; a restart is the
   retry (Q3). Hourly retries refused for "too many sessions" would look
@@ -478,7 +558,7 @@ Discord. **No event ever triggers a REST request (N8).**
 | `GUILD_DELETE` otherwise | `Left`; its channels removed | Nothing deleted |
 | `GUILD_MEMBER_UPDATE` for the account | Own membership of that guild | Member observation |
 | `USER_UPDATE` (S9) | The account user | Nothing (identity is served from memory) |
-| `USER_REQUIRED_ACTION_UPDATE` (S10) | `required_action_present`; without the key: malformed, unchanged (F3) | `gateway_holds` (`required_action`, §3.7); own counter |
+| `USER_REQUIRED_ACTION_UPDATE` (S10) | An action: `required_action_present:true`, close 1000 and stop (§3.7); `null`: `false`; without the key: malformed, unchanged (F3) | `gateway_holds` (`required_action`) on an action only; own counter |
 | `PASSIVE_UPDATE_V1`/`V2`, `CHANNEL_UNREAD_UPDATE` | Raise `last_message_id`; activity without a body (S1) | Raise-only activity |
 | Any other event | Ignored | Nothing; counted under `other`, never logged with content |
 
@@ -682,7 +762,7 @@ by `max_targets` per run, not by activity (Q7).
 |---|---|---|
 | Session task (`discord-api`) | Socket, heartbeat, reconnect state machine, the fold | The socket (bounded), its timers, the `SessionLedger` admission on `spawn_blocking` with a timeout (raced against shutdown), a brief state lock |
 | Session supervisor (`discord-api`) | Turns a session panic into `stopped_fatal(internal_error)`, and a cancelled session task into `stopped` | The session task |
-| Ledger tasks (`discord-api`) | `mark_ready` and `mark_stable` (detached, each bounded by the 5 s timeout); `record_required_action` (one task, retried every 5 s); `record_rejection` (awaited at most 1 s) | The store, on `spawn_blocking` |
+| Ledger tasks (`discord-api`) | `mark_ready` and `mark_stable` (detached, each bounded by the 5 s timeout); `record_hold` (a rejection or a required action, awaited at most 1 s, not retried) | The store, on `spawn_blocking` |
 | Writer (daemon) | SQLite writes from the dirty set | The store, through `cache_task` budgets |
 | Writer supervisor (daemon) | Turns a writer panic into not-live (`internal_error`) | The writer |
 | RPC tasks | Answers | Brief borrows of the published state |
@@ -762,6 +842,8 @@ only:
   "heartbeat": {"opcode": 1, "interval_ms": 41250, "last_ack_at": "…"},
   "required_action_present": false,
   "required_action_on_record": false,
+  "credential_rejected_on_record": false,
+  "hold_matches_current_token": null,
   "background_paused_by_required_action": false,
   "last_event_at": "…",
   "events": {"READY": 1, "MESSAGE_CREATE": 120, "other": 30},
@@ -773,13 +855,23 @@ only:
 - `required_action_present` is `true`, `false`, or `null` while the session
   does not know (before READY, or after an unparsable one). Never the action
   itself (S10).
-- `required_action_on_record` is the value on record at startup (§3.7);
+- `required_action_on_record` is the value on record, read at startup and
+  kept current by what this process learned (§3.7): while it is, no
+  IDENTIFY is sent in any mode, with any token, and rounds stay paused;
   `background_paused_by_required_action` says whether rounds are paused now.
+- `credential_rejected_on_record` says whether a credential rejection is on
+  record: while it is, no IDENTIFY is sent in any mode, with any token
+  (§3.7). `hold_matches_current_token`
+  is `true` when the recorded fingerprint is that of the token in the secret
+  file now, `false` when it is another one's, and `null` without a rejection
+  or without a recorded fingerprint. An unreadable hold counts as on record,
+  with `null`.
 - `state_reason` names why the session waits or stopped:
   `identify_spacing`, `identify_cap_reached`, `identify_without_ready`,
   `identify_log_unavailable`, `credential_rejected_on_record`,
-  `session_lock_held`, `credential_rejected`, `ready_unparsable`,
-  `close_<code>`, `internal_error`, and the transport reasons.
+  `required_action_on_record`, `session_lock_held`, `credential_rejected`,
+  `required_action`, `ready_unparsable`, `close_<code>`, `internal_error`,
+  and the transport reasons.
 - The `events` keys are a fixed set of 27 dispatch names plus `other`; `t`
   never becomes a key. A key appears once its event arrived.
 - `as_of` is the last frame received while ready; `last_live_at` is the same
@@ -790,14 +882,14 @@ only:
 - `store.internal_error` is true once the writer task panicked; the session
   then counts as not live for the rest of the process.
 - In `on_demand` and `disabled` modes the object is `{"mode": "...",
-  "state": null}` plus the two `required_action` fields above.
+  "state": null}` plus the four hold fields above.
 
 **`required_action` pauses background rounds (S10, S-3).** In every mode,
 `start_account_sync` (non-dry-run) refuses with code `gateway_required_action`
-while Discord requires an action: as the live session knows it when it knows
-(`required_action_present` is not `null`), otherwise as on record. In `persistent` mode a READY without an action
-resumes rounds; in the other modes only clearing the record does (§9).
-On-demand reads keep working.
+while a required action is on record or the live session sees one
+(`required_action_present: true`). A READY without an action does not
+resume rounds; only clearing the record does (§9). Cached reads keep
+working; the `on_demand` one-shot is refused (§3.7).
 
 ### 8.2 Logs
 
@@ -815,7 +907,7 @@ On-demand reads keep working.
 | Field | `persistent` | Other modes |
 |---|---|---|
 | `gateway_observation` | `persistent` | `on_demand` / `disabled` (was `enabled` / `disabled`) |
-| `gateway_session` | §8.1 | `{"mode","state":null}` |
+| `gateway_session` | §8.1 | `{"mode","state":null}` plus the four hold fields of §8.1 |
 | `events.mode` | `persistent_session` | `on_demand_ready_snapshot` |
 | `events.continuous_subscription` | `false`; `continuous_session: true` | `false`, `continuous_session: false` |
 | `events.reason` | `guild_subscriptions_not_sent` | unchanged |
@@ -823,6 +915,7 @@ On-demand reads keep working.
 | `read_state.source`, `methods.get_read_state.source` | `discord_gateway_session` | `discord_gateway_ready` |
 | `methods.list_dms` | adds `session_backed:true` | unchanged |
 | `limitations` | adds "in persistent mode one Gateway session runs in the background and only updates the local cache" | unchanged |
+| `get_read_state` `refresh_skipped.reason` | `gateway_session_not_live` | `on_demand` adds `credential_rejected_on_record`, `required_action_on_record`, `gateway_holds_unreadable` (§3.7); `disabled` keeps `gateway_observation_disabled` |
 
 ## 9. Configuration, docs and rollout (requirement 8)
 
@@ -856,33 +949,74 @@ space again.
    - `list_dms` answers with `source:"gateway_session"`.
 3. **Stop criteria:** `gateway_session.last_close.code == 4004`,
    `gateway_session.state == "stopped_fatal"` with `state_reason`
-   `credential_rejected` or `ready_unparsable`, `state == "held"`,
-   `credential.status:"rejected"`, or `required_action_present:true`. Pause
+   `credential_rejected`, `required_action` or `ready_unparsable`,
+   `state == "held"`, `credential.status:"rejected"`,
+   `required_action_present:true`, or a hold on record
+   (`credential_rejected_on_record` or `required_action_on_record`). Pause
    and investigate if `identifies_last_24h` reaches 3. On any of them, set
    `disabled` and recreate. Do not retry, with this token or the next,
    without a new decision.
 4. **Before any planned restart,** check `credential.rotated` (§3.8). At most 6
    restarts per 24 h fit under the cap (N4).
 5. **Back out:** set `disabled` and recreate. Nothing in the store needs
-   repair, except a hold on record (below): a required action on record keeps
-   background rounds paused in every mode until it is cleared, and a
-   rejection keeps `persistent` from IDENTIFYing with that token.
+   repair, except a hold on record (below): either hold keeps every mode
+   from IDENTIFYing with any token until it is cleared, and a required
+   action on record also keeps background rounds paused.
 
-**Holds on record and how to clear them.** A rejection (4004) stays on record
-for the token's fingerprint, and a required action stays on record, across
-restarts (§3.7). A new token file clears the rejection by itself. To clear
-either by hand, stop the daemon and run:
+**Holds on record and how to clear them (B-R1, A-R6).** A rejection (4004
+or a REST 401, in any mode) and a required action stay on record across restarts (§3.7); a new token
+file lifts neither, and no READY lifts the required action. Clear a
+required action only after resolving it in a browser. Two IDENTIFYs without READY keep the
+session `capped` for up to 24 h (§3.6). The daemon binary lists and clears
+them, so the image needs no `sqlite3`:
+
+```
+discord-reader-daemon [--database <PATH>] gateway-holds list
+discord-reader-daemon [--database <PATH>] gateway-holds clear --hold required_action|credential_rejected|identify_without_ready
+```
+
+- It opens the existing database at the current schema only: no file is
+  created, migrated or backed up (`Store::open_existing`).
+- It never loads the credential and never prints the token or its
+  fingerprint.
+- It takes the Gateway session lock (§3.2) for its duration and refuses while
+  another process holds it. A `persistent` daemon holds that lock from its
+  first admission until it exits, also after its session stopped for good
+  (the `SessionHandle` keeps the ledger). Only a `persistent` daemon takes
+  it, so a running `disabled` or `on_demand` daemon is not detected; and a
+  running daemon keeps the holds it read at startup. **Stop the service first** and
+  start it again afterwards.
+- `clear --hold identify_without_ready` deletes only the IDENTIFYs of the
+  last 24 h (the session's window) logged after the newest one that reached
+  READY and not READY themselves: the rows behind the deferral. They then
+  count toward neither the cap nor the spacing. Older ones defer nothing and
+  stay.
+
+Docker Compose (service `discord-reader`; the image's entrypoint drops to uid
+10001; `DATABASE_URL` comes from the service):
 
 ```sh
-sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='credential_rejected'"
-sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='required_action'"
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml stop discord-reader
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml run --rm --no-deps discord-reader /usr/local/bin/discord-reader-daemon gateway-holds list
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml run --rm --no-deps discord-reader /usr/local/bin/discord-reader-daemon gateway-holds clear --hold credential_rejected
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml up -d discord-reader
+```
+
+systemd (as the database's owner, so no root-owned WAL or lock file is left):
+
+```sh
+sudo systemctl stop discord-reader-daemon
+sudo -u discord-reader /usr/local/bin/discord-reader-daemon --database /var/lib/discord-reader/discord.sqlite3 gateway-holds clear --hold required_action
+sudo systemctl start discord-reader-daemon
 ```
 
 **Files beside the database.** `<database>.gateway-session.lock` is the
 session lock (§3.2): leave it; it is empty, and the lock is released when the
 process exits. `<database>.backup-v3-*.sqlite3.partial` is an interrupted
 migration backup: it is removed on failure, and on the next start once older
-than 15 minutes.
+than 15 minutes. A migration that fails after its backup succeeded leaves one
+complete `<database>.backup-v3-*.sqlite3` per restart; if startup keeps
+failing, stop the service and remove the extra ones (N-C).
 
 ## 10. Module boundaries and traits
 
@@ -896,7 +1030,7 @@ Dependencies point down only: daemon → discord-store → discord-api.
 | `account_observation` | One short READY observation; uses `gateway_protocol` | as today |
 | `account_events` | Parses dispatches into typed, content-free `AccountEvent`s | `pub` types, `pub(crate)` parser |
 | `account_state` | Folds READY and events into the account's facts and the dirty set | `pub` |
-| `gateway_session` | Runs one persistent session: connect, IDENTIFY/RESUME, heartbeat, backoff, spacing, cap, fatal stops; publishes the state | `pub` API, private internals |
+| `gateway_session` | Runs one persistent session: connect, IDENTIFY/RESUME, heartbeat, backoff, spacing, cap, fatal stops; publishes the state; `Hold`, `HoldLedger` and the bounded `record_hold` the one-shot shares | `pub` API, private internals |
 
 ```rust
 pub trait GatewaySessionStarter {
@@ -904,9 +1038,20 @@ pub trait GatewaySessionStarter {
         -> Result<SessionHandle, SessionStartError>;
 }
 
+/// What keeps every IDENTIFY off until an operator clears it.
+pub enum Hold { CredentialRejected, RequiredAction }
+
+/// Keeps holds across restarts. The persistent session and the one-shot
+/// (`AccountObserver::observe_account(holds)`) both record here, through
+/// `record_hold` on spawn_blocking, bounded to 1 s.
+pub trait HoldLedger: Send + Sync {
+    fn record_hold(&self, hold: Hold, at: DateTime<Utc>) -> Result<(), LedgerError>;
+}
+
 /// What the session keeps across restarts (schema v8): its IDENTIFYs and
-/// holds. Called on spawn_blocking with a timeout.
-pub trait SessionLedger: Send + Sync {
+/// holds. Called on spawn_blocking with a timeout (`LEDGER_TIMEOUT`, 5 s);
+/// an implementation finishes or rolls back its own work within it.
+pub trait SessionLedger: HoldLedger {
     /// Atomically: unless a hold forbids IDENTIFYs, run `policy` over the
     /// IDENTIFYs logged since `since`, and when it defers nothing, log one at `at`.
     fn admit_identify(&self, since: DateTime<Utc>, at: DateTime<Utc>,
@@ -915,8 +1060,6 @@ pub trait SessionLedger: Send + Sync {
     fn release_identify(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
     fn mark_ready(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
     fn mark_stable(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
-    fn record_rejection(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
-    fn record_required_action(&self, present: bool, at: DateTime<Utc>) -> Result<(), LedgerError>;
 }
 
 pub struct SessionHandle { /* unique: monitor(), async shutdown(self) */ }
@@ -939,9 +1082,12 @@ Crate-private seams for tests: `Connector`, `Clock`, `Jitter`.
 - `observe_session_channels(user, channels, at)`: raise-only rows and
   enrollment, threads beside their parent;
 - `admit_gateway_identify` (one IMMEDIATE transaction: holds, policy, log;
-  clears a rejection recorded for another fingerprint),
+  any rejection on record refuses it),
   `release_gateway_identify`, `gateway_identifies_since`,
   `mark_gateway_identify_ready`, `mark_gateway_identify_stable`;
+- `unready_gateway_identifies`, `clear_unready_gateway_identifies` (§9);
+- `open_existing(path)`: an existing database at the current schema, never
+  created, migrated or backed up (operator tools);
 - `record_gateway_hold`, `clear_gateway_hold`, `gateway_hold`;
   `try_gateway_session_lock` (the sidecar lock of §3.2);
 - `save_read_state_rows` (S-1); `save_account_observation` deletes the rows
@@ -954,7 +1100,8 @@ Crate-private seams for tests: `Connector`, `Clock`, `Jitter`.
 | Module | Responsibility |
 |---|---|
 | `gateway_observation` | The operator's mode and the single gate for both kinds of session |
-| `session_ledger` (new) | `StoreSessionLedger`: the `SessionLedger` port over the store, with the token fingerprint and the session lock; `required_action_on_record` for startup |
+| `session_ledger` (new) | `StoreSessionLedger`: the `SessionLedger` and `HoldLedger` ports over the store, with the token fingerprint, the session lock and a 4 s admission bound; `HoldsOnRecord`, the holds as last read or learned, for `ping`, the pause and the gate |
+| `gateway_holds` (new) | The operator's `gateway-holds list` / `clear` over an existing database, under the session lock |
 | `live_account` (new) | Reads the session's state for the API: liveness, read-state policy, DM list, own member, skip rules, status JSON |
 | `account_writer` (new) | Drains the dirty set into the store; full flush at READY; session record; backoff |
 | `api.rs` | Consults the live account for read state, DMs, own member, identity, coverage, inventory skip, target selection and `required_action` |
@@ -979,9 +1126,14 @@ pub struct WriterHandle { /* start(&LiveAccount, Arc<Store>), async shutdown(sel
 ```
 
 `DaemonApi` holds `Option<Arc<LiveAccount>>`, `None` outside `persistent`
-mode, and the `required_action` on record at startup. The session modules
-are `pub(crate)`; `lib.rs` re-exports what `main` wires. `main.rs` wires client → gate → session → `LiveAccount` → writer → API,
-and shuts down session, then writer (final drain, bounded to 5 s).
+mode, and the `StoreSessionLedger` that `main` also gives the session
+(`with_session_ledger`): its holds in every mode, and where the one-shot
+records. The client records a REST 401 in the same ledger
+(`with_hold_ledger`). The session modules are `pub(crate)`; `lib.rs`
+re-exports what `main` wires. `main.rs` wires store → ledger → client →
+gate → session → `LiveAccount` → writer → API, and shuts down session, then
+writer (final drain, bounded to 5 s). No test runs `main` itself: the API
+test of row 78 wires the ledger the same way.
 
 The plan had `dyn LiveAccount` as the port. The port is now the narrower
 `AccountSession` trait, and the policy over it is one concrete struct, so the
@@ -1052,7 +1204,7 @@ and store):
 | 45 | `USER_REQUIRED_ACTION_UPDATE` without the key changes nothing | F3, A3 |
 | 46 | An unavailable ledger never connects and backs off | F4, A4, B5 |
 | 47 | IDENTIFYs without READY stop after two until the next day, an oversized READY included | F5, A5 |
-| 48 | A rejection and `required_action` on record hold a restart; a new token clears the rejection | F6, S-2, S-3, B2, B3 |
+| 48 | A rejection and `required_action` on record hold every IDENTIFY of a restart; a new token file lifts neither, nor does a READY; `ping` says whether it was the current token's | F6, S-2, S-3, B2, B3, B-R3 |
 | 49 | The allowlist test walks the generated kind list; the browser one-shot sends only op 2 and op 40 | F7, A12 |
 | 50 | Shutdown while the ledger blocks stops the runner; no socket stays open | F8, A8 |
 | 51 | An unparsable `CHANNEL_CREATE` makes its guild's listing incomplete | F9, A13 |
@@ -1071,6 +1223,18 @@ and store):
 | 64 | A `CHANNEL_UPDATE` that raises a never-read target makes it unseen | B10, N-8 |
 | 65 | `get_member` falls back for a guild without an own member in the session | B11 |
 | 66 | A writer that keeps failing is reported `stalled` and not live; a success resets it | B12, N-4 |
+| 67 | An admission that lands after its timeout (5.3 s and 55 s stalls) is released before the next; one that outlives the store ledger's bound rolls back; at shutdown it is released when it lands | A-R1 |
+| 68 | The record saved with a terminal status already holds `inventory_refresh_skipped`, `skipped_known_gone`, `budgets` and `coverage`; the session-backed skip is logged; a failed final write ends the job `failed` | B-R2 |
+| 69 | `gateway-holds list` and `clear` over an existing database; refused while a session holds the lock; no database is created, migrated or backed up | B-R1, A-R6 |
+| 70 | A slow required-action write does not keep the session from stopping; it lands later | A-R2 |
+| 71 | Shutdown aborts a runner stuck outside a select; the F8 tests fail rather than hang; a session stopped for good keeps its ledger (and lock) until shutdown | A-R3, B-R1 |
+| 72 | A bounded ledger call tells a failure from a slow call | A-R4, N-D |
+| 73 | A failed middle chunk leaves an existing inventory's `refreshed_at` as it was | N-B |
+| 74 | With a credential rejection or a required action on record, or unreadable holds, the `on_demand` one-shot opens no connection and answers with `refresh_skipped.reason` naming the hold | Scope of the strict hold (option A) |
+| 75 | A required action in READY or in an update closes with 1000, records the hold and stops in `stopped_fatal` (`required_action`) without reconnecting; a READY still marks its IDENTIFY ready; `null` records nothing | Decision (b) |
+| 76 | The one-shot records a 4004, a rejection latched during or before it, and a READY's required action (also in a READY that does not parse) before it answers, also for a caller that stopped waiting; a slow write holds the answer back 1 s at most; a failed write is logged at `error` and the latch stays | One-shot records holds |
+| 77 | A hold counts in this process even when its write failed; the one-shot's rejection carries the configured token's fingerprint; what a one-shot recorded keeps the next one off | One-shot records holds |
+| 78 | A REST 401 that trips the latch records `credential_rejected` before it answers, in every mode, with the configured token's fingerprint; `ping` shows it at once and a restarted ledger is held; a caller that stopped waiting loses nothing; concurrent 401s write once and a superseded 401 writes nothing; a slow write holds the answer back 1 s at most; a failed write is logged at `error` without the token | REST records the rejection |
 
 ### 11.1 Where the tests are
 
@@ -1079,12 +1243,13 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 `account_events.rs`; `writer` = `discord-reader-daemon/src/account_writer.rs`,
 `live` = `live_account.rs`, `api` = `api/persistent_session_tests.rs`, `switch` =
 `api/gateway_switch_tests.rs`, `gate` =
-`gateway_observation.rs`, `ledger` = `session_ledger.rs`, `main` = `main.rs`;
+`gateway_observation.rs`, `ledger` = `session_ledger.rs`, `holds` =
+`gateway_holds.rs`, `main` = `main.rs`;
 `obs` = `discord-api/src/account_observation.rs`, `credential` =
 `credential.rs`, `client` = `client.rs`; `store` =
 `discord-store/src/account.rs`, `session_channels.rs`, `sqlite.rs`,
 `records` = `gateway_records.rs`, `observations` = `observations.rs`,
-`migration` = `migration.rs`.
+`migration` = `migration.rs`, `access` = `access.rs`; `sqlite` = its tests.
 
 | # | Tests |
 |---|---|
@@ -1129,13 +1294,13 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 39 | writer `a_failed_write_backs_off_and_loses_nothing`; gw `restored_changes_are_kept_with_later_ones` |
 | 40 | gw `op7_and_resumable_op9_resume`, `session_ending_closes_reidentify_and_the_rest_resume`, `closes_4010_to_4015_stop_without_latching`; proto `close_codes_map_to_resume_reidentify_or_stop` |
 | 41 | api `an_event_stream_sends_no_discord_request` |
-| 42 | gw `required_action_is_surfaced_and_recorded`; api `required_action_is_reported_and_pauses_background_rounds` |
+| 42 | gw `a_required_action_in_ready_stops_the_session_and_is_recorded`; api `required_action_is_reported_and_pauses_background_rounds` |
 | 43 | gw `an_unparsable_first_ready_stops_and_keeps_a_present_action`, `an_unparsable_ready_after_a_good_one_clears_the_state`, `a_duplicated_read_state_does_not_fail_ready`; obs `bad_or_duplicated_read_state_entries_are_dropped_and_make_it_partial` |
 | 44 | gw `a_4004_on_the_socket_whose_ready_rotated_the_token_latches_it`; credential `on_ready_reports_the_generation_the_connection_now_holds` |
-| 45 | events `a_required_action_update_without_the_key_says_nothing`; gw `required_action_is_surfaced_and_recorded` |
+| 45 | events `a_required_action_update_without_the_key_says_nothing`; gw `a_required_action_update_stops_the_session_and_is_recorded` |
 | 46 | gw `an_unavailable_ledger_never_connects_and_backs_off`; ledger `a_broken_table_makes_the_ledger_unavailable` |
 | 47 | gw `identifies_without_ready_stop_after_two_until_the_next_day`, `identifies_without_ready_defer_until_the_older_leaves_the_window` |
-| 48 | gw `holds_on_record_keep_identify_off_until_cleared`; ledger `a_rejection_on_record_holds_the_same_token_after_a_restart_only`, `required_action_is_kept_across_restarts_until_a_session_clears_it`, `fingerprints_tell_tokens_apart_without_containing_them`; records `a_rejection_on_record_holds_its_token_only`, `holds_are_recorded_and_cleared`; api `a_required_action_on_record_pauses_rounds_until_a_ready_says_otherwise`; switch `a_required_action_on_record_pauses_rounds_in_every_mode`; ledger `a_resaved_token_file_keeps_its_fingerprint` |
+| 48 | gw `holds_on_record_keep_identify_off_until_cleared`; ledger `a_rejection_on_record_holds_every_token_until_an_operator_clears_it`, `a_rejection_without_a_fingerprint_matches_no_token`, `unreadable_holds_count_as_on_record`, `a_required_action_holds_every_identify_across_restarts_until_an_operator_clears_it`, `fingerprints_tell_tokens_apart_without_containing_them`, `a_resaved_token_file_keeps_its_fingerprint`; records `a_rejection_on_record_holds_every_token_until_cleared`, `a_required_action_on_record_holds_every_identify_until_cleared`, `holds_are_recorded_and_cleared`; api `a_required_action_on_record_pauses_rounds_even_when_a_ready_says_none`; switch `a_required_action_on_record_pauses_rounds_in_every_mode`, `ping_reports_a_credential_rejection_on_record_and_whose_it_was` |
 | 49 | proto `the_wire_can_carry_only_heartbeats_identify_and_resume`; obs `the_browser_one_shot_sends_only_identify_and_qos_heartbeats` |
 | 50 | gw `shutdown_while_the_ledger_is_blocked_stops_the_runner_at_once`, `shutdown_closes_with_1000_and_never_reconnects` |
 | 51 | events `an_unparsable_guild_channel_event_names_its_guild`; state `an_unparsable_channel_event_makes_its_guilds_listing_incomplete` |
@@ -1154,6 +1319,18 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 64 | writer `a_channel_update_that_raises_a_never_read_target_makes_it_unseen`; state `a_channel_update_that_raises_activity_reports_it` |
 | 65 | api `own_member_falls_back_for_a_guild_without_one_in_the_session` |
 | 66 | writer `a_writer_that_keeps_failing_is_reported_and_not_live` |
+| 67 | gw `an_admission_that_lands_after_its_timeout_is_released`, `shutdown_while_the_ledger_is_blocked_stops_the_runner_at_once`; ledger `an_admission_past_its_limit_logs_no_identify`, `an_admission_ends_before_the_session_gives_up_on_it`; access `a_bounded_write_never_commits_after_its_limit_was_exceeded` |
+| 68 | api `a_terminal_status_is_saved_only_in_the_complete_record`, `a_round_whose_record_cannot_be_written_ends_failed_not_running` |
+| 69 | holds `list_names_every_hold_without_the_fingerprint`, `clear_removes_only_the_named_hold`, `a_running_persistent_daemon_keeps_the_command_off`, `a_missing_database_is_refused_and_not_created`, `hold_names_parse_and_unknown_ones_are_refused`; main `gateway_holds_commands_are_parsed`; records `identifies_without_ready_since_the_last_ready_one_are_counted_and_cleared`; sqlite `open_existing_never_creates_migrates_or_backs_up` |
+| 70 | gw `a_slow_required_action_write_lands_after_the_stop` |
+| 71 | gw `shutdown_aborts_a_runner_stuck_outside_a_select`, `shutdown_while_the_ledger_is_blocked_stops_the_runner_at_once`, `a_session_stopped_for_good_keeps_its_ledger_until_shutdown` |
+| 72 | gw `a_ledger_call_without_an_answer_is_failed_or_slow` |
+| 73 | writer `a_failed_middle_chunk_leaves_an_existing_inventory_as_it_was` |
+| 74 | gate `a_hold_on_record_keeps_the_short_session_off`; ledger `a_hold_or_an_unreadable_record_refuses_any_identify`; switch `on_demand_refresh_with_a_hold_on_record_opens_no_session` |
+| 75 | gw `a_required_action_in_ready_stops_the_session_and_is_recorded`, `a_required_action_update_stops_the_session_and_is_recorded`, `an_unparsable_first_ready_stops_and_keeps_a_present_action` |
+| 76 | obs `a_required_action_in_ready_is_recorded_before_the_answer`, `a_required_action_in_a_ready_that_does_not_parse_is_recorded`, `a_ready_without_an_action_records_nothing`, `a_slow_hold_write_holds_the_answer_back_for_a_second_at_most`; client `close_4004_rejects_the_credential_even_when_the_caller_stopped_waiting`, `a_rest_401_before_hello_keeps_identify_off_the_wire`, `an_observation_after_a_rejection_records_it_without_connecting`, `a_hold_that_cannot_be_recorded_is_logged_and_the_latch_stays` |
+| 77 | ledger `a_hold_learned_counts_in_this_process_even_when_recording_it_failed`, `a_rejection_is_recorded_with_the_configured_tokens_fingerprint`; gate `what_a_short_session_learns_keeps_the_next_one_off` |
+| 78 | client `a_401_records_a_credential_rejected_hold_before_it_is_answered`, `a_401_dropped_while_its_body_is_read_still_records_its_hold`, `concurrent_401s_record_one_hold`, `a_final_401_for_a_replaced_token_is_superseded_not_rejected`, `a_slow_hold_record_delays_the_401_answer_by_at_most_its_bound`, `a_hold_that_cannot_be_recorded_logs_one_error_without_the_token`; credential `rejection_is_terminal_and_first_evidence_wins`, `rejection_of_a_superseded_token_does_not_trip_the_current_one`; api `a_rest_401_puts_a_credential_hold_on_record_in_every_mode` |
 
 Also from the code review: gw `a_latch_while_capped_stops_within_a_minute`
 (N8), `the_spacing_jitter_is_drawn_once_per_identify` (N5),
@@ -1202,6 +1379,7 @@ Unchanged: the URL queries, the handshake headers per profile, IDENTIFY
 | 9 | Failure patterns, now bounded: no connect without an admitted IDENTIFY (F4), and at most about two IDENTIFYs without READY per rolling 24 h (F5) | — | Bounded by §3.6 |
 | 10 | Close 1000 at shutdown | 1001 or none [I] | Named above |
 | 11 | Close 1000 right after a READY that does not parse, then silence until a restart | — | Residual; fatal by design (§3.7) |
+| 11a | Close 1000 right after a READY or an update that carries a required action, then silence until an operator clears the hold and restarts | Stays connected and shows the action [I] | Residual; fail closed by decision (b) (§3.7) |
 | 12 | Messages and frames up to 128 MiB accepted; a larger READY ends the connection before READY | Unknown | Counted under §3.6's pre-READY rule |
 
 Implementation residuals (not web-client deviations):
@@ -1213,11 +1391,26 @@ Implementation residuals (not web-client deviations):
   `malformed_events`; its fact is lost until the next READY. A guild channel
   event that does not parse at least marks its guild's listing incomplete
   (F9).
-- A rejection on record is cleared by a new token file or by hand (§9), never
-  by time: a token that Discord rejected once is not tried again. Recording
-  it gets one attempt of at most 1 s; if that fails (logged at `error`), the
-  process still stops, but a restart with the same token would IDENTIFY
-  again.
+- A hold on record (a rejection or a required action) blocks every token,
+  in every mode (the `on_demand` one-shot included), and is cleared only by
+  hand (§9), never by time, by a new token file or by a READY. A rejection is
+  recorded under the
+  secret-file token's fingerprint, also when Discord rejected a token READY
+  had rotated in (A-R5); the fingerprint is information only.
+- The `on_demand` one-shot records a rejection latched before it started
+  although it met none itself, and the persistent session records a
+  rejection whatever latched it: after a REST 401, which records its own,
+  the same hold is written again (an upsert). This also covers a REST write
+  that failed.
+- Recording a hold gets one write of at most 1 s, in the session, the
+  one-shot and the REST 401 alike, and is not retried. A write past that keeps running and
+  lands unless the store fails or the process exits first (`warn`, "still
+  being recorded"). A store error (`error`, "could not be recorded") leaves
+  nothing on record: this process still keeps the hold (the session stops,
+  the latch and the in-memory view stay), but a restart would IDENTIFY
+  again (A-R4, A-R7, N-D).
+- A release that takes longer than 1 s lands later; only a store error
+  leaves a never-sent IDENTIFY counted (A-R4).
 - `mark_ready` and `mark_stable` run as detached tasks, each bounded by the
   5 s ledger timeout (N11); a write they lose makes the ledger more cautious,
   never less.

@@ -1,9 +1,9 @@
 //! What a persistent Gateway session keeps across restarts: the log of its
-//! IDENTIFYs, which spaces and caps them; holds that keep IDENTIFYs off or
-//! background work paused (a credential Discord rejected, an action Discord
-//! requires); a per-account session record saying when the session was last
-//! live; and a lock that lets one process at a time run a session over the
-//! database.
+//! IDENTIFYs, which spaces and caps them; holds that keep every IDENTIFY off
+//! and background work paused (a credential Discord rejected, an action
+//! Discord requires); a per-account session record saying when the session
+//! was last live; and a lock that lets one process at a time run a session
+//! over the database.
 //!
 //! Times are RFC 3339 UTC strings with millisecond precision and a `Z`
 //! suffix, so they compare as text.
@@ -32,10 +32,11 @@ pub struct GatewayIdentify {
 /// A hold kept across restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayHold {
-    /// Discord rejected the credential whose fingerprint is recorded:
-    /// no IDENTIFY with it.
+    /// Discord rejected a credential: no IDENTIFY with any token until an
+    /// operator clears it. The fingerprint is kept for information only.
     CredentialRejected,
-    /// Discord requires an action of the account: background work pauses.
+    /// Discord requires an action of the account: no IDENTIFY and no
+    /// background work until an operator clears it.
     RequiredAction,
 }
 
@@ -62,8 +63,8 @@ pub enum GatewayAdmission<T> {
     Admitted,
     /// The policy deferred it.
     Deferred(T),
-    /// The credential with this fingerprint was rejected on record.
-    CredentialRejected,
+    /// A hold on record forbids it.
+    Held(GatewayHold),
 }
 
 /// Held for the life of a process, it keeps other processes from running a
@@ -113,37 +114,35 @@ fn identifies_since(
         .collect()
 }
 
+/// The IDENTIFYs at or after `?1` and after the newest one that reached
+/// READY, not READY themselves. Timestamps are stored in a sortable form.
+const TRAILING_UNREADY: &str = "ready=0 AND identified_at>=?1 AND identified_at > \
+     COALESCE((SELECT MAX(identified_at) FROM gateway_identifies WHERE ready=1), '')";
+
 impl Store {
-    /// Atomically: unless Discord rejected the credential with
-    /// `fingerprint` on record, run `policy` over the IDENTIFYs logged at or
-    /// after `since`, and when it defers nothing, log an IDENTIFY at `at`
-    /// and prune entries older than a week. A rejection recorded for another
-    /// fingerprint is cleared: the token changed.
+    /// Atomically: unless a hold is on record, run `policy` over the
+    /// IDENTIFYs logged at or after `since`, and when it defers nothing, log
+    /// an IDENTIFY at `at` and prune entries older than a week. A hold holds
+    /// every token until it is cleared; a rejection is named first.
     pub fn admit_gateway_identify<T>(
         &self,
-        fingerprint: &str,
         since: DateTime<Utc>,
         at: DateTime<Utc>,
         policy: impl FnOnce(&[GatewayIdentify]) -> Option<T>,
     ) -> Result<GatewayAdmission<T>, StoreError> {
         let conn = self.writer()?;
         let tx = rusqlite::Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let key = GatewayHold::CredentialRejected.key();
-        let rejected: Option<Option<String>> = tx
-            .query_row(
-                "SELECT token_fingerprint FROM gateway_holds WHERE hold=?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match rejected {
-            Some(Some(recorded)) if recorded == fingerprint => {
-                return Ok(GatewayAdmission::CredentialRejected)
+        for hold in [GatewayHold::CredentialRejected, GatewayHold::RequiredAction] {
+            let on_record = tx
+                .query_row(
+                    "SELECT 1 FROM gateway_holds WHERE hold=?1",
+                    [hold.key()],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if on_record.is_some() {
+                return Ok(GatewayAdmission::Held(hold));
             }
-            Some(_) => {
-                tx.execute("DELETE FROM gateway_holds WHERE hold=?1", [key])?;
-            }
-            None => {}
         }
         let logged = identifies_since(&tx, since)?;
         if let Some(deferral) = policy(&logged) {
@@ -179,6 +178,29 @@ impl Store {
     ) -> Result<Vec<GatewayIdentify>, StoreError> {
         let reader = self.reader()?;
         identifies_since(&reader, since)
+    }
+
+    /// How many IDENTIFYs logged at or after `since`, and after the newest
+    /// one that reached READY, never reached READY themselves.
+    pub fn unready_gateway_identifies(&self, since: DateTime<Utc>) -> Result<usize, StoreError> {
+        let count: i64 = self.reader()?.query_row(
+            &format!("SELECT COUNT(*) FROM gateway_identifies WHERE {TRAILING_UNREADY}"),
+            [text(since)],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Forget the IDENTIFYs [`Store::unready_gateway_identifies`] counts, so
+    /// they no longer defer the session; returns how many.
+    pub fn clear_unready_gateway_identifies(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<usize, StoreError> {
+        Ok(self.writer()?.execute(
+            &format!("DELETE FROM gateway_identifies WHERE {TRAILING_UNREADY}"),
+            [text(since)],
+        )?)
     }
 
     /// Mark the IDENTIFY logged at `at` answered by READY.
@@ -333,8 +355,50 @@ mod tests {
 
     fn admit(store: &Store, at: DateTime<Utc>) -> GatewayAdmission<()> {
         store
-            .admit_gateway_identify("fp", at - chrono::Duration::days(1), at, |_| None)
+            .admit_gateway_identify(at - chrono::Duration::days(1), at, |_| None)
             .unwrap()
+    }
+
+    #[test]
+    fn identifies_without_ready_since_the_last_ready_one_are_counted_and_cleared() {
+        let store = Store::open_in_memory().unwrap();
+        let since = at("2026-12-11T12:00:00Z");
+        assert_eq!(store.unready_gateway_identifies(since).unwrap(), 0);
+        for time in [
+            "2026-12-10T00:00:00Z",
+            "2026-12-12T00:00:00Z",
+            "2026-12-12T01:00:00Z",
+            "2026-12-12T02:00:00Z",
+            "2026-12-12T03:00:00Z",
+        ] {
+            assert_eq!(admit(&store, at(time)), GatewayAdmission::Admitted);
+        }
+        assert_eq!(
+            store.unready_gateway_identifies(since).unwrap(),
+            4,
+            "none in the window reached READY; the older one is outside it"
+        );
+        store
+            .mark_gateway_identify_ready(at("2026-12-12T01:00:00Z"))
+            .unwrap();
+        assert_eq!(store.unready_gateway_identifies(since).unwrap(), 2);
+        assert_eq!(store.clear_unready_gateway_identifies(since).unwrap(), 2);
+        assert_eq!(store.unready_gateway_identifies(since).unwrap(), 0);
+        let left: Vec<_> = store
+            .gateway_identifies_since(at("2026-12-01T00:00:00Z"))
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.at, entry.ready))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (at("2026-12-10T00:00:00Z"), false),
+                (at("2026-12-12T00:00:00Z"), false),
+                (at("2026-12-12T01:00:00Z"), true)
+            ],
+            "only the trailing IDENTIFYs without READY in the window go"
+        );
     }
 
     #[test]
@@ -393,7 +457,6 @@ mod tests {
         let mut seen = Vec::new();
         let decided = store
             .admit_gateway_identify(
-                "fp",
                 at("2026-12-11T12:00:00Z"),
                 at("2026-12-12T01:00:00Z"),
                 |logged| {
@@ -414,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejection_on_record_holds_its_token_only() {
+    fn a_rejection_on_record_holds_every_token_until_cleared() {
         let store = Store::open_in_memory().unwrap();
         store
             .record_gateway_hold(
@@ -425,24 +488,71 @@ mod tests {
             .unwrap();
         assert_eq!(
             admit(&store, at("2026-12-12T01:00:00Z")),
-            GatewayAdmission::CredentialRejected
+            GatewayAdmission::Held(GatewayHold::CredentialRejected)
         );
         assert!(store
             .gateway_identifies_since(at("2026-12-01T00:00:00Z"))
             .unwrap()
             .is_empty());
-        let other = store
-            .admit_gateway_identify(
-                "new-fp",
-                at("2026-12-11T00:00:00Z"),
-                at("2026-12-12T02:00:00Z"),
-                |_| None::<()>,
+        assert!(
+            store
+                .gateway_hold(GatewayHold::CredentialRejected)
+                .unwrap()
+                .is_some(),
+            "an admission never clears the hold, whatever the token"
+        );
+        store
+            .clear_gateway_hold(GatewayHold::CredentialRejected)
+            .unwrap();
+        assert_eq!(
+            admit(&store, at("2026-12-12T02:00:00Z")),
+            GatewayAdmission::Admitted
+        );
+    }
+
+    #[test]
+    fn a_required_action_on_record_holds_every_identify_until_cleared() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .record_gateway_hold(
+                GatewayHold::RequiredAction,
+                None,
+                at("2026-12-12T00:00:00Z"),
             )
             .unwrap();
-        assert_eq!(other, GatewayAdmission::Admitted, "the token changed");
         assert_eq!(
-            store.gateway_hold(GatewayHold::CredentialRejected).unwrap(),
-            None
+            admit(&store, at("2026-12-12T01:00:00Z")),
+            GatewayAdmission::Held(GatewayHold::RequiredAction)
+        );
+        assert!(store
+            .gateway_identifies_since(at("2026-12-01T00:00:00Z"))
+            .unwrap()
+            .is_empty());
+        store
+            .record_gateway_hold(
+                GatewayHold::CredentialRejected,
+                Some("fp"),
+                at("2026-12-12T01:30:00Z"),
+            )
+            .unwrap();
+        assert_eq!(
+            admit(&store, at("2026-12-12T02:00:00Z")),
+            GatewayAdmission::Held(GatewayHold::CredentialRejected),
+            "the rejection is named first"
+        );
+        store
+            .clear_gateway_hold(GatewayHold::CredentialRejected)
+            .unwrap();
+        assert_eq!(
+            admit(&store, at("2026-12-12T03:00:00Z")),
+            GatewayAdmission::Held(GatewayHold::RequiredAction)
+        );
+        store
+            .clear_gateway_hold(GatewayHold::RequiredAction)
+            .unwrap();
+        assert_eq!(
+            admit(&store, at("2026-12-12T04:00:00Z")),
+            GatewayAdmission::Admitted
         );
     }
 

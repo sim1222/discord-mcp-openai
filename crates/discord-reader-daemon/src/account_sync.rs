@@ -896,18 +896,18 @@ async fn run_account_sync_inner(
             job.generation = inventory.generation;
         }
     }
-    let refresh_skipped = session_inventory.or(fresh_since.map(|cycle| {
-        let report = cycle.report();
+    let refresh_skipped = session_inventory.or(fresh_since.map(|cycle| cycle.report()));
+    if let Some(skipped) = &refresh_skipped {
         tracing::info!(
             job_id = id.as_str(),
-            last_refreshed_at = cycle.since.as_str(),
-            reason = report["reason"].as_str(),
-            listing_retry_at = report["listing_retry_at"].as_str(),
+            last_refreshed_at = skipped["last_refreshed_at"].as_str(),
+            reason = skipped["reason"].as_str(),
+            listing_retry_at = skipped["listing_retry_at"].as_str(),
             "account inventory refresh skipped"
         );
-        report
-    }));
-    let mut report = run_round(&state, source, job, &options).await?;
+    }
+    let mut job = run_round(&state, source, job, &options).await?;
+    let report = &mut job.progress;
     report["inventory_refresh_skipped"] = json!(refresh_skipped);
     report["skipped_known_gone"] = state.skipped.report();
     // Normal progress of a cycle split across rounds, not a reason to raise budgets.
@@ -917,28 +917,22 @@ async fn run_account_sync_inner(
     report["coverage"] = cache
         .read(move |store| account_coverage(store, &owner, stale_after))
         .await?;
-    let saved_report = report.clone();
-    cache
-        .write(move |store| {
-            if let Some(mut saved) = store.account_job(&id)? {
-                saved.progress = saved_report;
-                store.save_account_job(&saved)?;
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(report)
+    // The terminal status is written once, in the complete record.
+    state.progress(&job).await?;
+    Ok(job.progress)
 }
 
 /// Round progress is logged after this many attempted targets.
 const PROGRESS_LOG_TARGETS: u32 = 10;
 
+/// Run one round and return the job with its outcome in `progress`. The
+/// terminal status is the caller's to record, with the job's own fields.
 async fn run_round(
     state: &dyn AccountSyncState,
     source: &dyn AccountSource,
     mut job: AccountJob,
     options: &AccountSyncOptions,
-) -> Result<Value, AccountSyncError> {
+) -> Result<AccountJob, AccountSyncError> {
     let deadline = options.execution_deadline.unwrap_or_else(|| {
         tokio::time::Instant::now()
             + options.execution_timeout.unwrap_or_else(|| {
@@ -1179,7 +1173,6 @@ async fn run_round(
     job.progress["identity_http_attempt_upper_bound"] = json!(options.identity_http_reservation);
     job.progress["budget_accounting"] = json!("conservative_maximum_client_retry_reservation");
     job.progress["cancel_actor"] = json!("unknown");
-    state.progress(&job).await?;
     tracing::info!(
         job_id = job.job_id.as_str(),
         status = job.status.as_str(),
@@ -1192,7 +1185,7 @@ async fn run_round(
         messages_saved,
         "account sync round finished"
     );
-    Ok(job.progress)
+    Ok(job)
 }
 
 fn snowflake(id: &str) -> Option<u64> {
@@ -2063,7 +2056,7 @@ pub(crate) fn account_coverage_page(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -2301,7 +2294,10 @@ mod tests {
         };
         let mut job = job();
         job.account_user_id = "9".into();
-        let report = run_round(&state, &source, job, &options).await.unwrap();
+        let report = run_round(&state, &source, job, &options)
+            .await
+            .unwrap()
+            .progress;
         assert_eq!(report["synced"], 4, "{report}");
         let checked = store
             .account_discovery_checkpoint("9", "activity-checked-v1")
@@ -2456,7 +2452,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(*source.calls.lock().unwrap(), vec!["2"]);
         assert_eq!(report["attempted"], 1);
         assert_eq!(report["withheld_count"], 1);
@@ -2561,7 +2558,8 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .progress;
             assert_eq!(report["status"], "paused");
             assert_eq!(fetched.load(Ordering::SeqCst), !delay_before_request);
             assert_eq!(
@@ -2585,7 +2583,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(report["status"], "paused");
         assert_eq!(report["attempted"], 0);
         assert_eq!(report["body_http_attempt_upper_bound"], 0);
@@ -2643,7 +2642,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert!(source.calls.lock().unwrap().is_empty());
         assert_eq!(report["attempted"], 0);
         assert_eq!(report["withheld_count"], 1);
@@ -2834,7 +2834,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(*source.calls.lock().unwrap(), vec!["1"]);
         assert_eq!(report["attempted"], 1);
         assert_eq!(report["withheld_count"], 1);
@@ -2874,7 +2875,8 @@ mod tests {
             assert_eq!(
                 run_round(&state, &Source { messages: vec![] }, job(), &options)
                     .await
-                    .unwrap()["attempted"],
+                    .unwrap()
+                    .progress["attempted"],
                 0
             );
             assert!(state.saved.lock().unwrap().is_empty());
@@ -3015,7 +3017,8 @@ mod tests {
             let state = state(false);
             let report = run_round(&state, &Source { messages: vec![] }, job(), &options)
                 .await
-                .unwrap();
+                .unwrap()
+                .progress;
             assert_eq!(report["attempted"], 0);
             assert!(state.saved.lock().unwrap().is_empty());
         }
@@ -3036,7 +3039,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(
             state.saved.lock().unwrap()[0].history_status,
             "history_access_unknown"
@@ -3059,7 +3063,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(report["status"], "cancelled");
         assert!(state.saved.lock().unwrap().is_empty());
     }
@@ -3090,7 +3095,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(report["status"], "cancelled");
         assert!(state.saved.lock().unwrap().is_empty());
     }
@@ -3132,7 +3138,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(report["failures"][0]["error"]["code"], "invalid_response");
         assert!(state.saved.lock().unwrap().is_empty());
     }
@@ -3503,17 +3510,18 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(report["status"], "cancelled");
     }
 
     /// Captures this thread's tracing output while the guard is alive.
-    struct LogCapture {
+    pub(crate) struct LogCapture {
         logs: Arc<Mutex<Vec<u8>>>,
         _guard: tracing::subscriber::DefaultGuard,
     }
     impl LogCapture {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             use tracing_subscriber::layer::SubscriberExt;
             #[derive(Clone)]
             struct Writer(Arc<Mutex<Vec<u8>>>);
@@ -3542,10 +3550,10 @@ mod tests {
                 _guard: tracing::subscriber::set_default(subscriber),
             }
         }
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             String::from_utf8(self.logs.lock().unwrap().clone()).unwrap()
         }
-        fn line(&self, message: &str) -> String {
+        pub(crate) fn line(&self, message: &str) -> String {
             self.text()
                 .lines()
                 .find(|line| line.contains(message))
@@ -5453,7 +5461,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .progress;
         assert_eq!(report["status"], "paused");
         assert_eq!(report["attempted"], 1);
         assert_eq!(report["failures_total"], 0);

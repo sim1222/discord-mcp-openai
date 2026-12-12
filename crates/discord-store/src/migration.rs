@@ -44,17 +44,7 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
         )));
     }
     if version == VERSION {
-        validate(conn, &canonical)?;
-        let recorded: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
-            [VERSION],
-            |row| row.get(0),
-        )?;
-        if !recorded {
-            return Err(StoreError::Schema(
-                "current schema has no migration history entry".into(),
-            ));
-        }
+        validate_current(conn, &canonical)?;
         log_schema(conn, &database)?;
         return Ok(());
     }
@@ -185,6 +175,35 @@ fn release_discovery_blocks_except_thread_parents(conn: &Connection) -> Result<(
         released,
         "released discovery blocks other than thread parents (schema version 7)"
     );
+    Ok(())
+}
+
+/// Check that `conn` is at the current schema, changing nothing.
+pub(crate) fn require_current(conn: &Connection, schema: &str) -> Result<(), StoreError> {
+    let version = schema_version(conn)?;
+    if version != VERSION {
+        return Err(StoreError::Schema(format!(
+            "schema version {version}, expected {VERSION}; start the daemon once to upgrade it"
+        )));
+    }
+    let canonical = Connection::open_in_memory()?;
+    canonical.execute_batch(schema)?;
+    canonical.execute_batch(HISTORY)?;
+    validate_current(conn, &canonical)
+}
+
+fn validate_current(conn: &Connection, canonical: &Connection) -> Result<(), StoreError> {
+    validate(conn, canonical)?;
+    let recorded: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+        [VERSION],
+        |row| row.get(0),
+    )?;
+    if !recorded {
+        return Err(StoreError::Schema(
+            "current schema has no migration history entry".into(),
+        ));
+    }
     Ok(())
 }
 

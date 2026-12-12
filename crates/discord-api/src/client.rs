@@ -21,7 +21,7 @@ use crate::{
         AccountObservation, AccountObserver, GatewayCredential, ObservationError,
     },
     client_profile::ClientProfile,
-    credential::{Credential, CredentialRejection, CredentialStatus, RejectionEvidence},
+    credential::{Credential, CredentialRejection, CredentialStatus, RejectionEvidence, Verdict},
     endpoints::{DiscordRequest, API_BASE, READ_ONLY_METHOD},
     error::{parse_discord_error_body, ApiError, ClientMetrics},
     rate_limit::{
@@ -187,6 +187,8 @@ pub struct DiscordClient {
     profile: ClientProfile,
     /// Set once the persistent Gateway session started: a client runs one.
     gateway_session_started: std::sync::atomic::AtomicBool,
+    /// Where a rejection that REST meets is recorded, if anywhere.
+    holds: Option<Arc<dyn crate::gateway_session::HoldLedger>>,
 }
 
 impl fmt::Debug for DiscordClient {
@@ -241,7 +243,20 @@ impl DiscordClient {
             metrics: ClientMetrics::default(),
             profile,
             gateway_session_started: std::sync::atomic::AtomicBool::new(false),
+            holds: None,
         })
+    }
+
+    /// Record in `holds` a credential rejection that a REST request meets,
+    /// as a Gateway session records its own, so that a later process does
+    /// not IDENTIFY with a token Discord refused.
+    ///
+    /// The request that trips the rejection answers once the hold is
+    /// recorded or after a bounded wait; the record goes on if the caller
+    /// gives up first.
+    pub fn with_hold_ledger(mut self, holds: Arc<dyn crate::gateway_session::HoldLedger>) -> Self {
+        self.holds = Some(holds);
+        self
     }
 
     /// Present `profile` on every later REST request and Gateway observation.
@@ -411,7 +426,7 @@ impl DiscordClient {
 
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 // Tripped on the status line: no other request starts while the body is read.
-                let rejection = self.credential.reject(
+                let verdict = self.credential.reject(
                     authorization.generation,
                     RejectionEvidence::Rest {
                         route: route.clone(),
@@ -419,6 +434,17 @@ impl DiscordClient {
                         discord_code: None,
                     },
                 );
+                // Spawned at once: a caller dropped while the body is read loses no hold.
+                let recording = match (&verdict, &self.holds) {
+                    (Verdict::Tripped(_), Some(holds)) => {
+                        Some(tokio::spawn(crate::gateway_session::record_hold(
+                            Arc::clone(holds),
+                            crate::gateway_session::Hold::CredentialRejected,
+                            chrono::Utc::now(),
+                        )))
+                    }
+                    _ => None,
+                };
                 self.rate.record(
                     &key,
                     remaining,
@@ -429,7 +455,10 @@ impl DiscordClient {
                 drop(guard);
                 let (discord_code, _) = parse_discord_error_body(&body);
                 log_failed_response(&route, status.as_u16(), &body);
-                match rejection {
+                if let Some(recording) = recording {
+                    let _ = recording.await;
+                }
+                match verdict.in_force() {
                     Some(rejection) => {
                         return Err(DiscordError::CredentialRejected {
                             rejection: Box::new(rejection),
@@ -680,19 +709,25 @@ impl AccountObserver for DiscordClient {
     /// The session takes its token through the credential right before
     /// IDENTIFY and settles READY and close outcomes itself, so a rejected
     /// credential never identifies and a dropped caller loses nothing.
-    async fn observe_account(&self) -> Result<AccountObservation, ObservationError> {
+    async fn observe_account(
+        &self,
+        holds: Arc<dyn crate::gateway_session::HoldLedger>,
+    ) -> Result<AccountObservation, ObservationError> {
         if self.credential.kind() != TokenKind::User {
             return Err(ObservationError::Unsupported);
         }
         // Cheap fast path: a rejected credential never opens a Gateway session.
+        // The rejection is recorded like one met during a session.
         if let Some(rejection) = self.credential.rejection() {
             debug!("gateway observation not started: the credential was rejected earlier");
+            let hold = crate::gateway_session::Hold::CredentialRejected;
+            crate::gateway_session::record_hold(holds, hold, chrono::Utc::now()).await;
             return Err(ObservationError::CredentialRejected(Box::new(
                 rejection.clone(),
             )));
         }
         let credential: Arc<dyn GatewayCredential> = Arc::clone(&self.credential) as _;
-        crate::account_observation::observe(credential, &self.profile).await
+        crate::account_observation::observe(credential, &self.profile, holds).await
     }
 }
 
@@ -813,6 +848,7 @@ mod tests {
     mod rate_limited_requests {
         use super::*;
         use crate::account_observation::test_gateway;
+        use crate::gateway_session::Hold;
         use std::{collections::BTreeMap, sync::Mutex};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
@@ -916,6 +952,11 @@ mod tests {
             fn client_as(&self, kind: TokenKind) -> DiscordClient {
                 DiscordClient::with_options(Token::new(SECRET).unwrap(), kind, self.base.clone(), 4)
                     .unwrap()
+            }
+
+            /// Another client of this server recording the holds it meets in `holds`.
+            fn client_recording(&self, holds: Arc<test_gateway::RecordedHolds>) -> DiscordClient {
+                self.client_as(TokenKind::User).with_hold_ledger(holds)
             }
 
             fn total_hits(&self) -> usize {
@@ -1400,6 +1441,123 @@ mod tests {
                 && l.contains("discord_message=\"401: Unauthorized\"")));
         }
 
+        /// What `holds` recorded once it has `count` holds, or after 2 s.
+        async fn recorded(holds: &test_gateway::RecordedHolds, count: usize) -> Vec<Hold> {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while holds.holds().len() < count && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            holds.holds()
+        }
+
+        #[tokio::test]
+        async fn a_401_records_a_credential_rejected_hold_before_it_is_answered() {
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let client = mock.client_recording(Arc::clone(&holds));
+            let tripped = client.execute(messages("1")).await;
+            assert!(matches!(
+                tripped,
+                Err(DiscordError::CredentialRejected {
+                    http_status: Some(401),
+                    ..
+                })
+            ));
+            assert_eq!(holds.holds(), vec![Hold::CredentialRejected]);
+            assert!(is_refused(&client.execute(messages("2")).await));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                holds.holds(),
+                vec![Hold::CredentialRejected],
+                "a refused call records nothing more"
+            );
+        }
+
+        #[tokio::test]
+        async fn concurrent_401s_record_one_hold() {
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let client = mock.client_recording(Arc::clone(&holds));
+            let results = futures::future::join_all(
+                (1..=8).map(|id| client.execute(messages(&id.to_string()))),
+            )
+            .await;
+            assert!(results
+                .iter()
+                .all(|r| matches!(r, Err(DiscordError::CredentialRejected { .. }))));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(holds.holds(), vec![Hold::CredentialRejected]);
+        }
+
+        #[tokio::test]
+        async fn a_401_dropped_while_its_body_is_read_still_records_its_hold() {
+            let mock = MockDiscord::start_with(|_| Reply {
+                bytes: "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4096\r\n\r\n{".into(),
+                hold_open: true,
+            })
+            .await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let client = mock.client_recording(Arc::clone(&holds));
+            let abandoned =
+                tokio::time::timeout(Duration::from_millis(300), client.execute(messages("1")))
+                    .await;
+            assert!(abandoned.is_err(), "the body never completes");
+            assert_eq!(recorded(&holds, 1).await, vec![Hold::CredentialRejected]);
+        }
+
+        #[tokio::test]
+        async fn a_hold_that_cannot_be_recorded_logs_one_error_without_the_token() {
+            let (logs, _guard) = CapturedLogs::install();
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            holds
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let client = mock.client_recording(Arc::clone(&holds));
+            assert!(matches!(
+                client.execute(messages("1")).await,
+                Err(DiscordError::CredentialRejected {
+                    http_status: Some(401),
+                    ..
+                })
+            ));
+            assert!(holds.holds().is_empty());
+            let text = logs.text();
+            let unrecorded: Vec<_> = text
+                .lines()
+                .filter(|l| l.contains(" ERROR ") && l.contains("could not be recorded"))
+                .collect();
+            assert_eq!(unrecorded.len(), 1, "{text}");
+            assert!(
+                unrecorded[0].contains("hold=\"credential_rejected\""),
+                "{text}"
+            );
+            assert!(!text.contains(SECRET), "token leaked into logs");
+            assert!(!text.contains("BODY-SENTINEL"), "body leaked into logs");
+        }
+
+        #[tokio::test]
+        async fn a_slow_hold_record_delays_the_401_answer_by_at_most_its_bound() {
+            let (logs, _guard) = CapturedLogs::install();
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let (release, gate) = std::sync::mpsc::channel();
+            *holds.gate.lock().unwrap() = Some(gate);
+            let client = mock.client_recording(Arc::clone(&holds));
+            let started = tokio::time::Instant::now();
+            assert!(matches!(
+                client.execute(messages("1")).await,
+                Err(DiscordError::CredentialRejected { .. })
+            ));
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(logs
+                .text()
+                .lines()
+                .any(|l| l.contains(" WARN ") && l.contains("still being recorded")));
+            release.send(()).unwrap();
+            assert_eq!(recorded(&holds, 1).await, vec![Hold::CredentialRejected]);
+        }
+
         #[tokio::test]
         async fn forbidden_with_a_resource_code_does_not_trip() {
             let mock = MockDiscord::start(|path| match path {
@@ -1569,7 +1727,7 @@ mod tests {
         #[tokio::test]
         async fn a_rest_401_before_hello_keeps_identify_off_the_wire() {
             let mock = MockDiscord::start(|_| unauthorized()).await;
-            let (mut server, answer, session) = gateway_session(&mock).await;
+            let (mut server, answer, session, holds) = recorded_gateway_session(&mock).await;
             mock.client.execute(messages("1")).await.unwrap_err();
             assert_eq!(
                 test_gateway::hello(&mut server, 10_000).await,
@@ -1582,12 +1740,38 @@ mod tests {
                 "{result:?}"
             );
             session.await.unwrap();
+            assert_eq!(
+                holds.holds(),
+                [Hold::CredentialRejected],
+                "a rejection during the session is recorded"
+            );
+        }
+
+        /// [`gateway_session`] recording its holds.
+        async fn recorded_gateway_session(
+            mock: &MockDiscord,
+        ) -> (
+            test_gateway::Socket,
+            test_gateway::Answer,
+            tokio::task::JoinHandle<()>,
+            Arc<test_gateway::RecordedHolds>,
+        ) {
+            let (client, server) = test_gateway::connection().await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let (answer, session) = test_gateway::spawn_recorded_session(
+                client,
+                Arc::clone(&mock.client.credential) as _,
+                Arc::clone(&holds),
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+            );
+            (server, answer, session, holds)
         }
 
         #[tokio::test]
         async fn close_4004_rejects_the_credential_even_when_the_caller_stopped_waiting() {
             let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
-            let (mut server, answer, session) = gateway_session(&mock).await;
+            let (mut server, answer, session, holds) = recorded_gateway_session(&mock).await;
             assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
             drop(answer);
             test_gateway::close(&mut server, 4004).await;
@@ -1597,8 +1781,53 @@ mod tests {
                 rejection.via,
                 RejectionEvidence::Gateway { close_code: 4004 }
             );
+            assert_eq!(
+                holds.holds(),
+                [Hold::CredentialRejected],
+                "recorded although the caller stopped waiting"
+            );
             assert!(is_refused(&mock.client.execute(messages("1")).await));
             assert_eq!(mock.total_hits(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_hold_that_cannot_be_recorded_is_logged_and_the_latch_stays() {
+            let (logs, _guard) = CapturedLogs::install();
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            let (mut server, answer, session, holds) = recorded_gateway_session(&mock).await;
+            holds
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+            test_gateway::close(&mut server, 4004).await;
+            let result = answer.await.unwrap();
+            assert!(
+                matches!(result, Err(ObservationError::CredentialRejected(_))),
+                "{result:?}"
+            );
+            session.await.unwrap();
+            assert!(holds.holds().is_empty());
+            let text = logs.text();
+            assert!(
+                text.contains("ERROR") && text.contains("could not be recorded"),
+                "{text}"
+            );
+            assert!(text.contains("credential_rejected"), "{text}");
+            assert!(mock.client.credential_status().rejection.is_some());
+        }
+
+        #[tokio::test]
+        async fn an_observation_after_a_rejection_records_it_without_connecting() {
+            use crate::account_observation::AccountObserver;
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            mock.client.execute(messages("1")).await.unwrap_err();
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let result = mock.client.observe_account(Arc::clone(&holds) as _).await;
+            assert!(
+                matches!(result, Err(ObservationError::CredentialRejected(_))),
+                "{result:?}"
+            );
+            assert_eq!(holds.holds(), [Hold::CredentialRejected]);
         }
 
         #[tokio::test]
@@ -1663,10 +1892,12 @@ mod tests {
                 unauthorized()
             })
             .await;
+            let holds = Arc::new(test_gateway::RecordedHolds::default());
+            let client = mock.client_recording(Arc::clone(&holds));
             shared
-                .set(Arc::clone(&mock.client.credential))
+                .set(Arc::clone(&client.credential))
                 .unwrap_or_else(|_| unreachable!());
-            let error = mock.client.execute_for(&messages("1")).await.unwrap_err();
+            let error = client.execute_for(&messages("1")).await.unwrap_err();
             assert_eq!(error.code, "credential_superseded");
             assert!(error.retryable);
             assert!(error.is_credential_superseded());
@@ -1674,7 +1905,9 @@ mod tests {
             assert_eq!(error.http_status, Some(401));
             assert_eq!(error.discord_code, Some(0));
             assert_eq!(mock.hits("/channels/1/messages"), 3);
-            assert!(mock.client.credential_status().rejection.is_none());
+            assert!(client.credential_status().rejection.is_none());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(holds.holds().is_empty(), "a superseded 401 records no hold");
         }
 
         #[tokio::test]
@@ -1682,7 +1915,11 @@ mod tests {
             let mock = MockDiscord::start(|_| unauthorized()).await;
             mock.client.execute(messages("1")).await.unwrap_err();
             let started = Instant::now();
-            let error = mock.client.observe_account().await.unwrap_err();
+            let error = mock
+                .client
+                .observe_account(Arc::new(test_gateway::RecordedHolds::default()))
+                .await
+                .unwrap_err();
             assert!(matches!(error, ObservationError::CredentialRejected(_)));
             assert!(started.elapsed() < Duration::from_millis(100));
         }
@@ -1721,15 +1958,12 @@ mod tests {
             ) -> Result<(), crate::gateway_session::LedgerError> {
                 Ok(())
             }
-            fn record_rejection(
+        }
+
+        impl crate::gateway_session::HoldLedger for HoldingLedger {
+            fn record_hold(
                 &self,
-                _at: chrono::DateTime<chrono::Utc>,
-            ) -> Result<(), crate::gateway_session::LedgerError> {
-                Ok(())
-            }
-            fn record_required_action(
-                &self,
-                _present: bool,
+                _hold: Hold,
                 _at: chrono::DateTime<chrono::Utc>,
             ) -> Result<(), crate::gateway_session::LedgerError> {
                 Ok(())

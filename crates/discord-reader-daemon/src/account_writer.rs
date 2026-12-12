@@ -694,6 +694,47 @@ mod tests {
         assert_eq!(health.report()["pending"], false);
     }
 
+    /// The same with an inventory from an earlier discovery, the usual case:
+    /// the session vouches for it only once every chunk is written.
+    #[tokio::test]
+    async fn a_failed_middle_chunk_leaves_an_existing_inventory_as_it_was() {
+        let session = live_with_channels(2 * CHANNEL_CHUNK);
+        let store = store();
+        let old = "2026-01-01T00:00:00Z";
+        store.begin_account_inventory(ME, "rest-1", old).unwrap();
+        store
+            .finish_account_inventory("rest-1", old, &json!({"complete":true}))
+            .unwrap();
+        store
+            .execute_batch_for_test(
+                "CREATE TRIGGER fail_mid BEFORE INSERT ON channels WHEN NEW.id='1700'
+                 BEGIN SELECT RAISE(ABORT,'test'); END;",
+            )
+            .unwrap();
+        let (mut writer, health) = writer(&session, &store);
+        writer
+            .step(session.take_changes(), false)
+            .await
+            .unwrap_err();
+        let kept = store.account_inventory(ME).unwrap().unwrap();
+        assert_eq!(kept.generation, "rest-1");
+        assert_eq!(
+            kept.refreshed_at.as_deref(),
+            Some(old),
+            "not vouched for before every chunk"
+        );
+        assert_eq!(health.report()["pending"], true);
+        store
+            .execute_batch_for_test("DROP TRIGGER fail_mid")
+            .unwrap();
+        writer.step(session.take_changes(), false).await.unwrap();
+        let touched = store.account_inventory(ME).unwrap().unwrap();
+        assert_eq!(touched.generation, "rest-1");
+        assert!(touched.refreshed_at.as_deref() > Some(old));
+        assert!(store.cached_channel("1700").unwrap().is_some());
+        assert_eq!(health.report()["pending"], false);
+    }
+
     #[tokio::test]
     async fn one_ack_writes_one_read_state_row_whatever_the_channel_count() {
         let session = live_with_channels(3_000);

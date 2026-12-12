@@ -6,8 +6,8 @@
 //! else ([`crate::gateway_protocol`]). Every IDENTIFY is admitted by a
 //! persisted [`SessionLedger`] before the session connects for it, so
 //! spacing, caps and holds survive restarts. A fatal close, a rejected
-//! credential, an unparsable READY or a panic stops it for the life of the
-//! process.
+//! credential, a required action, an unparsable READY or a panic stops it
+//! for the life of the process.
 //!
 //! The session folds every dispatch into an [`AccountState`] on its own task
 //! and publishes it: readers take a snapshot through a [`SessionMonitor`],
@@ -76,12 +76,41 @@ pub enum Admission {
     Held(&'static str),
 }
 
+/// What Discord said that keeps every IDENTIFY off, in every mode and with
+/// any token, until an operator clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Discord rejected the credential.
+    CredentialRejected,
+    /// Discord requires an action of the account.
+    RequiredAction,
+}
+
+impl Hold {
+    /// The hold's name in logs and status.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CredentialRejected => "credential_rejected",
+            Self::RequiredAction => "required_action",
+        }
+    }
+}
+
+/// Keeps [`Hold`]s across restarts. A persistent session and a short
+/// observation both record what they learn here.
+///
+/// Calls are blocking; callers make them off their task, bounded.
+pub trait HoldLedger: Send + Sync {
+    /// Record `hold`, learned at `at`.
+    fn record_hold(&self, hold: Hold, at: DateTime<Utc>) -> Result<(), LedgerError>;
+}
+
 /// Keeps what bounds a session's IDENTIFYs across restarts: the IDENTIFY
-/// log, holds, and whether Discord requires an action of the account.
+/// log and the holds.
 ///
 /// Calls are blocking; the session makes them off its task, bounded, and
 /// does not wait for them at shutdown.
-pub trait SessionLedger: Send + Sync {
+pub trait SessionLedger: HoldLedger {
     /// Atomically: unless a hold forbids IDENTIFYs, run `policy` over the
     /// IDENTIFYs logged at or after `since`, and when it defers nothing, log
     /// an IDENTIFY at `at`.
@@ -97,12 +126,6 @@ pub trait SessionLedger: Send + Sync {
     fn mark_ready(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
     /// The session of the IDENTIFY logged at `at` stayed ready.
     fn mark_stable(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
-    /// Discord rejected the credential: hold IDENTIFYs with it, also after
-    /// a restart.
-    fn record_rejection(&self, at: DateTime<Utc>) -> Result<(), LedgerError>;
-    /// Whether Discord requires an action of the account, as a READY or an
-    /// update said last.
-    fn record_required_action(&self, present: bool, at: DateTime<Utc>) -> Result<(), LedgerError>;
 }
 
 /// The session ledger could not be read or written in time. The session
@@ -251,6 +274,20 @@ struct Shared {
 }
 
 impl Shared {
+    /// The state of a session not yet started, beating with `opcode`.
+    fn new(clock: Arc<dyn Clock>, config: &SessionConfig, opcode: u8) -> Self {
+        Self {
+            status: Mutex::new(SessionStatus::new(clock.now(), config.identify_cap, opcode)),
+            account: watch::Sender::new(None),
+            pending: Mutex::new(AccountChanges::default()),
+            changed: Notify::new(),
+            identifies: Mutex::new(Vec::new()),
+            identify_window: chrono::Duration::from_std(config.identify_window)
+                .unwrap_or(chrono::Duration::MAX),
+            clock,
+        }
+    }
+
     fn update(&self, change: impl FnOnce(&mut SessionStatus)) {
         change(&mut self.status.lock().unwrap_or_else(PoisonError::into_inner));
     }
@@ -357,6 +394,9 @@ pub struct SessionHandle {
     shutdown: watch::Sender<bool>,
     supervisor: tokio::task::JoinHandle<()>,
     runner: tokio::task::AbortHandle,
+    /// Kept for the handle's life, also after a stop for good: a ledger may
+    /// hold what keeps other processes off, such as a session lock.
+    _ledger: Arc<dyn SessionLedger>,
 }
 
 /// How long [`SessionHandle::shutdown`] waits for the session task before
@@ -501,8 +541,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const HELLO_INTERVALS: std::ops::RangeInclusive<u64> = 1_000..=600_000;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-/// Bound of a ledger call.
-const LEDGER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound of a ledger call: the session treats a call that takes longer as
+/// unavailable. A [`SessionLedger`] should finish or roll back its own work
+/// within it, so that a result the session gave up on leaves no trace.
+pub const LEDGER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound of a ledger write that settles a connection: a release or a
 /// rejection. It runs also during shutdown, within [`SHUTDOWN_GRACE`].
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -510,8 +552,6 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 const HELD_RECHECK: Duration = Duration::from_secs(600);
 /// A waiting session looks at the credential at least this often.
 const LATCH_CHECK: Duration = Duration::from_secs(60);
-/// Retry interval of a required-action record that failed.
-const RECORD_RETRY: Duration = Duration::from_secs(5);
 /// Ready this long, a connection resets the transport backoff.
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// Ready this long after READY, an IDENTIFY is logged stable.
@@ -611,50 +651,43 @@ pub(crate) fn spawn<C: Connector>(
         HeartbeatDialect::Plain => 1,
         HeartbeatDialect::Qos => 40,
     };
-    let shared = Arc::new(Shared {
-        status: Mutex::new(SessionStatus::new(
-            seams.clock.now(),
-            config.identify_cap,
-            opcode,
-        )),
-        account: watch::Sender::new(None),
-        pending: Mutex::new(AccountChanges::default()),
-        changed: Notify::new(),
-        identifies: Mutex::new(Vec::new()),
-        identify_window: chrono::Duration::from_std(config.identify_window)
-            .unwrap_or(chrono::Duration::MAX),
-        clock: Arc::clone(&seams.clock),
-    });
+    let shared = Arc::new(Shared::new(Arc::clone(&seams.clock), &config, opcode));
     let (shutdown, stop) = watch::channel(false);
-    let (required_action, recorded) = watch::channel(None);
-    tokio::spawn(record_required_action(
-        Arc::clone(&ledger),
-        Arc::clone(&seams.clock),
-        recorded,
-    ));
     let runner = Runner {
         credential,
         profile,
         dialect,
-        ledger,
+        ledger: Arc::clone(&ledger),
         config,
         connector: seams.connector,
         jitter: seams.jitter,
         clock: Arc::clone(&seams.clock),
         shared: Arc::clone(&shared),
         stop,
-        required_action,
         session: None,
         seq: None,
         me: None,
         transport_failures: 0,
         identify_jitter: None,
         last_ack: None,
+        late_admission: None,
     };
-    let task = tokio::spawn(runner.run());
+    supervise(runner.run(), shared, shutdown, ledger)
+}
+
+/// Run `runner` as the session's task, with a supervisor that records how
+/// it ended. The handle stops it: by `shutdown`, else by aborting it; it
+/// keeps `ledger` until then.
+fn supervise(
+    runner: impl Future<Output = ()> + Send + 'static,
+    shared: Arc<Shared>,
+    shutdown: watch::Sender<bool>,
+    ledger: Arc<dyn SessionLedger>,
+) -> SessionHandle {
+    let task = tokio::spawn(runner);
     let runner = task.abort_handle();
     let supervised = Arc::clone(&shared);
-    let clock = seams.clock;
+    let clock = Arc::clone(&shared.clock);
     let supervisor = tokio::spawn(async move {
         let Err(failure) = task.await else {
             return;
@@ -683,6 +716,7 @@ pub(crate) fn spawn<C: Connector>(
         shutdown,
         supervisor,
         runner,
+        _ledger: ledger,
     }
 }
 
@@ -693,44 +727,109 @@ pub(crate) struct Seams<C> {
     pub(crate) clock: Arc<dyn Clock>,
 }
 
+/// Why a bounded ledger call has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unanswered {
+    /// The ledger failed it.
+    Failed,
+    /// It outlived its bound; it keeps running and may still land.
+    Slow,
+}
+
 /// Run a blocking ledger call off the session task, bounded by `limit`.
 async fn with_ledger<T: Send + 'static>(
     ledger: &Arc<dyn SessionLedger>,
     limit: Duration,
     call: impl FnOnce(&dyn SessionLedger) -> Result<T, LedgerError> + Send + 'static,
-) -> Result<T, LedgerError> {
+) -> Result<T, Unanswered> {
     let ledger = Arc::clone(ledger);
     match tokio::time::timeout(limit, tokio::task::spawn_blocking(move || call(&*ledger))).await {
-        Ok(Ok(result)) => result,
-        _ => Err(LedgerError),
+        Ok(Ok(Ok(answer))) => Ok(answer),
+        Ok(_) => Err(Unanswered::Failed),
+        Err(_) => Err(Unanswered::Slow),
     }
 }
 
-/// Write every required-action value the session learns to the ledger; the
-/// last one is retried until it lands or the session is gone.
-async fn record_required_action(
+/// An admission's answer, with the IDENTIFYs its policy saw.
+type AdmissionResult = Result<(Admission, Option<Vec<DateTime<Utc>>>), LedgerError>;
+
+/// An admission the session gave up on while the ledger still runs it. If
+/// it lands, its IDENTIFY was never sent and is released: by the session
+/// before it asks for another, or by a task of its own once the session is
+/// gone.
+struct LateAdmission {
+    task: Option<tokio::task::JoinHandle<AdmissionResult>>,
+    at: DateTime<Utc>,
     ledger: Arc<dyn SessionLedger>,
-    clock: Arc<dyn Clock>,
-    mut learned: watch::Receiver<Option<bool>>,
-) {
-    while learned.changed().await.is_ok() {
-        loop {
-            // Copied out first: the borrow must not live across an await.
-            let latest = *learned.borrow_and_update();
-            let Some(present) = latest else {
-                break;
-            };
-            let at = clock.now();
-            let call = move |ledger: &dyn SessionLedger| ledger.record_required_action(present, at);
-            if with_ledger(&ledger, LEDGER_TIMEOUT, call).await.is_ok() {
-                break;
-            }
-            warn!("gateway required action could not be recorded; retrying");
-            tokio::time::sleep(RECORD_RETRY).await;
-            if learned.has_changed().is_err() {
-                return;
-            }
+}
+
+impl LateAdmission {
+    /// Wait up to `limit` for the admission to land, releasing it if it was
+    /// admitted; still running, it is handed back.
+    async fn settle(mut self, limit: Duration) -> Result<(), Self> {
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        let Ok(landed) = tokio::time::timeout(limit, task).await else {
+            return Err(self);
+        };
+        self.task = None;
+        if matches!(landed, Ok(Ok((Admission::Admitted, _)))) {
+            release_late_admission(&self.ledger, self.at).await;
         }
+        Ok(())
+    }
+}
+
+impl Drop for LateAdmission {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ledger = Arc::clone(&self.ledger);
+        let at = self.at;
+        runtime.spawn(async move {
+            if let Ok(Ok((Admission::Admitted, _))) = task.await {
+                release_late_admission(&ledger, at).await;
+            }
+        });
+    }
+}
+
+async fn release_late_admission(ledger: &Arc<dyn SessionLedger>, at: DateTime<Utc>) {
+    let call = move |ledger: &dyn SessionLedger| ledger.release_identify(at);
+    match with_ledger(ledger, SETTLE_TIMEOUT, call).await {
+        Ok(()) => debug!("gateway IDENTIFY admitted after the session gave up on it; released"),
+        Err(Unanswered::Slow) => warn!(
+            "gateway IDENTIFY admitted after the session gave up on it is still being released; \
+             it counts against the cap until that lands"
+        ),
+        Err(Unanswered::Failed) => warn!(
+            "gateway IDENTIFY admitted after the session gave up on it could not be released; \
+             it counts against the cap"
+        ),
+    }
+}
+
+/// Record `hold`, learned at `at`, waiting up to [`SETTLE_TIMEOUT`] for the
+/// write. A write past that keeps running and lands unless the store fails
+/// or the process exits first.
+pub(crate) async fn record_hold(ledger: Arc<dyn HoldLedger>, hold: Hold, at: DateTime<Utc>) {
+    let write = tokio::task::spawn_blocking(move || ledger.record_hold(hold, at));
+    match tokio::time::timeout(SETTLE_TIMEOUT, write).await {
+        Ok(Ok(Ok(()))) => info!(hold = hold.name(), "gateway hold recorded"),
+        Err(_) => warn!(
+            hold = hold.name(),
+            "gateway hold is still being recorded; \
+             if the process exits or the store fails first, a restart would IDENTIFY again"
+        ),
+        Ok(_) => error!(
+            hold = hold.name(),
+            "gateway hold could not be recorded; a restart would IDENTIFY again"
+        ),
     }
 }
 
@@ -764,6 +863,8 @@ enum Ending {
     CredentialRejected,
     /// READY did not parse; closed with 1000.
     ReadyUnparsable,
+    /// Discord requires an action of the account; closed with 1000.
+    RequiredAction,
     Shutdown,
 }
 
@@ -778,6 +879,7 @@ impl Ending {
             Self::Closed { .. } => "closed",
             Self::CredentialRejected => "credential_rejected",
             Self::ReadyUnparsable => "ready_unparsable",
+            Self::RequiredAction => "required_action",
             Self::Shutdown => "shutdown",
         }
     }
@@ -792,6 +894,8 @@ struct Connection {
     /// The IDENTIFY may have reached Discord: its send started.
     identify_sent: bool,
     ready_at: Option<Instant>,
+    /// Discord said the account has to act.
+    required_action: bool,
 }
 
 struct Resumable {
@@ -835,9 +939,6 @@ struct Runner<C: Connector> {
     clock: Arc<dyn Clock>,
     shared: Arc<Shared>,
     stop: watch::Receiver<bool>,
-    /// What the session last learned about a required action, for the
-    /// ledger.
-    required_action: watch::Sender<Option<bool>>,
     session: Option<Resumable>,
     seq: Option<u64>,
     /// The account's user id, from READY.
@@ -847,6 +948,8 @@ struct Runner<C: Connector> {
     identify_jitter: Option<f64>,
     /// The last op 11, READY or RESUMED.
     last_ack: Option<Instant>,
+    /// An admission that outlived its timeout, settled before the next.
+    late_admission: Option<LateAdmission>,
 }
 
 impl<C: Connector> Runner<C> {
@@ -936,6 +1039,10 @@ impl<C: Connector> Runner<C> {
             if !connection.identify_sent {
                 self.release(step).await;
             }
+            if connection.required_action {
+                let ledger: Arc<dyn HoldLedger> = Arc::clone(&self.ledger) as _;
+                record_hold(ledger, Hold::RequiredAction, self.clock.now()).await;
+            }
             if ending == Ending::CredentialRejected {
                 return self.rejected().await;
             }
@@ -947,8 +1054,21 @@ impl<C: Connector> Runner<C> {
         }
     }
 
-    /// Ask the ledger to admit an IDENTIFY now; gives up at shutdown.
+    /// Ask the ledger to admit an IDENTIFY now; gives up at shutdown. An
+    /// earlier admission still running is settled first; until it is, the
+    /// ledger counts as unavailable.
     async fn admit(&mut self) -> Gate {
+        let mut stop = self.stop.clone();
+        if let Some(late) = self.late_admission.take() {
+            let settled = tokio::select! {
+                _ = stop.wait_for(|stop| *stop) => return Gate::Shutdown,
+                settled = late.settle(LEDGER_TIMEOUT) => settled,
+            };
+            if let Err(late) = settled {
+                self.late_admission = Some(late);
+                return Gate::Unavailable;
+            }
+        }
         let now = self.clock.now();
         let window = self.shared.identify_window;
         let since = now
@@ -966,13 +1086,27 @@ impl<C: Connector> Runner<C> {
             })?;
             Ok((admission, seen))
         };
-        let mut stop = self.stop.clone();
-        let decided = tokio::select! {
-            _ = stop.wait_for(|stop| *stop) => return Gate::Shutdown,
-            decided = with_ledger(&self.ledger, LEDGER_TIMEOUT, call) => decided,
+        let ledger = Arc::clone(&self.ledger);
+        let mut task = tokio::task::spawn_blocking(move || call(&*ledger));
+        let late = |task| LateAdmission {
+            task: Some(task),
+            at: now,
+            ledger: Arc::clone(&self.ledger),
         };
-        let Ok((admission, seen)) = decided else {
-            return Gate::Unavailable;
+        let decided = tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => {
+                drop(late(task));
+                return Gate::Shutdown;
+            }
+            decided = tokio::time::timeout(LEDGER_TIMEOUT, &mut task) => decided,
+        };
+        let (admission, seen) = match decided {
+            Ok(Ok(Ok(decided))) => decided,
+            Err(_elapsed) => {
+                self.late_admission = Some(late(task));
+                return Gate::Unavailable;
+            }
+            Ok(_) => return Gate::Unavailable,
         };
         if let Some(mut seen) = seen {
             if admission == Admission::Admitted {
@@ -1001,30 +1135,24 @@ impl<C: Connector> Runner<C> {
             return;
         };
         let call = move |ledger: &dyn SessionLedger| ledger.release_identify(admitted_at);
-        if with_ledger(&self.ledger, SETTLE_TIMEOUT, call)
-            .await
-            .is_err()
-        {
-            warn!("gateway IDENTIFY not sent but still logged; it counts against the cap");
-            return;
+        match with_ledger(&self.ledger, SETTLE_TIMEOUT, call).await {
+            Ok(()) => self
+                .shared
+                .update_identifies(|times| times.retain(|at| *at != admitted_at)),
+            Err(Unanswered::Slow) => warn!(
+                "gateway IDENTIFY not sent; its release is still running, \
+                 and it counts against the cap until that lands"
+            ),
+            Err(Unanswered::Failed) => {
+                warn!("gateway IDENTIFY not sent but still logged; it counts against the cap")
+            }
         }
-        self.shared
-            .update_identifies(|times| times.retain(|at| *at != admitted_at));
     }
 
     /// The credential is rejected: record it for later processes, and stop.
     async fn rejected(&self) {
-        let at = self.clock.now();
-        let call = move |ledger: &dyn SessionLedger| ledger.record_rejection(at);
-        if with_ledger(&self.ledger, SETTLE_TIMEOUT, call)
-            .await
-            .is_err()
-        {
-            error!(
-                "gateway credential rejection could not be recorded; \
-                 a restart with the same token would IDENTIFY again"
-            );
-        }
+        let ledger: Arc<dyn HoldLedger> = Arc::clone(&self.ledger) as _;
+        record_hold(ledger, Hold::CredentialRejected, self.clock.now()).await;
         self.stop_fatal("credential_rejected".into());
     }
 
@@ -1300,7 +1428,16 @@ impl<C: Connector> Runner<C> {
                 if matches!(event, AccountEvent::ChannelUnparsed { .. }) {
                     self.malformed(name);
                 }
+                let required_action =
+                    matches!(event, AccountEvent::RequiredActionUpdated { present: true });
                 self.fold(event);
+                if required_action {
+                    warn!(
+                        "Discord requires an action of the account; stopping the gateway session"
+                    );
+                    connection.required_action = true;
+                    return Some(Ending::RequiredAction);
+                }
             }
             Ok(None) => {}
             Err(MalformedDispatch(event)) => self.malformed(event),
@@ -1352,12 +1489,21 @@ impl<C: Connector> Runner<C> {
                 self.seq = None;
                 // Unknown, unless READY plainly carried an action.
                 self.learn_required_action(credential.required_action.filter(|present| *present));
+                connection.required_action = credential.required_action == Some(true);
                 return Some(Ending::ReadyUnparsable);
             }
         };
         self.me = Some(ready.me.id.clone());
         self.learn_required_action(credential.required_action);
         self.fold(AccountEvent::Ready(ready));
+        if credential.required_action == Some(true) {
+            warn!("Discord requires an action of the account; stopping the gateway session");
+            if let Some(identified_at) = identified_at {
+                self.detach(move |ledger| ledger.mark_ready(identified_at), "ready");
+            }
+            connection.required_action = true;
+            return Some(Ending::RequiredAction);
+        }
         let default_url = self.profile.gateway_url();
         let url = match d["resume_gateway_url"].as_str() {
             Some(url) => gateway_protocol::resume_url(url, &self.profile).unwrap_or_else(|| {
@@ -1390,9 +1536,6 @@ impl<C: Connector> Runner<C> {
     fn learn_required_action(&self, present: Option<bool>) {
         self.shared
             .update(|status| status.required_action_present = present);
-        if present.is_some() {
-            self.required_action.send_replace(present);
-        }
     }
 
     /// Fold `event` into the published state and queue its changes.
@@ -1428,6 +1571,7 @@ impl<C: Connector> Runner<C> {
             Ending::Shutdown => return Next::Shutdown,
             Ending::CredentialRejected => return Next::Stop("credential_rejected".into()),
             Ending::ReadyUnparsable => return Next::Stop("ready_unparsable".into()),
+            Ending::RequiredAction => return Next::Stop("required_action".into()),
             Ending::Closed { code } => match close_action(Some(*code)) {
                 CloseAction::Stop => return Next::Stop(format!("close_{code}")),
                 CloseAction::Reidentify => true,
@@ -1588,11 +1732,18 @@ mod tests {
         /// Another process's session holds the lock.
         locked: AtomicBool,
         released: AtomicUsize,
-        required_actions: Mutex<Vec<bool>>,
+        /// A required action on record.
+        required_action: AtomicBool,
+        /// The holds recorded, in order.
+        holds: Mutex<Vec<Hold>>,
         /// While set, admissions wait for a message on it.
         gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// An admission started.
         entered: AtomicBool,
+        /// While set, hold writes wait for a message on it.
+        hold_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        /// Hold writes started.
+        hold_calls: AtomicUsize,
     }
 
     impl MemoryLedger {
@@ -1601,6 +1752,9 @@ mod tests {
         }
         fn entries(&self) -> Vec<LoggedIdentify> {
             self.entries.lock().unwrap().clone()
+        }
+        fn holds(&self) -> Vec<Hold> {
+            self.holds.lock().unwrap().clone()
         }
         fn fail_if_unavailable(&self) -> Result<(), LedgerError> {
             if self.unavailable.load(Ordering::SeqCst) {
@@ -1636,6 +1790,9 @@ mod tests {
             if self.rejected.load(Ordering::SeqCst) {
                 return Ok(Admission::Held("credential_rejected_on_record"));
             }
+            if self.required_action.load(Ordering::SeqCst) {
+                return Ok(Admission::Held("required_action_on_record"));
+            }
             if self.locked.load(Ordering::SeqCst) {
                 return Ok(Admission::Held("session_lock_held"));
             }
@@ -1666,18 +1823,20 @@ mod tests {
             self.mark(at, |entry| entry.stable = true);
             Ok(())
         }
-        fn record_rejection(&self, _at: DateTime<Utc>) -> Result<(), LedgerError> {
+    }
+
+    impl HoldLedger for MemoryLedger {
+        fn record_hold(&self, hold: Hold, _at: DateTime<Utc>) -> Result<(), LedgerError> {
+            self.hold_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = self.hold_gate.lock().unwrap().as_ref() {
+                let _ = gate.recv();
+            }
             self.fail_if_unavailable()?;
-            self.rejected.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-        fn record_required_action(
-            &self,
-            present: bool,
-            _at: DateTime<Utc>,
-        ) -> Result<(), LedgerError> {
-            self.fail_if_unavailable()?;
-            self.required_actions.lock().unwrap().push(present);
+            match hold {
+                Hold::CredentialRejected => self.rejected.store(true, Ordering::SeqCst),
+                Hold::RequiredAction => self.required_action.store(true, Ordering::SeqCst),
+            }
+            self.holds.lock().unwrap().push(hold);
             Ok(())
         }
     }
@@ -2266,6 +2425,26 @@ mod tests {
         h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
     }
 
+    /// The ledger keeps the database's session lock: a session stopped for
+    /// good keeps it until the process shuts the session down, so no other
+    /// process (and no operator tool) takes over meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stopped_for_good_keeps_its_ledger_until_shutdown() {
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        hello(&mut server, 41_250).await;
+        test_gateway::close(&mut server, 4004).await;
+        settle().await;
+        assert_eq!(h.state(), SessionState::StoppedFatal);
+        assert!(
+            Arc::strong_count(&h.log) > 1,
+            "the handle still holds the ledger"
+        );
+        h.shutdown().await;
+        settle().await;
+        assert_eq!(Arc::strong_count(&h.log), 1, "released at shutdown");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_4004_after_a_rotation_and_a_resume_latches_the_rotated_token() {
         let mut h = start();
@@ -2468,8 +2647,44 @@ mod tests {
         h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
     }
 
+    /// A required-action write that outlives its bound does not keep the
+    /// session from stopping; it lands later.
     #[tokio::test(start_paused = true)]
-    async fn required_action_is_surfaced_and_recorded() {
+    async fn a_slow_required_action_write_lands_after_the_stop() {
+        let log = Arc::new(MemoryLedger::default());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        *log.hold_gate.lock().unwrap() = Some(gate);
+        let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, clock());
+        let (_, mut server) = h.accept().await;
+        hello(&mut server, 41_250).await;
+        ready(
+            &mut server,
+            "s1",
+            json!({"required_action":"REQUIRE_VERIFIED_PHONE"}),
+        )
+        .await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(1000)));
+        // Paused time does not advance by itself while a blocking task runs.
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(h.monitor.status().state, SessionState::StoppedFatal);
+        assert!(log.holds().is_empty(), "still being written");
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.holds().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the write lands");
+        assert_eq!(log.holds(), [Hold::RequiredAction]);
+        assert_eq!(log.hold_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_required_action_in_ready_stops_the_session_and_is_recorded() {
         let mut h = start();
         let (_, mut server) = h.accept().await;
         hello(&mut server, 41_250).await;
@@ -2479,18 +2694,39 @@ mod tests {
             json!({"required_action":"REQUIRE_VERIFIED_PHONE"}),
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(h.monitor.status().required_action_present, Some(true));
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(1000)));
+        settle().await;
+        let status = h.monitor.status();
+        assert_eq!(status.state, SessionState::StoppedFatal);
+        assert_eq!(status.state_reason.as_deref(), Some("required_action"));
+        assert_eq!(status.required_action_present, Some(true));
+        assert!(!status.live(h.clock.now()));
+        assert_eq!(h.log.holds(), [Hold::RequiredAction]);
+        assert!(
+            h.log.entries()[0].ready,
+            "READY arrived: the IDENTIFY does not count as one without READY"
+        );
+        h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_required_action_update_stops_the_session_and_is_recorded() {
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        hello(&mut server, 41_250).await;
+        ready(&mut server, "s1", json!({})).await;
+        settle().await;
+        assert_eq!(h.monitor.status().required_action_present, Some(false));
         send(
             &mut server,
             json!({"op":0,"t":"USER_REQUIRED_ACTION_UPDATE","s":2,"d":{}}),
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        settle().await;
         let status = h.monitor.status();
         assert_eq!(
             status.required_action_present,
-            Some(true),
+            Some(false),
             "an update without the key says nothing"
         );
         assert_eq!(status.malformed_events, 1);
@@ -2499,11 +2735,24 @@ mod tests {
             json!({"op":0,"t":"USER_REQUIRED_ACTION_UPDATE","s":3,"d":{"required_action":null}}),
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        settle().await;
+        assert_eq!(h.monitor.status().state, SessionState::Ready);
+        assert!(h.log.holds().is_empty(), "no action, nothing recorded");
+        send(
+            &mut server,
+            json!({"op":0,"t":"USER_REQUIRED_ACTION_UPDATE","s":4,
+                "d":{"required_action":"REQUIRE_VERIFIED_PHONE"}}),
+        )
+        .await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(1000)));
+        settle().await;
         let status = h.monitor.status();
-        assert_eq!(status.required_action_present, Some(false));
-        assert_eq!(status.events.get("USER_REQUIRED_ACTION_UPDATE"), Some(&2));
-        assert_eq!(*h.log.required_actions.lock().unwrap(), [true, false]);
+        assert_eq!(status.state, SessionState::StoppedFatal);
+        assert_eq!(status.state_reason.as_deref(), Some("required_action"));
+        assert_eq!(status.required_action_present, Some(true));
+        assert_eq!(status.events.get("USER_REQUIRED_ACTION_UPDATE"), Some(&3));
+        assert_eq!(h.log.holds(), [Hold::RequiredAction]);
+        h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -2684,7 +2933,7 @@ mod tests {
             "an unparsable READY is no frame"
         );
         assert!(h.monitor.read(|_| ()).is_none());
-        assert_eq!(*h.log.required_actions.lock().unwrap(), [true]);
+        assert_eq!(h.log.holds(), [Hold::RequiredAction]);
         assert!(!h.log.entries()[0].ready, "logged without READY");
         h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
     }
@@ -2859,23 +3108,155 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_while_the_ledger_is_blocked_stops_the_runner_at_once() {
-        let log = Arc::new(MemoryLedger::default());
-        let (release, gate) = std::sync::mpsc::channel();
-        *log.gate.lock().unwrap() = Some(gate);
-        let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, clock());
-        // Paused time does not advance while a blocking task runs: yield.
-        while !log.entered.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
+    /// Run `test` on a paused-time runtime of its own thread: it fails,
+    /// rather than hangs, past `limit` of real time.
+    fn within_real_time<F, Fut>(limit: Duration, test: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()>,
+    {
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(test());
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(limit) {
+            Ok(()) => thread.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("still running after {limit:?} of real time")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(thread.join().unwrap_err())
+            }
         }
-        let started = Instant::now();
-        h.shutdown().await;
-        assert!(Instant::now() - started < SHUTDOWN_GRACE);
-        assert_eq!(h.state(), SessionState::Stopped);
-        assert!(h.gateway.recv().await.is_none(), "the runner is gone");
-        assert!(h.attempts.lock().unwrap().is_empty());
-        let _ = release.send(());
+    }
+
+    #[test]
+    fn shutdown_while_the_ledger_is_blocked_stops_the_runner_at_once() {
+        within_real_time(Duration::from_secs(30), || async {
+            let log = Arc::new(MemoryLedger::default());
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            *log.gate.lock().unwrap() = Some(gate);
+            let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, clock());
+            // Paused time does not advance while a blocking task runs: yield.
+            while !log.entered.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            let started = Instant::now();
+            h.shutdown().await;
+            assert!(Instant::now() - started < SHUTDOWN_GRACE);
+            assert_eq!(h.state(), SessionState::Stopped);
+            assert!(h.gateway.recv().await.is_none(), "the runner is gone");
+            assert!(h.attempts.lock().unwrap().is_empty());
+            drop(release);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while log.released.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the admission that landed after shutdown is released");
+            assert!(log.entries().is_empty(), "no IDENTIFY was sent");
+        });
+    }
+
+    /// A bounded ledger call tells a failure from a call still running.
+    #[tokio::test]
+    async fn a_ledger_call_without_an_answer_is_failed_or_slow() {
+        let ledger: Arc<dyn SessionLedger> = Arc::new(MemoryLedger::default());
+        let ample = Duration::from_secs(10);
+        assert_eq!(with_ledger(&ledger, ample, |_| Ok(1)).await, Ok(1));
+        assert_eq!(
+            with_ledger(&ledger, ample, |_| Err::<(), _>(LedgerError)).await,
+            Err(Unanswered::Failed)
+        );
+        let slow = with_ledger(&ledger, Duration::from_millis(20), |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        });
+        assert_eq!(slow.await, Err(Unanswered::Slow));
+    }
+
+    /// The last resort of shutdown: a runner stuck where it does not watch
+    /// for the stop is aborted once the grace period is over.
+    #[test]
+    fn shutdown_aborts_a_runner_stuck_outside_a_select() {
+        within_real_time(Duration::from_secs(30), || async {
+            struct Dropped(Arc<AtomicBool>);
+            impl Drop for Dropped {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let dropped = Arc::new(AtomicBool::new(false));
+            let guard = Dropped(Arc::clone(&dropped));
+            let shared = Arc::new(Shared::new(clock(), &SessionConfig::default(), 1));
+            let (shutdown, _stop) = watch::channel(false);
+            let handle = supervise(
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                },
+                shared,
+                shutdown,
+                Arc::new(MemoryLedger::default()),
+            );
+            let monitor = handle.monitor();
+            let started = Instant::now();
+            handle.shutdown().await;
+            assert!(dropped.load(Ordering::SeqCst), "the runner was aborted");
+            assert!(Instant::now() - started <= SHUTDOWN_GRACE + CLEANUP_TIMEOUT);
+            assert_eq!(monitor.status().state, SessionState::Stopped);
+        });
+    }
+
+    /// An admission the session gave up on can still land in the ledger. Its
+    /// IDENTIFY was never sent: the session releases it before admitting
+    /// another, so late entries never defer the session.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_that_lands_after_its_timeout_is_released() {
+        for held in [
+            LEDGER_TIMEOUT + Duration::from_millis(300),
+            Duration::from_secs(55),
+        ] {
+            let log = Arc::new(MemoryLedger::default());
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            *log.gate.lock().unwrap() = Some(gate);
+            let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, clock());
+            while !log.entered.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            // Paused time does not advance by itself while a blocking task
+            // runs: step it.
+            let step = Duration::from_millis(100);
+            let mut waited = Duration::ZERO;
+            while waited < held {
+                tokio::time::advance(step).await;
+                tokio::task::yield_now().await;
+                waited += step;
+                assert_ne!(
+                    h.monitor.status().state_reason.as_deref(),
+                    Some("identify_without_ready"),
+                    "{held:?}"
+                );
+            }
+            assert!(h.attempts.lock().unwrap().is_empty(), "{held:?}");
+            drop(release);
+            let (_, mut server) = h.accept().await;
+            assert_eq!(hello(&mut server, 41_250).await["op"], 2, "{held:?}");
+            assert_eq!(
+                log.entries().len(),
+                1,
+                "only the IDENTIFY sent is logged ({held:?})"
+            );
+            assert!(log.released.load(Ordering::SeqCst) >= 1, "{held:?}");
+            h.shutdown().await;
+        }
     }
 
     #[tokio::test(start_paused = true)]

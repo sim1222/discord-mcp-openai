@@ -7,8 +7,11 @@ use std::sync::{
 
 use discord_api::account_observation::{AccountObservation, AccountObserver, ObservationError};
 use discord_api::gateway_session::{
-    GatewaySessionStarter, SessionConfig, SessionHandle, SessionLedger, SessionStartError,
+    GatewaySessionStarter, HoldLedger, SessionConfig, SessionHandle, SessionLedger,
+    SessionStartError,
 };
+
+use crate::StoreSessionLedger;
 
 /// How the daemon may use the Discord Gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,16 @@ impl GatewayMode {
             Self::Persistent => "persistent",
         }
     }
+}
+
+/// What a request for a short Gateway observation got.
+#[derive(Debug)]
+pub(crate) enum ShortObservation {
+    /// A short session ran; its answer.
+    Observed(Result<AccountObservation, ObservationError>),
+    /// No session was opened; the reason names why: the mode, or a hold on
+    /// record.
+    Refused(&'static str),
 }
 
 /// The single gate every Gateway session of the daemon goes through.
@@ -62,17 +75,24 @@ impl GatewayObservation {
         self.mode.name()
     }
 
-    /// Observe the account through `observer` in `on_demand` mode; otherwise
-    /// return `None` without touching `observer`.
+    /// Observe the account through `observer` in `on_demand` mode while
+    /// `ledger` has no hold on record; otherwise refuse without touching
+    /// `observer`, so no IDENTIFY is sent. A hold the short session meets
+    /// is recorded in `ledger`.
     #[allow(clippy::disallowed_methods)]
     pub(crate) async fn observe<O: AccountObserver>(
         &self,
         observer: &O,
-    ) -> Option<Result<AccountObservation, ObservationError>> {
-        match self.mode {
-            GatewayMode::OnDemand => Some(observer.observe_account().await),
-            GatewayMode::Disabled | GatewayMode::Persistent => None,
+        ledger: &Arc<StoreSessionLedger>,
+    ) -> ShortObservation {
+        if self.mode != GatewayMode::OnDemand {
+            return ShortObservation::Refused("gateway_observation_disabled");
         }
+        if let Some(hold) = ledger.holds_on_record().identify_refusal() {
+            return ShortObservation::Refused(hold);
+        }
+        let holds: Arc<dyn HoldLedger> = Arc::clone(ledger) as _;
+        ShortObservation::Observed(observer.observe_account(holds).await)
     }
 
     /// Start the persistent session through `starter` in `persistent` mode,
@@ -96,20 +116,29 @@ impl GatewayObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HoldsOnRecord;
+    use discord_api::gateway_session::Hold;
     use std::future::Future;
     use std::sync::atomic::AtomicUsize;
 
-    /// Counts calls when `observe_account` is called, before any polling.
+    /// Counts calls when `observe_account` is called, before any polling,
+    /// and records `learns` in the holds it is given, as a short session
+    /// that met it does.
     #[derive(Default)]
     struct CountingObserver {
         calls: AtomicUsize,
+        learns: Option<Hold>,
     }
 
     impl AccountObserver for CountingObserver {
         fn observe_account(
             &self,
+            holds: Arc<dyn HoldLedger>,
         ) -> impl Future<Output = Result<AccountObservation, ObservationError>> + Send {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hold) = self.learns {
+                holds.record_hold(hold, chrono::Utc::now()).unwrap();
+            }
             async { Err(ObservationError::Timeout) }
         }
     }
@@ -139,6 +168,17 @@ mod tests {
             .is_some()
     }
 
+    fn no_holds() -> Arc<StoreSessionLedger> {
+        holds_after("SELECT 1")
+    }
+
+    /// The ledger of a database where `setup` ran.
+    fn holds_after(setup: &str) -> Arc<StoreSessionLedger> {
+        let store = discord_store::Store::open_in_memory().unwrap();
+        store.execute_batch_for_test(setup).unwrap();
+        Arc::new(StoreSessionLedger::new(Arc::new(store), "fp".into()))
+    }
+
     #[tokio::test]
     async fn only_on_demand_calls_the_observer() {
         for (mode, calls) in [
@@ -147,8 +187,16 @@ mod tests {
             (GatewayMode::Persistent, 0),
         ] {
             let observer = CountingObserver::default();
-            let answer = GatewayObservation::new(mode).observe(&observer).await;
-            assert_eq!(answer.is_some(), calls == 1, "{mode:?}");
+            let answer = GatewayObservation::new(mode)
+                .observe(&observer, &no_holds())
+                .await;
+            match answer {
+                ShortObservation::Observed(_) => assert_eq!(calls, 1, "{mode:?}"),
+                ShortObservation::Refused(reason) => {
+                    assert_eq!(calls, 0, "{mode:?}");
+                    assert_eq!(reason, "gateway_observation_disabled", "{mode:?}");
+                }
+            }
             assert_eq!(observer.calls.load(Ordering::SeqCst), calls, "{mode:?}");
         }
     }
@@ -156,9 +204,87 @@ mod tests {
     #[tokio::test]
     async fn on_demand_passes_the_observers_answer_through() {
         let answer = GatewayObservation::new(GatewayMode::OnDemand)
-            .observe(&CountingObserver::default())
+            .observe(&CountingObserver::default(), &no_holds())
             .await;
-        assert!(matches!(answer, Some(Err(ObservationError::Timeout))));
+        assert!(matches!(
+            answer,
+            ShortObservation::Observed(Err(ObservationError::Timeout))
+        ));
+    }
+
+    /// Option A: a hold on record keeps every IDENTIFY of the process off,
+    /// the short session's too; an unreadable record counts as one.
+    #[tokio::test]
+    async fn a_hold_on_record_keeps_the_short_session_off() {
+        for (setup, reason) in [
+            (
+                "INSERT INTO gateway_holds(hold,token_fingerprint,recorded_at)
+                 VALUES('credential_rejected','other','2026-12-12T00:00:00Z')",
+                "credential_rejected_on_record",
+            ),
+            (
+                "INSERT INTO gateway_holds(hold,token_fingerprint,recorded_at)
+                 VALUES('required_action',NULL,'2026-12-12T00:00:00Z')",
+                "required_action_on_record",
+            ),
+            ("DROP TABLE gateway_holds", "gateway_holds_unreadable"),
+        ] {
+            let observer = CountingObserver::default();
+            let answer = GatewayObservation::new(GatewayMode::OnDemand)
+                .observe(&observer, &holds_after(setup))
+                .await;
+            assert!(
+                matches!(answer, ShortObservation::Refused(refused) if refused == reason),
+                "{reason}"
+            );
+            assert_eq!(
+                observer.calls.load(Ordering::SeqCst),
+                0,
+                "no connection: {reason}"
+            );
+        }
+        let observer = CountingObserver::default();
+        let answer = GatewayObservation::new(GatewayMode::OnDemand)
+            .observe(&observer, &holds_after("SELECT 1"))
+            .await;
+        assert!(matches!(answer, ShortObservation::Observed(_)));
+        assert_eq!(
+            observer.calls.load(Ordering::SeqCst),
+            1,
+            "nothing on record"
+        );
+    }
+
+    /// What a short session learns is recorded through the ledger the gate
+    /// hands it, and keeps the next one off.
+    #[tokio::test]
+    async fn what_a_short_session_learns_keeps_the_next_one_off() {
+        for (hold, reason) in [
+            (Hold::CredentialRejected, "credential_rejected_on_record"),
+            (Hold::RequiredAction, "required_action_on_record"),
+        ] {
+            let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+            let ledger = Arc::new(StoreSessionLedger::new(Arc::clone(&store), "fp".into()));
+            let gate = GatewayObservation::new(GatewayMode::OnDemand);
+            let observer = CountingObserver {
+                learns: Some(hold),
+                ..Default::default()
+            };
+            assert!(matches!(
+                gate.observe(&observer, &ledger).await,
+                ShortObservation::Observed(_)
+            ));
+            assert!(
+                matches!(gate.observe(&observer, &ledger).await, ShortObservation::Refused(refused) if refused == reason),
+                "{reason}"
+            );
+            assert_eq!(observer.calls.load(Ordering::SeqCst), 1, "{reason}");
+            assert_eq!(
+                HoldsOnRecord::read(&store, "fp").identify_refusal(),
+                Some(reason),
+                "kept for a restart: {reason}"
+            );
+        }
     }
 
     #[test]

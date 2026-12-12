@@ -4,6 +4,7 @@ use crate::{
     client_profile::ClientProfile,
     credential::CredentialRejection,
     gateway_protocol::{self, GatewayOperation, HeartbeatDialect, IdentifyPresence},
+    gateway_session::{record_hold, Hold, HoldLedger},
     types::Channel,
     Token,
 };
@@ -42,8 +43,12 @@ pub struct AccountObservation {
 
 /// Observe account state without acknowledging messages or changing settings.
 pub trait AccountObserver {
+    /// Observe the account once. A credential rejection or a required action
+    /// the observation meets is recorded in `holds` before it answers, also
+    /// when the caller stopped waiting.
     fn observe_account(
         &self,
+        holds: Arc<dyn HoldLedger>,
     ) -> impl Future<Output = Result<AccountObservation, ObservationError>> + Send;
 }
 
@@ -292,11 +297,13 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// `credential` and presented as `profile`.
 ///
 /// The session runs in its own task and settles READY and close outcomes
-/// through `credential` before answering, so dropping this future never
-/// loses a token rotation or a rejection.
+/// through `credential`, and records a rejection or a required action in
+/// `holds`, before answering, so dropping this future never loses a token
+/// rotation or a hold.
 pub(crate) async fn observe(
     credential: Arc<dyn GatewayCredential>,
     profile: &ClientProfile,
+    holds: Arc<dyn HoldLedger>,
 ) -> Result<AccountObservation, ObservationError> {
     let profile = profile.clone();
     let request = gateway_request(&profile)?;
@@ -322,6 +329,7 @@ pub(crate) async fn observe(
                 observe_socket(
                     socket,
                     credential,
+                    holds,
                     profile,
                     response,
                     deadline,
@@ -416,10 +424,12 @@ impl From<ObservationError> for SessionError {
 }
 
 /// Run one session on a connected socket, presented as `profile`: settle its
-/// outcome through `credential`, answer the caller, then close the socket.
+/// outcome through `credential`, record what holds IDENTIFYs off in `holds`,
+/// answer the caller, then close the socket.
 async fn observe_socket<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     credential: Arc<dyn GatewayCredential>,
+    holds: Arc<dyn HoldLedger>,
     profile: ClientProfile,
     mut response: tokio::sync::oneshot::Sender<Result<AccountObservation, ObservationError>>,
     deadline: tokio::time::Instant,
@@ -427,13 +437,34 @@ async fn observe_socket<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let mut required_action = false;
     let outcome = {
         let abandoned = std::pin::pin!(response.closed());
-        let session = receive_ready_events(&mut socket, &*credential, &profile, abandoned);
+        let session = receive_ready_events(
+            &mut socket,
+            &*credential,
+            &profile,
+            abandoned,
+            &mut required_action,
+        );
         tokio::time::timeout_at(deadline, session)
             .await
             .unwrap_or(Err(SessionError::Failed(ObservationError::Timeout)))
     };
+    let rejected = matches!(
+        outcome,
+        Err(SessionError::Failed(ObservationError::CredentialRejected(
+            _
+        )))
+    );
+    for (learned, hold) in [
+        (rejected, Hold::CredentialRejected),
+        (required_action, Hold::RequiredAction),
+    ] {
+        if learned {
+            record_hold(Arc::clone(&holds), hold, chrono::Utc::now()).await;
+        }
+    }
     match outcome {
         Ok(observation) => {
             let _ = response.send(Ok(observation));
@@ -491,6 +522,7 @@ where
 #[cfg(test)]
 pub(crate) mod test_gateway {
     use super::*;
+    use crate::gateway_session::LedgerError;
     use futures::SinkExt;
     use serde_json::json;
 
@@ -508,6 +540,38 @@ pub(crate) mod test_gateway {
         (client, server)
     }
 
+    /// The holds a session recorded, in order. Writes fail while `failing`
+    /// is set and wait for a message on `gate` while it is set.
+    #[derive(Default)]
+    pub(crate) struct RecordedHolds {
+        holds: std::sync::Mutex<Vec<Hold>>,
+        pub(crate) failing: std::sync::atomic::AtomicBool,
+        pub(crate) gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl RecordedHolds {
+        pub(crate) fn holds(&self) -> Vec<Hold> {
+            self.holds.lock().unwrap().clone()
+        }
+    }
+
+    impl HoldLedger for RecordedHolds {
+        fn record_hold(
+            &self,
+            hold: Hold,
+            _at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), LedgerError> {
+            if let Some(gate) = self.gate.lock().unwrap().as_ref() {
+                let _ = gate.recv();
+            }
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(LedgerError);
+            }
+            self.holds.lock().unwrap().push(hold);
+            Ok(())
+        }
+    }
+
     /// Run one reader-profile session on `socket` as [`observe`] does once
     /// connected. Dropping the answer is the caller giving up; the task ends
     /// when the session, including its cleanup, is over.
@@ -520,9 +584,30 @@ pub(crate) mod test_gateway {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        spawn_session_as(
+        spawn_recorded_session(
             socket,
             credential,
+            Arc::default(),
+            observation_timeout,
+            cleanup_timeout,
+        )
+    }
+
+    /// [`spawn_session`] recording its holds in `holds`.
+    pub(crate) fn spawn_recorded_session<S>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        credential: Arc<dyn GatewayCredential>,
+        holds: Arc<RecordedHolds>,
+        observation_timeout: Duration,
+        cleanup_timeout: Duration,
+    ) -> (Answer, tokio::task::JoinHandle<()>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        spawn(
+            socket,
+            credential,
+            holds,
             ClientProfile::Reader,
             observation_timeout,
             cleanup_timeout,
@@ -540,10 +625,32 @@ pub(crate) mod test_gateway {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        spawn(
+            socket,
+            credential,
+            Arc::default(),
+            profile,
+            observation_timeout,
+            cleanup_timeout,
+        )
+    }
+
+    fn spawn<S>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        credential: Arc<dyn GatewayCredential>,
+        holds: Arc<RecordedHolds>,
+        profile: ClientProfile,
+        observation_timeout: Duration,
+        cleanup_timeout: Duration,
+    ) -> (Answer, tokio::task::JoinHandle<()>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (response, answer) = tokio::sync::oneshot::channel();
         let session = tokio::spawn(observe_socket(
             socket,
             credential,
+            holds,
             profile,
             response,
             tokio::time::Instant::now() + observation_timeout,
@@ -603,12 +710,15 @@ pub(crate) mod test_gateway {
 /// Read the session up to READY. IDENTIFY takes the token from `credential`
 /// right before it is sent; READY and close are settled through it. Until
 /// IDENTIFY is sent the session stops as soon as `abandoned` completes;
-/// afterwards it runs to READY, a close or its deadline regardless.
+/// afterwards it runs to READY, a close or its deadline regardless. Sets
+/// `required_action` when READY plainly carries one, also when it does not
+/// parse otherwise.
 async fn receive_ready_events<S, A>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     credential: &dyn GatewayCredential,
     profile: &ClientProfile,
     mut abandoned: Pin<&mut A>,
+    required_action: &mut bool,
 ) -> Result<AccountObservation, SessionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -700,6 +810,7 @@ where
                     "gateway READY received"
                 );
                 credential.on_ready(generation, ready.replacement);
+                *required_action = ready.required_action == Some(true);
                 let at = chrono::Utc::now().to_rfc3339();
                 return Ok(AccountObservation::from_ready(&event["d"], &at)?);
             }
@@ -1498,6 +1609,111 @@ mod tests {
         );
         let numeric = facts(json!({"auth_token":42}));
         assert!(numeric.auth_token_present && numeric.replacement.is_none());
+    }
+
+    /// A reader-profile session recording into a fresh [`test_gateway::RecordedHolds`].
+    async fn recorded_session() -> (
+        test_gateway::Socket,
+        test_gateway::Answer,
+        tokio::task::JoinHandle<()>,
+        Arc<test_gateway::RecordedHolds>,
+    ) {
+        let (client, server) = test_gateway::connection().await;
+        let holds = Arc::new(test_gateway::RecordedHolds::default());
+        let credential = Arc::new(crate::credential::Credential::new(
+            Token::new("test-token").unwrap(),
+            crate::TokenKind::User,
+        ));
+        let (answer, session) = test_gateway::spawn_recorded_session(
+            client,
+            credential,
+            Arc::clone(&holds),
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+        );
+        (server, answer, session, holds)
+    }
+
+    async fn send_ready(server: &mut test_gateway::Socket, d: Value) {
+        let ready = json!({"op":0,"t":"READY","s":1,"d":d});
+        server
+            .send(Frame::Text(ready.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_required_action_in_ready_is_recorded_before_the_answer() {
+        let (mut server, answer, session, holds) = recorded_session().await;
+        assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+        send_ready(
+            &mut server,
+            json!({"user":{"id":"7"},"required_action":"REQUIRE_VERIFIED_PHONE",
+                "read_state":{"partial":false,"entries":[]},"guilds":[],"private_channels":[]}),
+        )
+        .await;
+        let observation = answer.await.unwrap();
+        assert!(observation.is_ok(), "{observation:?}");
+        assert_eq!(holds.holds(), [Hold::RequiredAction]);
+        session.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_required_action_in_a_ready_that_does_not_parse_is_recorded() {
+        let (mut server, answer, session, holds) = recorded_session().await;
+        assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+        send_ready(
+            &mut server,
+            json!({"user":{"id":"7"},"required_action":"REQUIRE_VERIFIED_PHONE"}),
+        )
+        .await;
+        let observation = answer.await.unwrap();
+        assert!(
+            matches!(observation, Err(ObservationError::InvalidPayload)),
+            "{observation:?}"
+        );
+        assert_eq!(holds.holds(), [Hold::RequiredAction]);
+        session.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ready_without_an_action_records_nothing() {
+        let (mut server, answer, session, holds) = recorded_session().await;
+        assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+        test_gateway::ready(&mut server, None).await;
+        assert!(answer.await.unwrap().is_ok());
+        session.await.unwrap();
+        assert!(holds.holds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_hold_write_holds_the_answer_back_for_a_second_at_most() {
+        let (mut server, answer, session, holds) = recorded_session().await;
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        *holds.gate.lock().unwrap() = Some(gate);
+        assert_eq!(test_gateway::hello(&mut server, 10_000).await, Some(2));
+        test_gateway::close(&mut server, 4004).await;
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(3), answer)
+            .await
+            .expect("a slow write does not hold the answer back for long")
+            .unwrap();
+        assert!(
+            matches!(answer, Err(ObservationError::CredentialRejected(_))),
+            "{answer:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(holds.holds().is_empty(), "still being written");
+        drop(release);
+        session.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while holds.holds().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the write lands");
+        assert_eq!(holds.holds(), [Hold::CredentialRejected]);
     }
 
     #[tokio::test]

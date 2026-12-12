@@ -119,8 +119,11 @@ type ReadStateResult = {
   discord_guild_badge_count: null;
   guild_badge_reason: "browser_aggregation_not_reproduced";
   coverage: AccountCoverage;
-  // Only when refresh=true was asked and the Gateway observation switch is off.
-  refresh_skipped?: {reason: "gateway_observation_disabled"};
+  // Only when refresh=true was asked and no Gateway session was opened for it:
+  // the switch is off, or a hold on record keeps the on_demand one-shot off.
+  refresh_skipped?: {reason: "gateway_observation_disabled"
+    | "credential_rejected_on_record" | "required_action_on_record"
+    | "gateway_holds_unreadable"};
 };
 type AccountCoverage = {
   scope: "account"; account_user_id: string; as_of: string;
@@ -837,6 +840,14 @@ connecting takes its token right before IDENTIFY, so it does not IDENTIFY with a
 rejected credential either. Requests already on the wire still complete. Nothing
 resets the rejection: replace the token and restart the daemon.
 
+The rejection is also put on record at once, in every Gateway observation mode
+(`disabled` included), as the `credential_rejected` hold. The call whose 401
+tripped it answers once the hold is written, or after 1 s at most. A restarted
+daemon then sends no Gateway IDENTIFY, with any token, until the operator clears
+the hold (`discord-reader-daemon gateway-holds clear --hold credential_rejected`);
+`ping` reports it as `gateway_session.credential_rejected_on_record`. REST
+requests with a new token are not held.
+
 Errors use `error_source:"discord"`, `code:"credential_rejected"` and
 `retryable:false`, plus:
 
@@ -914,6 +925,21 @@ and how the daemon may open Discord Gateway sessions.
   from the retained observation exactly as `refresh=false` does, and adds
   `refresh_skipped: {"reason":"gateway_observation_disabled"}`. The daemon logs
   each skipped refresh.
+- With `on_demand`, a hold on record keeps the one-shot off the same way: no
+  connection is opened and no IDENTIFY is sent, and the answer carries
+  `refresh_skipped.reason` naming the hold: `credential_rejected_on_record`
+  (a 4004 or a REST 401 on record), `required_action_on_record` (Discord required an
+  action of the account), or `gateway_holds_unreadable` (the record could not
+  be read at startup; it counts as on record). A running daemon keeps the
+  holds it read at startup and those it learned since, so a held refusal
+  lasts until the operator stops the daemon, clears the hold
+  (`discord-reader-daemon gateway-holds clear`) and starts it again; an
+  unreadable record lasts until a restart reads it.
+- The one-shot records what it meets before it answers: a 4004 or a
+  credential rejection latched during or before it as
+  `credential_rejected_on_record`, and a READY carrying a required action as
+  `required_action_on_record`. The next `refresh=true` is then refused with
+  that reason, also after a restart.
 - Without a retained observation it answers as `refresh=false` does in that
   case: rows are `unobserved`, `complete:false`, plus the same marker.
 - The marker is on that answer only. In snapshot mode, the later cursor pages
@@ -969,6 +995,7 @@ design is [persistent-gateway.md](persistent-gateway.md).
   "identifies_last_24h","identify_cap_per_24h","next_attempt_at","last_close",
   "heartbeat":{"opcode","interval_ms","last_ack_at"},
   "required_action_present","required_action_on_record",
+  "credential_rejected_on_record","hold_matches_current_token",
   "background_paused_by_required_action","last_event_at","events",
   "malformed_events","store":{"pending","write_errors",
   "consecutive_write_errors","stalled","activity_unknown_channel",
@@ -977,12 +1004,29 @@ design is [persistent-gateway.md](persistent-gateway.md).
   `held`, `stopped_fatal` or `stopped`. `state_reason` includes
   `identify_spacing`, `identify_cap_reached`, `identify_without_ready`,
   `identify_log_unavailable`, `credential_rejected_on_record`,
-  `session_lock_held`, `credential_rejected`, `ready_unparsable`,
-  `close_<code>` and `internal_error`. `required_action_present` is `true`,
-  `false`, or `null` while the session does not know.
+  `required_action_on_record`, `session_lock_held`, `credential_rejected`,
+  `required_action`, `ready_unparsable`, `close_<code>` and
+  `internal_error`. A required action in READY or in
+  `USER_REQUIRED_ACTION_UPDATE` closes the session with 1000 and stops it
+  (`stopped_fatal`, `required_action`); it does not reconnect in this
+  process. `required_action_present` is `true`, `false`, or `null` while the
+  session does not know.
+  `credential_rejected_on_record` is true while a credential rejection (a
+  4004 or a REST 401) is on record, and `required_action_on_record` while a required
+  action is: while either is, no IDENTIFY is sent in any mode, with any
+  token, a new token file included, until the operator clears it
+  (`discord-reader-daemon gateway-holds clear --hold credential_rejected` or
+  `--hold required_action`, the latter after resolving the action in a
+  browser). No READY clears a hold.
+  `hold_matches_current_token` is `true` when the
+  rejection was recorded for the token in the secret file now, `false` when
+  for another, and `null` without a rejection or without a recorded
+  fingerprint; it is information only. An unreadable record counts as on
+  record.
   `events` counts a fixed set of dispatch names plus `other`. In the other
   modes the object is `{"mode": ..., "state": null}` plus
-  `required_action_on_record` and `background_paused_by_required_action`.
+  `required_action_on_record`, `credential_rejected_on_record`,
+  `hold_matches_current_token` and `background_paused_by_required_action`.
 - **`get_read_state`** never opens a session, whatever `refresh` says. It
   answers from the session (`source: "discord_gateway_session"`) once the
   session has had a READY in this process, else from the retained
@@ -1030,14 +1074,13 @@ design is [persistent-gateway.md](persistent-gateway.md).
     unknown guild, a guild with an unparsed channel (also from a later
     channel event), a thread judged by absence and a DM never are. Nothing is
     deleted from the cache;
-  - in every mode, while Discord requires an action of the account, a
-    non-dry-run `start_account_sync` fails with code `gateway_required_action`
-    (`gateway_session.background_paused_by_required_action` is true). The
-    live session's `required_action_present` decides when it is not `null`;
-    otherwise the value on record from an earlier session
-    (`required_action_on_record`) does, so a restart keeps rounds paused: in
-    `persistent` mode until a READY says there is no action, in the other
-    modes until the operator clears the record. On-demand reads keep
+  - in every mode, while a required action is on record
+    (`required_action_on_record`) or the live session sees one
+    (`required_action_present: true`), a non-dry-run `start_account_sync`
+    fails with code `gateway_required_action`
+    (`gateway_session.background_paused_by_required_action` is true). A
+    restart keeps rounds paused until the operator clears the record; a
+    READY without an action does not resume them. Cached reads keep
     working.
 - **Coverage.** While live, `active_threads_unobserved` is replaced by the
   narrower `active_threads_without_guild_subscription` (no guild subscriptions
@@ -1058,7 +1101,12 @@ design is [persistent-gateway.md](persistent-gateway.md).
 **Revision 12 notes.** `gateway_observation` reports `on_demand` instead of
 `enabled` (the variable still accepts `enabled`); `gateway_session` is new in
 `ping` and `get_capabilities`; `events.continuous_session` is new; the
-persistent mode adds the fields above. The schema version is 8.
+persistent mode adds the fields above. The schema version is 8. Revision 12
+is not released yet, so `credential_rejected_on_record`,
+`hold_matches_current_token`, the `refresh_skipped.reason` values that
+name a hold, the `required_action` and `required_action_on_record` state
+reasons, and holds that only an operator clears join it rather than a
+revision 13.
 
 ### Traffic policy switches
 

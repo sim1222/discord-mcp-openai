@@ -19,10 +19,10 @@ use discord_api::{
     BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
     TokenKind,
 };
+use discord_reader_daemon::gateway_holds::{run_holds_command, HoldsCommand, OperatorHold};
 use discord_reader_daemon::{
-    recorded_live_at, required_action_on_record, rpc, token_fingerprint, DaemonApi, GatewayMode,
-    GatewayObservation, LiveAccount, StoreSessionLedger, ThreadDiscovery, TrafficPolicy,
-    WriterHandle,
+    recorded_live_at, rpc, token_fingerprint, DaemonApi, GatewayMode, GatewayObservation,
+    LiveAccount, StoreSessionLedger, ThreadDiscovery, TrafficPolicy, WriterHandle,
 };
 use discord_store::Store;
 use tracing::{info, warn, Level};
@@ -66,6 +66,8 @@ struct Options {
     socket: PathBuf,
     database: PathBuf,
     healthcheck: bool,
+    /// Run `gateway-holds` over the database instead of the daemon.
+    gateway_holds: Option<HoldsCommand>,
 }
 
 fn usage() -> String {
@@ -73,6 +75,12 @@ fn usage() -> String {
         "discord-reader-daemon {}\n\
          \n\
          Usage: discord-reader-daemon [OPTIONS]\n\
+                discord-reader-daemon [--database <PATH>] gateway-holds list\n\
+                discord-reader-daemon [--database <PATH>] gateway-holds clear --hold <HOLD>\n\
+         \n\
+         gateway-holds lists or clears the Gateway holds the database keeps; HOLD is\n\
+         required_action, credential_rejected or identify_without_ready. Stop the\n\
+         daemon first; it refuses while a persistent session holds the database.\n\
          \n\
          Options:\n\
            --socket <PATH>     Unix socket path (env: DISCORD_READER_SOCKET, default: {DEFAULT_SOCKET})\n\
@@ -118,6 +126,8 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Option
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_DATABASE));
     let mut healthcheck = false;
+    let mut holds_action = None;
+    let mut hold = None;
 
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -129,6 +139,16 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Option
                 database = PathBuf::from(args.next().context("--database requires a value")?);
             }
             "--healthcheck" => healthcheck = true,
+            "gateway-holds" => {
+                holds_action = Some(
+                    args.next()
+                        .context("gateway-holds requires list or clear")?,
+                );
+            }
+            "--hold" => {
+                let name = args.next().context("--hold requires a value")?;
+                hold = Some(name.parse::<OperatorHold>()?);
+            }
             "--help" | "-h" => {
                 print!("{}", usage());
                 std::process::exit(0);
@@ -141,10 +161,23 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Option
         }
     }
 
+    let gateway_holds = match (holds_action.as_deref(), hold) {
+        (None, None) => None,
+        (Some("list"), None) => Some(HoldsCommand::List),
+        (Some("clear"), Some(hold)) => Some(HoldsCommand::Clear(hold)),
+        (Some("clear"), None) => anyhow::bail!("gateway-holds clear requires --hold <HOLD>"),
+        (Some("list"), Some(_)) | (None, Some(_)) => {
+            anyhow::bail!("--hold goes with gateway-holds clear")
+        }
+        (Some(other), _) => {
+            anyhow::bail!("gateway-holds: unknown action {other:?}; expected list or clear")
+        }
+    };
     Ok(Options {
         socket,
         database,
         healthcheck,
+        gateway_holds,
     })
 }
 
@@ -484,6 +517,18 @@ async fn main() -> ExitCode {
     if options.healthcheck {
         return run_healthcheck(&options.socket).await;
     }
+    if let Some(command) = options.gateway_holds {
+        return match run_holds_command(&options.database, command, chrono::Utc::now()) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("gateway-holds: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     match run(options).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -497,7 +542,7 @@ async fn main() -> ExitCode {
 async fn run(options: Options) -> anyhow::Result<()> {
     let (raw_token, credential_source) = load_credential()?;
     let token = Token::new(raw_token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    // A rejection on record holds this token; another token clears the hold.
+    // Compared with a rejection on record for ping; the hold blocks any token.
     let fingerprint = token_fingerprint(&token);
     let token_kind = match std::env::var("DISCORD_TOKEN_KIND")
         .unwrap_or_else(|_| "user".to_string())
@@ -525,16 +570,6 @@ async fn run(options: Options) -> anyhow::Result<()> {
     };
     log_startup(&options, &config);
 
-    let client = DiscordClient::with_options(
-        token,
-        config.token_kind,
-        discord_api::endpoints::API_BASE.to_string(),
-        config.max_concurrent_requests,
-    )
-    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
-    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let client: Arc<DiscordClient> = Arc::new(client);
-
     let store = Store::open(&options.database).with_context(|| {
         format!(
             "failed to open cache database {}",
@@ -542,26 +577,47 @@ async fn run(options: Options) -> anyhow::Result<()> {
         )
     })?;
     info!(database = %options.database.display(), "cache ready");
+    let store = Arc::new(store);
+    let ledger = Arc::new(StoreSessionLedger::new(Arc::clone(&store), fingerprint));
+    // In every mode: a REST 401 puts the rejection on record for later processes.
+    let client = DiscordClient::with_options(
+        token,
+        config.token_kind,
+        discord_api::endpoints::API_BASE.to_string(),
+        config.max_concurrent_requests,
+    )
+    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?
+    .with_hold_ledger(Arc::clone(&ledger) as _);
+    let client: Arc<DiscordClient> = Arc::new(client);
 
     let listener = rpc::bind_socket(&options.socket)
         .await
         .with_context(|| format!("failed to bind {}", options.socket.display()))?;
     store.interrupt_account_jobs(&discord_store::sqlite::now_iso())?;
     store.interrupt_account_inventories(&discord_store::sqlite::now_iso())?;
-    let store = Arc::new(store);
     let gateway = GatewayObservation::new(config.gateway_observation);
-    let ledger = Arc::new(StoreSessionLedger::new(Arc::clone(&store), fingerprint));
-    let action_on_record = required_action_on_record(&store);
-    if action_on_record {
-        warn!("Discord required an action of the account when a session last said; background rounds stay paused");
+    let holds = ledger.holds_on_record();
+    if holds.required_action() {
+        warn!("Discord required an action of the account; no gateway IDENTIFY and background rounds stay paused until an operator clears it");
+    }
+    if holds.credential_rejected() {
+        warn!(
+            hold_matches_current_token = ?holds.rejection_matches_current_token(),
+            "a credential rejection is on record; no gateway IDENTIFY until an operator clears it"
+        );
     }
     let session = gateway
-        .start_session(client.as_ref(), ledger, SessionConfig::default())
+        .start_session(
+            client.as_ref(),
+            Arc::clone(&ledger) as _,
+            SessionConfig::default(),
+        )
         .transpose()
         .context("failed to start the persistent gateway session")?;
     let mut api = DaemonApi::new(Arc::clone(&client), Arc::clone(&store), gateway)
         .with_traffic_policy(config.traffic)
-        .with_required_action_on_record(action_on_record);
+        .with_session_ledger(ledger);
     let mut writer = None;
     if let Some(session) = &session {
         let recorded = store
@@ -737,6 +793,43 @@ mod tests {
         assert_eq!(options.socket, PathBuf::from("/tmp/x.sock"));
         assert_eq!(options.database, PathBuf::from("/tmp/x.db"));
         assert!(options.healthcheck);
+    }
+
+    #[test]
+    fn gateway_holds_commands_are_parsed() {
+        let parse = |args: &[&str]| parse_args_from(args.iter().map(|arg| arg.to_string()));
+        let options = parse(&["gateway-holds", "list"]).unwrap();
+        assert_eq!(options.gateway_holds, Some(HoldsCommand::List));
+        let options = parse(&[
+            "--database",
+            "/tmp/x.db",
+            "gateway-holds",
+            "clear",
+            "--hold",
+            "identify_without_ready",
+        ])
+        .unwrap();
+        assert_eq!(options.database, PathBuf::from("/tmp/x.db"));
+        assert_eq!(
+            options.gateway_holds,
+            Some(HoldsCommand::Clear(OperatorHold::IdentifyWithoutReady))
+        );
+        let options = parse(&["gateway-holds", "clear", "--hold", "credential_rejected"]).unwrap();
+        assert_eq!(
+            options.gateway_holds,
+            Some(HoldsCommand::Clear(OperatorHold::CredentialRejected))
+        );
+        assert_eq!(parse(&[]).unwrap().gateway_holds, None);
+        for refused in [
+            &["gateway-holds"][..],
+            &["gateway-holds", "clear"],
+            &["gateway-holds", "clear", "--hold", "session_lock"],
+            &["gateway-holds", "list", "--hold", "required_action"],
+            &["--hold", "required_action"],
+            &["gateway-holds", "drop"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

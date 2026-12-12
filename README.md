@@ -222,6 +222,12 @@ IDENTIFY を送りません。すでに送信中のリクエストは完了し�
 なりません。拒否状態は自動では解除されないので、token を差し替えて
 `discord-reader` を再起動してください。
 
+- 拒否はすぐにデータベースにも記録されます (`credential_rejected`)。REST の 401 でも、
+  Gateway のどのモード (`disabled` を含む) でも同じです。401 を受けた呼び出しは記録を
+  書き終えてから (長くても 1 秒で) 答えます。そのため、再起動した daemon は
+  (`persistent` に切り替えた後も)、運用者が `gateway-holds clear --hold credential_rejected`
+  で記録を消すまで、どの token でも Gateway に IDENTIFY しません (「常駐 Gateway
+  セッション (persistent)」の節)。新しい token での REST は止まりません。
 - エラーは `error_source:"discord"`、`code:"credential_rejected"`、`retryable:false`
   で返ります。拒否の根拠は `credential_rejection` に入り、`action` は
   `"replace the Discord token and restart discord-reader"` です。
@@ -304,6 +310,8 @@ REST は Web クライアントと同じ API v9 を使い、パラメータの�
 
 - `disabled` のとき、`get_read_state(refresh=true)` はエラーにせず、保存済みの観測から `refresh=false` と同じ結果を返し、`refresh_skipped: {"reason":"gateway_observation_disabled"}` を付けます。定期実行はそのまま動きます。
 - 保存済みの観測がない場合も `refresh=false` と同じ結果 (`unobserved` の行、`complete:false`) に同じ印を付けます。
+- `on_demand` の 1 回限りのセッションが 4004 を受けたとき (またはその間に credential が拒否扱いになったとき、すでに拒否扱いだったとき) と、READY が操作要求を含んでいたときは、答える前にそれをデータベースに記録します (最大 1 秒待ちます)。記録に失敗するとエラーをログに出しますが、そのプロセスの中では記録があるものとして扱います。
+- `on_demand` でも、データベースに credential 拒否か操作要求の記録があるとき、または記録を読めなかったときは、`get_read_state(refresh=true)` は Gateway に接続しません (IDENTIFY を送りません)。保存済みの観測から同じ形で答え、`refresh_skipped.reason` に記録の名前 (`credential_rejected_on_record`、`required_action_on_record`、`gateway_holds_unreadable`) を付けます。daemon は起動時に読んだ記録を使い続けるので、daemon を止めて記録を消し (下記の `gateway-holds clear`)、起動し直すまで続きます。`gateway_holds_unreadable` は、記録を読める状態で起動し直すまで続きます。
 - 停止中は値が現在値になりません。保存済みの観測が 5 分より古くなると全行が `stale` になり、現在の `discord_mention_count` は null (不明であって 0 ではない)、`last_observed` に最後の値が残ります。停止中は再試行しても現在値にはなりません。
 - 同じ保存済みの観測を使う他の読み取りも止まります (印は付きません)。inbox の `read_status` は 5 分後に `unknown` になり、`list_dms` の Gateway 由来のフォールバックと、Gateway で見つかった同期対象は最後の観測のまま増えません。
 - 起動ログに `gateway_observation` が出ます。`get_capabilities` もトップレベルと `methods.get_read_state` に `gateway_observation` を返します。
@@ -342,20 +350,45 @@ Web クライアントを開いたまま離席した状態 (IDENTIFY の presenc
 - `ping` と `get_capabilities` の `gateway_session` で状態を確認できます (`state`、`state_reason`、`live`、`identifies_last_24h`、`required_action_present`、`store.write_errors` など)。
 - 1 日の REST 要求は定期実行の既定で約 620 から約 480 に減ります ([docs/traffic-policy.md](docs/traffic-policy.md))。
 - IDENTIFY は 24 時間で最大 6 回です。再起動のたびに 1 回 IDENTIFY するので、計画的な再起動も 24 時間で 6 回までにしてください。上限に達するとセッションは `capped` で待ち、REST の経路で動き続けます。
-- IDENTIFY したのに READY が届かないこと (切断、タイムアウト、読めない READY) が 2 回続くと、古い方が 24 時間の窓から出るまで IDENTIFY しません (`capped`、`state_reason:"identify_without_ready"`)。再起動してもこの記録は残ります。
-- Discord が close 4004 (credential 拒否) を返すとセッションは止まり、プロセスの credential も拒否扱いになります。拒否はデータベースに記録され (token そのものではなく、前後の空白を除いた token の SHA-256 の先頭 8 バイトの指紋と一緒に)、同じ token ファイルのまま再起動しても接続しません (`state:"held"`、`state_reason:"credential_rejected_on_record"`)。token ファイルを替えると解除されます。
+- IDENTIFY したのに READY が届かないこと (切断、タイムアウト、読めない READY) が 2 回続くと、古い方が 24 時間の窓から出るまで IDENTIFY しません (`capped`、`state_reason:"identify_without_ready"`)。再起動してもこの記録は残ります。原因が分かっていて早く抜けたいときは、daemon を止めて `gateway-holds clear --hold identify_without_ready` を実行します (下記)。
+- Discord が close 4004 (credential 拒否) を返すとセッションは止まり、プロセスの credential も拒否扱いになります。拒否はデータベースに記録され、常駐セッションは再起動しても、token ファイルを替えても接続しません (`state:"held"`、`state_reason:"credential_rejected_on_record"`)。運用者が `gateway-holds clear --hold credential_rejected` で記録を消すまで、どのモードでも、どの token でも IDENTIFY は送られません (下記)。`on_demand` の `get_read_state(refresh=true)` も接続せず、`refresh_skipped.reason:"credential_rejected_on_record"` を付けて保存済みの観測から答えます。
+  - `on_demand` の 1 回限りのセッションも同じように記録します (上記)。REST の 401 も、どのモードでもすぐに同じ記録を残します (「credential が拒否されたとき」)。
+  - 記録には token そのものではなく、前後の空白を除いた token の SHA-256 の先頭 8 バイトの指紋が付きます。指紋は情報用です。`ping` と `get_capabilities` の `gateway_session.credential_rejected_on_record` が記録の有無を、`hold_matches_current_token` が今の token ファイルの token が拒否されたものか (`true` / `false`、記録がないか指紋がなければ `null`) を示します。
+  - 拒否はシークレットファイルの token の指紋で記録されます。READY が token を差し替えた後に差し替え後の token が拒否された場合も同じです。そのため、Discord が一度も拒否していないファイルの token が `hold_matches_current_token:true` になることがあります。
 - READY を解釈できなかった場合もセッションは止まります (`stopped_fatal`、`state_reason:"ready_unparsable"`)。前のセッションの値を live として返すことはありません。
-- Discord がアカウントに操作を求めている間 (`required_action_present` が true)、`start_account_sync` (dry run 以外) は `gateway_required_action` で失敗します。この状態もデータベースに記録され、再起動後もどのモードでも続きます (`gateway_session.required_action_on_record`、`background_paused_by_required_action`)。`persistent` では次の READY が操作なしと言えば解除されますが、`disabled` や `on_demand` では記録を手で消すまで解除されません (下記)。
+- Discord がアカウントに操作を求めると (READY か `USER_REQUIRED_ACTION_UPDATE`)、常駐セッションは close 1000 で切断して止まり (`stopped_fatal`、`state_reason:"required_action"`)、このプロセスでは再接続しません。操作要求はデータベースに記録され、運用者がブラウザで操作を済ませて `gateway-holds clear --hold required_action` で消すまで、どのモードでも、どの token でも IDENTIFY は送られません。再起動しても常駐セッションは `state:"held"`、`state_reason:"required_action_on_record"` のまま接続しません。READY が操作なしと言っても記録は消えません。
+  - 記録がある間、`start_account_sync` (dry run 以外) は `gateway_required_action` で失敗します (`gateway_session.required_action_on_record`、`background_paused_by_required_action`)。`on_demand` の `get_read_state(refresh=true)` は接続せず、`refresh_skipped.reason:"required_action_on_record"` を付けて答えます。
 - 1 つのデータベースで Gateway セッションを動かせるのは 1 プロセスだけです。データベースの横の `<データベース>.gateway-session.lock` がそのロックで、2 つ目の daemon は `state:"held"` (`session_lock_held`) のまま接続しません。このファイルは空で、消す必要はありません。
 
-記録を手で消すときは、daemon を止めてから次を実行します。
+記録の確認と解除は daemon のバイナリの `gateway-holds` サブコマンドで行います (イメージに `sqlite3` は要りません)。
+- `list` は 3 つの記録を表示します。`clear --hold <名前>` は指定した記録だけを消します。名前は `required_action`、`credential_rejected`、`identify_without_ready` のどれかです。
+- `identify_without_ready` を消すと、直近 24 時間 (セッションが数える窓) のうち、最後に READY が届いた IDENTIFY より後の、READY が届かなかった IDENTIFY の記録を消します。それより古い記録は何も止めないので残します。消した IDENTIFY は 24 時間の上限と間隔にも数えなくなるので、READY が届かなかった原因が分かっているときだけ使ってください。
+- credential を読まず、Discord にも接続しません。token も指紋も表示しません。Docker の entrypoint はいつもどおりシークレットをコンテナ内の tmpfs に写しますが、コマンドはそれを読みません。
+- データベースがないとき、スキーマが現在の版 (v8) でないときは何もせずに失敗します。移行もバックアップもしません。
+- **サービスを止めてから実行してください。** `persistent` の daemon が動いている間は (セッションが止まった後もプロセスが終わるまで)、セッションのロックが取れないので拒否します。`disabled` と `on_demand` の daemon はロックを取らないので検出できません。また、動いている daemon は起動時に読んだ記録を使い続けます。消した後はサービスを起動し直してください。
+
+Docker Compose (サービス名 `discord-reader`):
 
 ```sh
-sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='credential_rejected'"
-sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='required_action'"
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml stop discord-reader
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml run --rm --no-deps discord-reader /usr/local/bin/discord-reader-daemon gateway-holds list
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml run --rm --no-deps discord-reader /usr/local/bin/discord-reader-daemon gateway-holds clear --hold credential_rejected
+docker compose -f docker-compose.yaml -f compose.cloudflare.yaml up -d discord-reader
+```
+
+`run` はサービスの環境 (`DATABASE_URL=/data/discord.sqlite3`) とボリュームを使い、entrypoint が uid 10001 に落としてから実行します。
+
+systemd (データベースの持ち主 `discord-reader` として実行します。root で実行すると root 所有の WAL やロックファイルが残り、daemon が開けなくなります):
+
+```sh
+sudo systemctl stop discord-reader-daemon
+sudo -u discord-reader /usr/local/bin/discord-reader-daemon --database /var/lib/discord-reader/discord.sqlite3 gateway-holds list
+sudo -u discord-reader /usr/local/bin/discord-reader-daemon --database /var/lib/discord-reader/discord.sqlite3 gateway-holds clear --hold required_action
+sudo systemctl start discord-reader-daemon
 ```
 
 移行のバックアップが途中で失敗した場合、`<データベース>.backup-v3-*.sqlite3.partial` はその場で消え、プロセスが落ちて残ったものも 15 分以上経っていれば次の起動で消えます。
+バックアップの後で移行が失敗すると (例えばバックアップでディスクが埋まった直後)、`restart: unless-stopped` や `Restart=on-failure` の再起動のたびに完全なバックアップが 1 つずつ増えます。起動の失敗が続くときはサービスを止め、原因を直してから、余分な `<データベース>.backup-v3-*.sqlite3` を消してください (中身は同じなので、切り戻し用に 1 つ残せば足ります)。
 
 #### 段階導入と停止基準
 
@@ -367,16 +400,17 @@ sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='required_ac
    - `events.MESSAGE_CREATE` と `events.PASSIVE_UPDATE_V2` が増えている。
    - 定期実行の `start_account_sync` に `inventory_refresh_skipped.reason = "gateway_session_inventory"` が出る。
    - `list_dms` が `source:"gateway_session"` で答える。
-3. **停止基準:** 次のどれかが出たら `disabled` にして作り直し、新しい判断なしに (この token でも次の token でも) 再試行しないでください。
+3. **停止基準:** 次のどれかが出たら `disabled` にして作り直し、新しい判断なしに (この token でも次の token でも) 再試行しないでください。4004 と操作要求の記録は token を替えても残り、どのモードでも、どの token でも IDENTIFY を止めます (`on_demand` の 1 回限りのセッションも止めます)。再試行を決めたら、サービスを止めて `gateway-holds clear --hold credential_rejected` (操作要求ならブラウザで操作を済ませてから `--hold required_action`) で消してから起動します。
    - `gateway_session.last_close.code` が 4004。
-   - `gateway_session.state` が `"stopped_fatal"` で、`state_reason` が `"credential_rejected"` か `"ready_unparsable"`。
+   - `gateway_session.state` が `"stopped_fatal"` で、`state_reason` が `"credential_rejected"`、`"ready_unparsable"`、`"required_action"` のどれか。
    - `gateway_session.state` が `"held"`。
    - `credential.status` が `"rejected"`。
-   - `gateway_session.required_action_present` が true。
+   - `gateway_session.credential_rejected_on_record` が true。
+   - `gateway_session.required_action_present` か `gateway_session.required_action_on_record` が true。
 
    `identifies_last_24h` が 3 以上になったら、止めて原因を調べてください。
-4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。
-5. **切り戻し:** `disabled` にして作り直すだけです。ストアの修復は要りません。ただし記録が残っている場合は別です。操作要求の記録はどのモードでも定期実行を止めたままにし、credential 拒否の記録はその token での `persistent` の IDENTIFY を止めたままにします。解除は上の SQL で行います。
+4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。`gateway_session.credential_rejected_on_record` か `required_action_on_record` が true なら、再起動しても接続しません (`held`)。
+5. **切り戻し:** `disabled` にして作り直すだけです。ストアの修復は要りません。ただし記録が残っている場合は別です。操作要求の記録はどのモードでも定期実行を止めたままにし、どちらの記録もどのモードでも、どの token でも IDENTIFY を止めたままにします。解除は上の `gateway-holds clear` で行います。
 
 ### 通信量の制限 (traffic policy)
 
@@ -425,7 +459,7 @@ docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`
 状態取得の既定は集計のみです。詳細は `include_details=true` または `channel_id` を指定し、
 返された `next_cursor` を同じ対象範囲へ渡します。最大100対象/ページで、未取得をゼロ扱いしません。
 `get_read_state` は既定で固定snapshotを使い、続きは `refresh=false` で取得します。
-`DISCORD_GATEWAY_OBSERVATION=disabled` のときは `refresh=true` でも Gateway に接続せず、保存済みの観測に `refresh_skipped` を付けて返します。`persistent` のときは常駐セッションの値を返します。
+`DISCORD_GATEWAY_OBSERVATION=disabled` のとき、および credential 拒否か操作要求の記録があるときは、`refresh=true` でも Gateway に接続せず、保存済みの観測に `refresh_skipped` を付けて返します。`persistent` のときは常駐セッションの値を返します。
 `pagination_mode="live"` を指定すると従来のLIVEページングを使えます。
 同期は対象・除外・通信／本文／時間予算を指定でき、`dry_run=true` は無通信のpreviewです。
 `patch_inbox_state` はrevision付き部分更新、`notification_outbox` は永続dedup・claim・配送結果の記録を提供します。
@@ -447,7 +481,7 @@ docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`
 | --- | --- | --- |
 | `get_me` | — | 自分の ID / ユーザー名 (`{"me":{...}}`)。Discord への要求はプロセスごとに 1 回 |
 | `get_capabilities` | — | 認証方式ごとの対応可否・制約の一覧 (`gateway_observation` を含む) |
-| `get_read_state` | `guild_id?`, `channel_id?`, `refresh=true`, `limit=50`, `cursor?` | Discord由来の件数・既読位置・バージョン (最大100対象/ページ)。Gateway 観測停止中の `refresh=true` は保存済みの観測に `refresh_skipped` を付けて返す |
+| `get_read_state` | `guild_id?`, `channel_id?`, `refresh=true`, `limit=50`, `cursor?` | Discord由来の件数・既読位置・バージョン (最大100対象/ページ)。Gateway 観測停止中と、credential 拒否・操作要求の記録がある間の `refresh=true` は保存済みの観測に `refresh_skipped` を付けて返す |
 | `get_account_coverage` | `guild_id?`, `channel_id?`, `include_details=false`, `limit=50`, `cursor?` | 台帳の集計。詳細は対象指定・ページング |
 | `start_account_sync` | `max_targets=10` (上限 25), `page_size=50` (1..=100、送信は最大50), `refresh_inventory=true`, `max_discovery_http_requests=100` (上限 100) | 未確認優先の公平な永続同期ラウンド。在庫の再取得は `DISCORD_INVENTORY_REFRESH_INTERVAL` ごとに最大 1 サイクル、スレッド巡回は `DISCORD_THREAD_DISCOVERY=on` のときだけ |
 | `cancel_sync` | `job_id` | ローカル同期取消 |
@@ -778,7 +812,7 @@ ChatGPT の場合は上記「ChatGPT (Secure MCP Tunnel) セットアップ」�
 SQLite (`DATABASE_URL`, Docker では `/data/discord.sqlite3`) にキャッシュします。
 
 既存DBは起動時にバックアップを取得してトランザクション内で現在のスキーマ (v8) へ移行します。
-v8 は常駐 Gateway セッション用の 3 テーブルを追加するだけですが、v7 から上げるときも DB 全体のバックアップ
+v8 は常駐 Gateway セッション用の 5 テーブルを追加するだけですが、v7 から上げるときも DB 全体のバックアップ
 (`VACUUM INTO`) を DB と同じ場所に書きます。本番 DB は約 30 GB なので、同じファイルシステムに約 30 GB の空きと、
 その書き込み時間 (その間 daemon は応答しません) が必要です。デプロイ前に `df` で確認してください。
 古いバイナリは v8 の DB を開けないので、切り戻すにはこのバックアップを戻します。
@@ -908,7 +942,7 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 | メッセージ | レベル | 主なフィールド |
 |---|---|---|
 | `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` / `thread_discovery` |
-| `account inventory refresh skipped` | `INFO` | `job_id` / `last_refreshed_at` / `reason` (`refreshed_within_interval` か `listing_retry_pending`) / `listing_retry_at` (一覧の取り直しを待つときだけ)。在庫が新しいため探索を省いた (レポートの `inventory_refresh_skipped`) |
+| `account inventory refresh skipped` | `INFO` | `job_id` / `last_refreshed_at` / `reason` (`refreshed_within_interval`、`listing_retry_pending`、`persistent` で常駐セッションが在庫を保っているときは `gateway_session_inventory`) / `listing_retry_at` (一覧の取り直しを待つときだけ)。在庫が新しいため探索を省いた (レポートの `inventory_refresh_skipped`) |
 | `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` (1 操作も実行できなかったときだけ 1) / `cycle_complete` |
 | `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |
 | `account sync round finished` | `INFO` | `status` / `candidates` / `attempted` / `succeeded` / `failed` / `withheld` / `remaining_due` / `messages_saved` |
@@ -935,6 +969,8 @@ Discord の `code`、200 文字までの `message` だけを出します。本�
 | `gateway refused the websocket upgrade` | `WARN` | `http_status` |
 | `gateway READY received` | `WARN` | `auth_token_present` / `auth_token_rejected` (`auth_token` が使える token でない) / `required_action_present` (真偽値のみ) |
 | `Discord issued a replacement token at Gateway READY ...` | `WARN` | — (新しい token に切り替えたとき 1 回) |
+| `Discord requires an action of the account; stopping the gateway session` | `WARN` | — (常駐セッションが操作要求で止まるとき) |
+| `gateway hold recorded` / `gateway hold is still being recorded; ...` / `gateway hold could not be recorded; ...` | `INFO` / `WARN` / `ERROR` | `hold` (`credential_rejected` か `required_action`)。Gateway セッション、`on_demand` の 1 回限りのセッション、REST の 401 のどれでも出ます |
 
 ### タイムアウトとキャンセル
 

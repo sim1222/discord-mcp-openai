@@ -43,10 +43,12 @@ impl DiscordReaderTools {
     /// mode (revision 12 reports `on_demand` where it reported `enabled`):
     /// when `"disabled"`, `get_read_state` never opens a Gateway session and
     /// answers refresh requests from retained observations with
-    /// `refresh_skipped`. When `"persistent"`, one background session keeps
-    /// the local cache current and `gateway_session` reports its state;
-    /// `gateway_session.required_action_present: true` pauses
-    /// `start_account_sync`.
+    /// `refresh_skipped`, as `"on_demand"` does while a credential rejection
+    /// or a required action is on record. When `"persistent"`, one background session keeps
+    /// the local cache current and `gateway_session` reports its state.
+    /// A required action (`gateway_session.required_action_present` or
+    /// `required_action_on_record`) stops the session and pauses
+    /// `start_account_sync` until the operator clears the record.
     /// `traffic_policy` is the operator's limit on traffic the daemon starts
     /// by itself: `thread_discovery` ("off" or "on", DISCORD_THREAD_DISCOVERY)
     /// and `inventory_refresh_interval_seconds`
