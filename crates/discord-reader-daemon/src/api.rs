@@ -68,6 +68,8 @@ pub struct DaemonApi {
     ledger: Arc<crate::StoreSessionLedger>,
     /// The ledger's view of the holds.
     holds: Arc<crate::HoldsOnRecord>,
+    /// Page reads Discord answered moments ago.
+    fresh: crate::fresh_answers::FreshAnswers,
 }
 
 impl std::fmt::Debug for DaemonApi {
@@ -369,7 +371,24 @@ impl DaemonApi {
             live_account: None,
             holds: ledger.holds_on_record(),
             ledger,
+            fresh: crate::fresh_answers::FreshAnswers::new(
+                crate::fresh_answers::FreshAnswers::WINDOW,
+                crate::fresh_answers::FreshAnswers::CAPACITY,
+            ),
         }
+    }
+
+    /// Discord's answer to an identical `read` of `channel_id` given within
+    /// the freshness window, marked as given again from memory. A channel the
+    /// caller may no longer read is not answered from memory.
+    async fn fresh_answer(&self, channel_id: &str, read: &str) -> Option<Value> {
+        let (mut answer, age) = self.fresh.get(read)?;
+        self.ensure_target_execution(channel_id).await.ok()?;
+        answer["source"] = json!("cache");
+        answer["stale"] = json!(false);
+        answer["cache_reason"] = json!("answered_within_window");
+        answer["answered_ms_ago"] = json!(u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+        Some(answer)
     }
 
     /// Answer from the persistent session's account state where it can.
@@ -404,10 +423,38 @@ impl DaemonApi {
             Some(live) => live.status_report(Utc::now()),
             None => json!({"mode": self.gateway_observation.name(), "state": null}),
         };
-        report["required_action_on_record"] = json!(self.holds.required_action());
-        report["credential_rejected_on_record"] = json!(self.holds.credential_rejected());
-        report["hold_matches_current_token"] = json!(self.holds.rejection_matches_current_token());
         report["background_paused_by_required_action"] = json!(self.required_action_pauses());
+        let (required_action, rejected) = (
+            self.holds.required_action(),
+            self.holds.credential_rejected(),
+        );
+        let mut blocks = Vec::new();
+        if required_action || rejected {
+            blocks.push("gateway_identify");
+        }
+        if required_action {
+            blocks.push("background_rounds");
+        }
+        report["holds"] = json!({
+            "required_action_on_record": required_action,
+            "credential_rejected_on_record": rejected,
+            "hold_matches_current_token": self.holds.rejection_matches_current_token(),
+            "blocks": blocks,
+            "about": HOLDS_ABOUT,
+        });
+        report
+    }
+
+    /// The `traffic_policy.request_budget` object of `get_capabilities`.
+    fn request_budget_report(&self) -> Value {
+        let Some(budget) = self.client.request_budget() else {
+            return json!({"enabled": false});
+        };
+        let mut report = json!(budget.config());
+        report["enabled"] = json!(true);
+        report["available_now"] = json!(budget.availability());
+        report["over_budget"] =
+            json!("cached_answer_marked_stale_or_retryable_bridge_rate_limited");
         report
     }
 
@@ -460,6 +507,14 @@ impl DaemonApi {
         self.channels = Self::channel_directory(&self.client, &self.store, &policy);
         self.traffic = policy;
         self
+    }
+
+    /// The mentions inbox poll account rounds run, when the traffic policy
+    /// turns it on and the account is a user's: bots have no inbox.
+    fn mentions_inbox_policy(&self) -> Option<crate::mentions_inbox::MentionsInboxPolicy> {
+        (self.traffic.mentions_inbox == crate::traffic_policy::MentionsInbox::On
+            && self.client.token_kind() == discord_api::TokenKind::User)
+            .then(crate::mentions_inbox::MentionsInboxPolicy::default)
     }
 
     /// Channel metadata remembers Discord's refusals for one inventory interval.
@@ -941,8 +996,15 @@ impl DaemonApi {
         budget: std::time::Duration,
     ) -> Result<Value, RpcError> {
         use crate::recent_mentions::Error;
+        let inbox = self.mentions_inbox_policy();
         let result = cache_task::run(&self.store, budget, move |store| {
-            Ok(crate::recent_mentions::page(store, &user, params))
+            let coverage = crate::mentions_inbox::coverage(store, &user, inbox.as_ref())?;
+            Ok(crate::recent_mentions::page(
+                store,
+                &user,
+                params,
+                Some(coverage),
+            ))
         })
         .await
         .map_err(Error::Cache)
@@ -1016,14 +1078,15 @@ impl DaemonApi {
         if let Some(cursor) = params.next_cursor.clone() {
             let params = params.clone();
             let budget = cache_task::INTERACTIVE_BUDGET.min(remaining());
+            let inbox = self.mentions_inbox_policy();
             return cache_task::run(&self.store, budget, move |store| {
-                Ok(crate::inbox_scan::resume(
-                    store,
-                    &me_id,
-                    &params,
-                    replies_only,
-                    &cursor,
-                ))
+                let mut page =
+                    crate::inbox_scan::resume(store, &me_id, &params, replies_only, &cursor);
+                if let (Ok(page), false) = (&mut page, replies_only) {
+                    page["mentions_inbox"] =
+                        crate::mentions_inbox::coverage(store, &me_id, inbox.as_ref())?;
+                }
+                Ok(page)
             })
             .await
             .map_err(store_error)?
@@ -1057,8 +1120,17 @@ impl DaemonApi {
             session_read_states,
         };
         let scan = budget.scan;
+        let inbox = self.mentions_inbox_policy();
         cache_task::run(&self.store, remaining(), move |store| {
-            Ok(crate::inbox_scan::list(store, &request, &scan))
+            let mut page = crate::inbox_scan::list(store, &request, &scan);
+            if let (Ok(page), false) = (&mut page, replies_only) {
+                page["mentions_inbox"] = crate::mentions_inbox::coverage(
+                    store,
+                    &request.account_user_id,
+                    inbox.as_ref(),
+                )?;
+            }
+            Ok(page)
         })
         .await
         .map_err(store_error)?
@@ -1423,6 +1495,10 @@ impl ReaderApi for DaemonApi {
     async fn recent_messages(&self, params: ChannelParams) -> Result<Value, RpcError> {
         let channel = &params.channel_id;
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
+        let read = format!("recent_messages {channel} {limit}");
+        if let Some(answer) = self.fresh_answer(channel, &read).await {
+            return Ok(answer);
+        }
         let live = self.fetch_page(channel, limit, None, None);
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
@@ -1443,15 +1519,19 @@ impl ReaderApi for DaemonApi {
         cache_write.log("recent_messages");
         self.resolve_reply_previews("recent_messages", &mut views)
             .await;
-        Ok(
-            json!({"channel_id": channel, "messages": views, "effective_limit": limit,
-            "source": "discord", "cache_write": cache_write.to_json()}),
-        )
+        let answer = json!({"channel_id": channel, "messages": views, "effective_limit": limit,
+            "source": "discord", "cache_write": cache_write.to_json()});
+        self.fresh.keep(read, &answer);
+        Ok(answer)
     }
 
     async fn messages_before(&self, params: BeforeParams) -> Result<Value, RpcError> {
         let (channel, before) = (&params.channel_id, params.before_message_id.as_str());
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
+        let read = format!("messages_before {channel} {before} {limit}");
+        if let Some(answer) = self.fresh_answer(channel, &read).await {
+            return Ok(answer);
+        }
         let live = self.fetch_page(channel, limit, Some(before), None);
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
@@ -1467,10 +1547,10 @@ impl ReaderApi for DaemonApi {
         cache_write.log("messages_before");
         self.resolve_reply_previews("messages_before", &mut views)
             .await;
-        Ok(
-            json!({"channel_id": channel, "messages": views, "effective_limit": limit,
-            "source": "discord", "cache_write": cache_write.to_json()}),
-        )
+        let answer = json!({"channel_id": channel, "messages": views, "effective_limit": limit,
+            "source": "discord", "cache_write": cache_write.to_json()});
+        self.fresh.keep(read, &answer);
+        Ok(answer)
     }
 
     async fn get_message(&self, params: MessageParams) -> Result<Value, RpcError> {
@@ -1777,6 +1857,10 @@ impl ReaderApi for DaemonApi {
     async fn messages_after(&self, params: AfterParams) -> Result<Value, RpcError> {
         let limit = params.limit.clamp(1, u32::from(MAX_MESSAGES_PER_PAGE));
         let (channel, after) = (&params.channel_id, params.after_message_id.as_str());
+        let read = format!("messages_after {channel} {after} {limit}");
+        if let Some(answer) = self.fresh_answer(channel, &read).await {
+            return Ok(answer);
+        }
         let live = self.fetch_page(channel, limit, None, Some(after));
         let page = match live_read(LIVE_READ_DEADLINE, live).await? {
             LiveRead::Fresh(page) => page,
@@ -1814,13 +1898,13 @@ impl ReaderApi for DaemonApi {
         };
         self.resolve_reply_previews("messages_after", &mut views)
             .await;
-        Ok(
-            json!({"channel_id": params.channel_id, "messages": views, "effective_limit": limit,
+        let answer = json!({"channel_id": params.channel_id, "messages": views, "effective_limit": limit,
             "next_after_message_id": next_after_message_id, "has_more": has_more,
             "covered_from": covered_from, "covered_to": covered_to,
             "coverage": coverage, "source": "discord",
-            "cache_write": cache_write.to_json()}),
-        )
+            "cache_write": cache_write.to_json()});
+        self.fresh.keep(read, &answer);
+        Ok(answer)
     }
 
     async fn get_me(&self) -> Result<Value, RpcError> {
@@ -2199,6 +2283,10 @@ impl ReaderApi for DaemonApi {
             options.session_inventory = live.inventory_skip(&user, Utc::now());
             options.known_gone = live.known_gone(Utc::now());
         }
+        // A scoped job reads only what the caller named.
+        let whole_account =
+            options.scope.guild_ids.is_none() && options.scope.channel_ids.is_none();
+        options.mentions_inbox = self.mentions_inbox_policy().filter(|_| whole_account);
         let job = self.account_jobs.start(&id);
         let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
         let (client, channels) = (Arc::clone(&self.client), Arc::clone(&self.channels));
@@ -2245,16 +2333,18 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn get_capabilities(&self) -> Result<Value, RpcError> {
-        // A rejected credential is reported rather than failed, so the caller
-        // learns what to do; any other identity failure stays an error, with
-        // the credential status beside it.
+        // A rejected credential or a spent request budget is reported rather
+        // than failed, so the caller learns what to do; any other identity
+        // failure stays an error, with the credential status beside it.
         let (user, identity_error) = match self.me_user_id().await {
             Ok(user) => (Some(user), None),
             Err(error)
-                if error
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data["error"]["code"] == "credential_rejected") =>
+                if error.data.as_ref().is_some_and(|data| {
+                    matches!(
+                        data["error"]["code"].as_str(),
+                        Some("credential_rejected" | "bridge_rate_limited")
+                    )
+                }) =>
             {
                 (None, error.data.map(|data| data["error"].clone()))
             }
@@ -2276,15 +2366,39 @@ impl ReaderApi for DaemonApi {
                 store.schema_version().map_err(store_error)
             })
             .await?;
+        let inbox_polled = self.mentions_inbox_policy().is_some();
         let refresh_interval_seconds = self.traffic.inventory_refresh_interval.as_secs();
         let sync_defaults = crate::account_sync::AccountSyncOptions::default();
         let persistent = self.persistent();
-        let read_state_source = if persistent {
+        let disabled = self.gateway_observation.mode() == GatewayMode::Disabled;
+        // Without a session to read from, the retained observation is never refreshed.
+        let read_state_stuck = if disabled {
+            Some("gateway_observation_disabled")
+        } else if self.holds.required_action() || self.holds.credential_rejected() {
+            Some("gateway_hold_on_record")
+        } else {
+            None
+        };
+        let read_state_source = if read_state_stuck.is_some() {
+            "retained_gateway_observation"
+        } else if persistent {
             "discord_gateway_session"
         } else {
             "discord_gateway_ready"
         };
-        let events = if persistent {
+        let read_state_supported = match (user_auth, read_state_stuck) {
+            (false, _) => json!(false),
+            (true, Some(_)) => json!("partial"),
+            (true, None) => json!(true),
+        };
+        let read_state_reason = if user_auth {
+            read_state_stuck
+        } else {
+            Some("user_authentication_required")
+        };
+        let events = if disabled {
+            json!({"supported":false,"mode":"none","continuous_subscription":false,"continuous_session":false,"reason":"gateway_observation_disabled"})
+        } else if persistent {
             json!({"supported":"partial","mode":"persistent_session","continuous_subscription":false,"continuous_session":true,"reason":"guild_subscriptions_not_sent"})
         } else {
             json!({"supported":"partial","mode":"on_demand_ready_snapshot","continuous_subscription":false,"continuous_session":false,"reason":"continuous_event_subscription_not_implemented"})
@@ -2308,7 +2422,7 @@ impl ReaderApi for DaemonApi {
             "list_threads lists archived threads only; active threads are not listed",
             "a live message page holds at most 50 messages",
             "get_member only returns the current user's membership",
-            "no background crawling; data is fetched on demand and cached in SQLite",
+            "no automatic background crawling; data is fetched on demand and cached in SQLite, and start_account_sync and start_sync run bounded rounds only when called",
             "inventory (guilds, channels, DMs) is read from Discord at most once per traffic_policy.inventory_refresh_interval_seconds by start_account_sync and list_dms; list_guilds and list_channels always read live",
         ];
         if persistent {
@@ -2319,12 +2433,12 @@ impl ReaderApi for DaemonApi {
             "client_profile": profile.name(),
             "gateway_observation": self.gateway_observation.name(),
             "gateway_session": self.gateway_session_report(),
-            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds},
+            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "mentions_inbox": self.traffic.mentions_inbox.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds, "request_budget": self.request_budget_report()},
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
             "credential":self.client.credential_status(),
-            "read_state":{"supported":user_auth,"source":read_state_source,"discord_mention_count_supported":user_auth,"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":if user_auth{Value::Null}else{json!("user_authentication_required")}},
+            "read_state":{"supported":read_state_supported,"source":read_state_source,"discord_mention_count_supported":user_auth && read_state_stuck.is_none(),"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":read_state_reason},
             "events":events,
             "client_afk":client_afk,
             "message_change_detection":{"continuous_coverage":false,"observed_before_deletion_guaranteed":false,"edits":"explicit_refetch_only","deletions":"explicit_evidence_only","reason":"changes_between_observations_and_pre_observation_deletion_not_guaranteed"},
@@ -2332,7 +2446,7 @@ impl ReaderApi for DaemonApi {
                 "ping": {"supported": true},
                 "get_me": {"supported": true, "discord_requests": "once_per_process"},
                 "get_capabilities": {"supported": true},
-                "get_read_state":{"supported":user_auth,"source":read_state_source,"missing_counts":null,"gateway_observation":self.gateway_observation.name()},
+                "get_read_state":{"supported":read_state_supported,"source":read_state_source,"missing_counts":null,"gateway_observation":self.gateway_observation.name(),"reason":read_state_reason},
                 "get_account_coverage":{"supported":true,"complete":false,"default":"summary","details_page_limit_max":100},
                 "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false,
                     "defaults":{"max_targets":sync_defaults.max_targets,"max_discovery_http_requests":sync_defaults.max_discovery_http_requests,"max_duration_seconds":sync_defaults.max_duration_seconds,"refresh_inventory":true},
@@ -2357,8 +2471,8 @@ impl ReaderApi for DaemonApi {
                 "message_context": {"supported": true},
                 "search_messages": {"supported": true, "notes": "local FTS over cached messages"},
                 "search_server_side": {"supported": "partial", "page_size":MESSAGE_SEARCH_PAGE, "notes": "one channel per search: a server channel through the guild search restricted to it, a DM or group DM through the channel search; free text only (search operators are refused); index_not_ready while Discord indexes"},
-                "list_mentions": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
-                "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false},
+                "list_mentions": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations","mentions_inbox_polled":inbox_polled},
+                "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false,"mentions_inbox_polled":inbox_polled},
                 "list_replies": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
                 "read_thread": {"supported": true},
                 "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search in the web client's archived-thread form: archived threads only; parent metadata from the cache, fetched once per process when unknown; active, joined and guild-wide scopes unsupported"},
@@ -2373,7 +2487,7 @@ impl ReaderApi for DaemonApi {
                 "get_message_events": {"supported": true, "on_demand_only": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":12,
+            "tool_contract_revision":13,
             "limitations": limitations
         }))
     }
@@ -2898,6 +3012,9 @@ impl ReaderApi for DaemonApi {
     }
 }
 
+/// What `gateway_session.holds` means, reported beside it.
+pub(crate) const HOLDS_ABOUT: &str = "Holds are records only an operator clears (discord-reader-daemon gateway-holds clear). While one is on record no Gateway IDENTIFY is sent, with any token; a required action also pauses background rounds. A hold does not say whether the current token works over REST: see credential.";
+
 /// Numeric ordering key for a Discord snowflake (falling back to 0).
 fn snowflake_key(id: &str) -> u64 {
     id.parse::<u64>().unwrap_or(0)
@@ -2915,6 +3032,8 @@ mod gateway_switch_tests;
 mod inbox_deadline_tests;
 #[cfg(test)]
 mod persistent_session_tests;
+#[cfg(test)]
+mod request_budget_tests;
 #[cfg(test)]
 mod request_shape_tests;
 
@@ -3178,14 +3297,20 @@ pub(crate) mod tests {
     }
 
     async fn finished_account_sync(api: &DaemonApi) -> Value {
-        let started = api
-            .start_account_sync(AccountSyncParams {
+        settled_account_sync(
+            api,
+            AccountSyncParams {
                 max_duration_seconds: Some(600),
                 refresh_inventory: true,
                 ..Default::default()
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+    }
+
+    /// Start a job with `params` and return its progress once it settles.
+    async fn settled_account_sync(api: &DaemonApi, params: AccountSyncParams) -> Value {
+        let started = api.start_account_sync(params).await.unwrap();
         let id = started["job_id"].as_str().unwrap().to_owned();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -3197,7 +3322,7 @@ pub(crate) mod tests {
                 // terminal status is visible (§12).
                 if matches!(
                     progress["progress"]["status"].as_str(),
-                    Some("finished" | "partial" | "failed")
+                    Some("finished" | "partial" | "failed" | "paused")
                 ) && api.account_sync_lock.try_lock().is_ok()
                 {
                     break progress;
@@ -3258,6 +3383,158 @@ pub(crate) mod tests {
             "{scheduled:?}"
         );
         assert!(scheduled.len() <= 10, "{scheduled:?}");
+    }
+
+    #[tokio::test]
+    async fn a_round_reads_the_mentions_inbox_first_and_the_mention_tools_report_it() {
+        let scheduled = scheduled_discord();
+        let mock = spawn_routed_mock(Arc::new(move |line: String| {
+            if line.contains("/users/@me/mentions") {
+                return Box::pin(async {
+                    (
+                        200,
+                        r#"[{"id":"5000","channel_id":"100","guild_id":"10","author":{"id":"8","username":"bob"},"content":"<@7> hi","timestamp":"2026-12-13T00:00:00.000000+00:00","mentions":[{"id":"7","username":"alice"}]}]"#
+                            .to_string(),
+                    )
+                });
+            }
+            scheduled(line)
+        }))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        let api = api.with_traffic_policy(crate::TrafficPolicy {
+            mentions_inbox: crate::MentionsInbox::On,
+            ..crate::TrafficPolicy::default()
+        });
+        api.get_capabilities().await.unwrap();
+        let first = finished_account_sync(&api).await;
+        assert_eq!(
+            first["progress"]["mentions_inbox"]["status"], "done",
+            "{first}"
+        );
+        assert_eq!(first["progress"]["mentions_inbox"]["stored"], 1, "{first}");
+        let requests: Vec<String> = std::mem::take(&mut *mock.requests.lock().unwrap());
+        let mentions: Vec<&String> = requests
+            .iter()
+            .filter(|line| line.contains("/users/@me/mentions"))
+            .collect();
+        assert_eq!(mentions.len(), 1, "{requests:?}");
+        assert!(
+            mentions[0].contains(
+                "/users/@me/mentions?limit=25&roles=true&everyone=true&feature=notifications-inbox "
+            ),
+            "{mentions:?}"
+        );
+        let first_page = requests
+            .iter()
+            .position(|line| line.contains("/messages"))
+            .unwrap();
+        let inbox = requests
+            .iter()
+            .position(|line| line.contains("/users/@me/mentions"))
+            .unwrap();
+        assert!(inbox < first_page, "{requests:?}");
+        assert!(store.get_message("5000").unwrap().is_some());
+
+        let recent = api
+            .list_recent_mentions(serde_json::from_value(json!({"since_message_id":"1"})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(recent["mentions"][0]["id"], "5000", "{recent}");
+        assert_eq!(recent["mentions_inbox"]["newest_mention_id"], "5000");
+        assert_eq!(recent["mentions_inbox"]["enabled"], true);
+        let listed = api.list_mentions(InboxFilter::default()).await.unwrap();
+        assert_eq!(listed["mentions_inbox"]["newest_mention_id"], "5000");
+
+        let second = finished_account_sync(&api).await;
+        assert_eq!(
+            second["progress"]["mentions_inbox"]["status"], "skipped",
+            "{second}"
+        );
+        assert!(!mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/users/@me/mentions")));
+    }
+
+    /// [`scheduled_discord`] with a mentions inbox that answers an empty
+    /// page after `delay`.
+    fn scheduled_discord_with_inbox(delay: std::time::Duration) -> Route {
+        let scheduled = scheduled_discord();
+        Arc::new(move |line: String| {
+            if line.contains("/users/@me/mentions") {
+                return Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    (200, "[]".to_string())
+                });
+            }
+            scheduled(line)
+        })
+    }
+
+    fn inbox_on(api: DaemonApi) -> DaemonApi {
+        api.with_traffic_policy(crate::TrafficPolicy {
+            mentions_inbox: crate::MentionsInbox::On,
+            ..crate::TrafficPolicy::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_scoped_round_leaves_the_mentions_inbox_alone() {
+        let mock = spawn_routed_mock(scheduled_discord_with_inbox(Duration::ZERO)).await;
+        let (api, _) = api_for(&mock.base);
+        let api = inbox_on(api);
+        api.get_capabilities().await.unwrap();
+        let scoped = settled_account_sync(
+            &api,
+            AccountSyncParams {
+                max_duration_seconds: Some(600),
+                guild_ids: Some(vec!["10".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            scoped["progress"]["mentions_inbox"],
+            Value::Null,
+            "{scoped}"
+        );
+        assert!(!mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/users/@me/mentions")));
+    }
+
+    #[tokio::test]
+    async fn the_mentions_inbox_poll_stops_at_the_jobs_deadline() {
+        let mock = spawn_routed_mock(scheduled_discord_with_inbox(Duration::from_secs(5))).await;
+        let (api, _) = api_for(&mock.base);
+        let api = inbox_on(api);
+        api.get_capabilities().await.unwrap();
+        let started = std::time::Instant::now();
+        let job = settled_account_sync(
+            &api,
+            AccountSyncParams {
+                max_duration_seconds: Some(1),
+                refresh_inventory: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        // The inbox answers after 5 s; the job pauses at its 1 s deadline,
+        // as it does wherever the deadline finds it.
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(job["progress"]["status"], "paused", "{job}");
+        assert!(mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/users/@me/mentions")));
     }
 
     #[tokio::test]
@@ -4902,7 +5179,7 @@ pub(crate) mod tests {
         let value = api.get_capabilities().await.unwrap();
         assert_eq!(
             value["traffic_policy"],
-            json!({"thread_discovery":"off","inventory_refresh_interval_seconds":86400})
+            json!({"thread_discovery":"off","mentions_inbox":"off","inventory_refresh_interval_seconds":86400,"request_budget":{"enabled":false}})
         );
         let sync = &value["methods"]["start_account_sync"];
         assert_eq!(sync["defaults"]["max_targets"], 10);
@@ -4913,6 +5190,9 @@ pub(crate) mod tests {
             json!({"max_targets":25,"max_discovery_http_requests":100,"over_ceiling":"lowered_and_reported_in_budgets_clamped"})
         );
         assert_eq!(sync["thread_discovery"], "off");
+        for method in ["list_mentions", "list_recent_mentions"] {
+            assert_eq!(value["methods"][method]["mentions_inbox_polled"], false);
+        }
         assert_eq!(
             value["methods"]["get_message_events"]["on_demand_only"],
             true
@@ -4925,15 +5205,19 @@ pub(crate) mod tests {
         let (api, _) = api_for(&mock.base);
         let api = api.with_traffic_policy(crate::TrafficPolicy {
             thread_discovery: crate::ThreadDiscovery::On,
+            mentions_inbox: crate::MentionsInbox::On,
             inventory_refresh_interval: Duration::from_secs(3600),
         });
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
         assert_eq!(
             value["traffic_policy"],
-            json!({"thread_discovery":"on","inventory_refresh_interval_seconds":3600})
+            json!({"thread_discovery":"on","mentions_inbox":"on","inventory_refresh_interval_seconds":3600,"request_budget":{"enabled":false}})
         );
         assert_eq!(value["methods"]["list_dms"]["cache_within_seconds"], 3600);
+        for method in ["list_mentions", "list_recent_mentions"] {
+            assert_eq!(value["methods"][method]["mentions_inbox_polled"], true);
+        }
         assert!(mock.requests.lock().unwrap().is_empty());
     }
 
@@ -4943,7 +5227,7 @@ pub(crate) mod tests {
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 12);
+        assert_eq!(value["tool_contract_revision"], 13);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"
@@ -6320,6 +6604,64 @@ pub(crate) mod tests {
             serde_json::from_value(json!({"query":"fixture","channel_id":"200"})).unwrap();
         let result = api.search_messages(search).await.unwrap();
         assert_eq!(result["coverage"], json!({"from": null, "to": null}));
+    }
+
+    #[tokio::test]
+    async fn an_identical_page_read_within_the_window_sends_nothing() {
+        let mock = spawn_routed_mock(Arc::new(|_line: String| {
+            Box::pin(async {
+                (
+                    200,
+                    r#"[{"id":"10","channel_id":"200","author":{"id":"7","username":"alice"},"content":"hi","timestamp":"2026-10-05T00:00:00.000000+00:00"}]"#
+                        .to_string(),
+                )
+            })
+        }))
+        .await;
+        let (api, _) = api_for(&mock.base);
+        let sent = || mock.requests.lock().unwrap().len();
+        let recent = || {
+            api.recent_messages(ChannelParams {
+                channel_id: "200".into(),
+                limit: 50,
+            })
+        };
+        let first = recent().await.unwrap();
+        assert_eq!(first["source"], "discord");
+        let again = recent().await.unwrap();
+        assert_eq!(sent(), 1);
+        assert_eq!(again["source"], "cache", "{again}");
+        assert_eq!(again["stale"], false);
+        assert_eq!(again["cache_reason"], "answered_within_window");
+        assert!(again["answered_ms_ago"].as_u64().unwrap() < 10_000);
+        assert_eq!(again["messages"], first["messages"]);
+
+        let smaller = api
+            .recent_messages(ChannelParams {
+                channel_id: "200".into(),
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        assert_eq!(smaller["source"], "discord");
+        assert_eq!(sent(), 2);
+        for _ in 0..2 {
+            api.messages_before(BeforeParams {
+                channel_id: "200".into(),
+                before_message_id: "11".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+            api.messages_after(AfterParams {
+                channel_id: "200".into(),
+                after_message_id: "9".into(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(sent(), 4);
     }
 
     #[tokio::test]

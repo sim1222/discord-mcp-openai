@@ -620,6 +620,13 @@ async fn crawl_recent(
                             });
                             return JobStatus::Failed;
                         }
+                        // Never sent: no channel is blamed and the crawl waits for the budget.
+                        Err(api) if api.is_bridge_rate_limited() => {
+                            job.update(|progress| {
+                                progress["pause_reason"] = crate::credential::discord_failure(&api);
+                            });
+                            return JobStatus::Paused;
+                        }
                         Err(api) => Err(crate::credential::discord_failure(&api)),
                     }
                 }
@@ -798,6 +805,23 @@ mod tests {
     /// A client whose every request Discord answers `401`, and the number of
     /// requests that reached it.
     async fn rejected_client() -> (SharedDiscordClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let (client, requests) = answering_client(
+            "401 Unauthorized",
+            r#"{"message":"401: Unauthorized","code":0}"#,
+        )
+        .await;
+        (Arc::new(client), requests)
+    }
+
+    /// A client whose every request Discord answers with `status` and `body`,
+    /// and the number of requests that reached it.
+    async fn answering_client(
+        status: &'static str,
+        body: &'static str,
+    ) -> (
+        discord_api::DiscordClient,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -808,11 +832,10 @@ mod tests {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut request = [0_u8; 4096];
                 let _ = stream.read(&mut request).await;
-                let body = r#"{"message":"401: Unauthorized","code":0}"#;
                 let _ = stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
                         )
                         .as_bytes(),
@@ -827,7 +850,43 @@ mod tests {
             1,
         )
         .unwrap();
-        (Arc::new(client), requests)
+        (client, requests)
+    }
+
+    #[tokio::test]
+    async fn a_crawl_the_bridge_budget_refuses_pauses_without_blaming_channels() {
+        let (client, requests) = answering_client("200 OK", "[]").await;
+        // One request an hour: the second waits far past what background may wait.
+        let client = client.with_request_budget(discord_api::RequestBudget::new(
+            discord_api::RequestBudgetConfig {
+                burst: 1,
+                per_minute: 1,
+                per_hour: 1,
+                background_burst_reserve: 0,
+                background_hour_reserve: 0,
+            },
+        ));
+        let store = Arc::new(discord_store::Store::open_in_memory().unwrap());
+        let jobs = ScopedSyncJobs::new();
+        let job = jobs
+            .admit("sync-1", json!({"channels_failed": []}))
+            .unwrap();
+        let plan = ScopedSyncPlan {
+            scope: SyncScope::All,
+            targets: vec!["1".into(), "2".into(), "3".into()],
+            execution_user: None,
+            max_messages: 100,
+            refetch_before: HashMap::new(),
+        };
+        run_scoped_sync(Arc::new(client), JobCache::new(store), plan, job).await;
+        let progress = jobs.progress("sync-1").unwrap();
+        assert_eq!(progress["status"], "paused");
+        assert_eq!(progress["channels_failed"], json!([]));
+        assert_eq!(progress["channels_done"], 1);
+        assert_eq!(progress["channels_remaining"], 2);
+        assert_eq!(progress["pause_reason"]["code"], "bridge_rate_limited");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(jobs.active_job().is_none());
     }
 
     #[tokio::test]

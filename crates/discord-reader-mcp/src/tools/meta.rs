@@ -47,13 +47,20 @@ impl DiscordReaderTools {
     /// or a required action is on record. When `"persistent"`, one background session keeps
     /// the local cache current and `gateway_session` reports its state.
     /// A required action (`gateway_session.required_action_present` or
-    /// `required_action_on_record`) stops the session and pauses
-    /// `start_account_sync` until the operator clears the record.
+    /// `gateway_session.holds.required_action_on_record`) stops the session
+    /// and pauses `start_account_sync` until the operator clears the record.
+    /// `gateway_session.holds` only stops Gateway IDENTIFY (and, for a
+    /// required action, background rounds); whether the token works over
+    /// REST is `credential`.
     /// `traffic_policy` is the operator's limit on traffic the daemon starts
     /// by itself: `thread_discovery` ("off" or "on", DISCORD_THREAD_DISCOVERY)
     /// and `inventory_refresh_interval_seconds`
     /// (DISCORD_INVENTORY_REFRESH_INTERVAL), the time inventory answers from
-    /// the cache before Discord is asked again.
+    /// the cache before Discord is asked again. `traffic_policy.request_budget`
+    /// is the most the daemon sends to Discord, whoever asks; a call beyond it
+    /// gets a cached answer with `fallback_reason: "bridge_rate_limited"` or a
+    /// retryable `bridge_rate_limited` error with `retry_after_ms`. A refused
+    /// identity read appears in `identity_error` here.
     #[tool(name = "get_capabilities")]
     pub async fn get_capabilities(&self) -> Result<CallToolResult, ErrorData> {
         self.call_tool("get_capabilities", json!({})).await

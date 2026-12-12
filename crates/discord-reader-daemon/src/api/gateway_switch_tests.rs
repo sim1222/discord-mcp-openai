@@ -334,13 +334,15 @@ async fn capabilities_report_the_gateway_observation_setting() {
     );
     assert_eq!(
         value["gateway_session"],
-        json!({"mode":"on_demand","state":null,"required_action_on_record":false,
-            "credential_rejected_on_record":false,"hold_matches_current_token":null,
-            "background_paused_by_required_action":false})
+        json!({"mode":"on_demand","state":null,"background_paused_by_required_action":false,
+            "holds":{"required_action_on_record":false,"credential_rejected_on_record":false,
+                "hold_matches_current_token":null,"blocks":[],"about":crate::api::HOLDS_ABOUT}})
     );
     assert_eq!(value["events"]["mode"], "on_demand_ready_snapshot");
     assert_eq!(value["events"]["continuous_session"], false);
     assert_eq!(value["read_state"]["source"], "discord_gateway_ready");
+    assert_eq!(value["read_state"]["supported"], true);
+    assert_eq!(value["read_state"]["discord_mention_count_supported"], true);
     assert!(value["methods"]["list_dms"].get("session_backed").is_none());
 
     let disabled = DaemonApi::new(
@@ -356,12 +358,56 @@ async fn capabilities_report_the_gateway_observation_setting() {
         value["methods"]["get_read_state"]["gateway_observation"],
         "disabled"
     );
+    // Nothing refreshes the retained observation: read state is never current.
+    let read_state = &value["read_state"];
+    assert_eq!(read_state["supported"], "partial");
+    assert_eq!(read_state["source"], "retained_gateway_observation");
+    assert_eq!(read_state["discord_mention_count_supported"], false);
+    assert_eq!(read_state["reason"], "gateway_observation_disabled");
+    assert_eq!(value["methods"]["get_read_state"]["supported"], "partial");
+    assert_eq!(
+        value["methods"]["get_read_state"]["reason"],
+        "gateway_observation_disabled"
+    );
+    assert_eq!(
+        value["events"],
+        json!({"supported":false,"mode":"none","continuous_subscription":false,
+            "continuous_session":false,"reason":"gateway_observation_disabled"})
+    );
     assert_eq!(
         value["gateway_session"],
-        json!({"mode":"disabled","state":null,"required_action_on_record":false,
-            "credential_rejected_on_record":false,"hold_matches_current_token":null,
-            "background_paused_by_required_action":false})
+        json!({"mode":"disabled","state":null,"background_paused_by_required_action":false,
+            "holds":{"required_action_on_record":false,"credential_rejected_on_record":false,
+                "hold_matches_current_token":null,"blocks":[],"about":crate::api::HOLDS_ABOUT}})
     );
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+/// A hold on record stops every IDENTIFY, so on demand read state cannot be
+/// refreshed either.
+#[tokio::test]
+async fn capabilities_say_read_state_is_not_current_while_a_hold_stops_identify() {
+    let mock = spawn_mock(VecDeque::new()).await;
+    let (api, store) = api_for(&mock.base);
+    store
+        .record_gateway_hold(GatewayHold::CredentialRejected, Some("old"), Utc::now())
+        .unwrap();
+    let api = api.with_session_ledger(Arc::new(StoreSessionLedger::new(
+        Arc::clone(&store),
+        "new".into(),
+    )));
+    *api.me_id.lock().unwrap() = Some("7".into());
+    let value = api.get_capabilities().await.unwrap();
+    assert_eq!(value["read_state"]["supported"], "partial");
+    assert_eq!(
+        value["read_state"]["source"],
+        "retained_gateway_observation"
+    );
+    assert_eq!(
+        value["read_state"]["discord_mention_count_supported"],
+        false
+    );
+    assert_eq!(value["read_state"]["reason"], "gateway_hold_on_record");
     assert!(mock.requests.lock().unwrap().is_empty());
 }
 
@@ -395,6 +441,10 @@ async fn a_required_action_on_record_pauses_rounds_in_every_mode() {
             ping["gateway_session"]["background_paused_by_required_action"],
             true
         );
+        assert_eq!(
+            ping["gateway_session"]["holds"]["blocks"],
+            json!(["gateway_identify", "background_rounds"])
+        );
     }
     assert!(mock.requests.lock().unwrap().is_empty());
 }
@@ -420,11 +470,14 @@ async fn ping_reports_a_credential_rejection_on_record_and_whose_it_was() {
         "new-token".into(),
     )));
     let ping = api.ping().await.unwrap();
-    assert_eq!(
-        ping["gateway_session"]["credential_rejected_on_record"],
-        true
-    );
-    assert_eq!(ping["gateway_session"]["hold_matches_current_token"], false);
+    let holds = &ping["gateway_session"]["holds"];
+    assert_eq!(holds["credential_rejected_on_record"], true);
+    assert_eq!(holds["hold_matches_current_token"], false);
+    assert_eq!(holds["blocks"], json!(["gateway_identify"]));
+    assert!(ping["gateway_session"]
+        .get("credential_rejected_on_record")
+        .is_none());
+    assert_eq!(ping["credential"]["status"], "ok", "REST is judged apart");
     let capabilities = api.get_capabilities().await.unwrap();
     assert_eq!(capabilities["gateway_session"], ping["gateway_session"]);
     assert!(mock.requests.lock().unwrap().is_empty());

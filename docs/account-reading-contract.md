@@ -1,4 +1,4 @@
-# Account-wide reading contract (tool contract revision 12)
+# Account-wide reading contract (tool contract revision 13)
 
 ## Outcomes and acquisition basis
 
@@ -483,7 +483,10 @@ starts over from the guild list, keeping retained failures and blocks.
 Every operation needs capacity for one logical HTTP call; if its retry reservation
 cannot fit, it remains pending first in the queue. A round that ran operations
 before stopping reports `inventory_refresh_in_progress:true`; only a round that
-could not run one records an insufficient-budget reason in `budget_blocked`.
+could not run one records an insufficient-budget reason in `budget_blocked`. A task
+the bridge's request budget refuses (`code:"bridge_rate_limited"`) was never sent:
+it goes back first in the queue, the refusal is added to `budget_blocked`, and the
+round's discovery stops, blaming no resource.
 Parent and explicit channel metadata comes from the cache; only an unknown channel id
 is read with `GET /channels/{id}`, until the cache keeps the answer. A refusal
 naming the channel (codes 50001, 50013, 20002, or `404` with 10003) is remembered
@@ -845,7 +848,7 @@ The rejection is also put on record at once, in every Gateway observation mode
 tripped it answers once the hold is written, or after 1 s at most. A restarted
 daemon then sends no Gateway IDENTIFY, with any token, until the operator clears
 the hold (`discord-reader-daemon gateway-holds clear --hold credential_rejected`);
-`ping` reports it as `gateway_session.credential_rejected_on_record`. REST
+`ping` reports it as `gateway_session.holds.credential_rejected_on_record`. REST
 requests with a new token are not held.
 
 Errors use `error_source:"discord"`, `code:"credential_rejected"` and
@@ -868,6 +871,30 @@ failure. Discovery puts the task back at the head of the queue. Cached reads fal
 back to the cache with `fallback_reason:"credential_superseded"`, and scoped sync
 lists it as a retryable channel failure. A 4004 for a replaced token is returned
 as `session_closed` and rejects nothing.
+
+### Requests the bridge's budget refuses
+
+Every REST request passes the daemon's request budget first
+([traffic-policy.md](traffic-policy.md) "Request budget"). A request it refuses
+is never sent, and fails with `code:"bridge_rate_limited"`,
+`error_source:"rate_limit"`, `retryable:true` and `retry_after_ms`.
+
+- Cached reads fall back to the cache with
+  `fallback_reason:"bridge_rate_limited"`.
+- An account round stops with `status:"paused"` and
+  `pause_reason:{code:"bridge_rate_limited", retry_after_ms, ...}`. The target
+  stays due, with no failure, gap or `last_error`. The round asks the budget
+  before it records an attempt, so a target whose page would be refused keeps
+  its turn.
+- Discovery puts the task back first in line (see "Discovery").
+- `start_sync` stops with `status:"paused"` and `pause_reason`; refetch keeps its
+  row cursor. No channel or row is listed as failed.
+- `get_capabilities` reports a refused identity read as `identity_error`, as it
+  does a rejected credential.
+- Retries count against the budget too. A retry it refuses after Discord
+  answered 429 ends the request with that 429 (`code:"rate_limited"`,
+  `retry_after_ms` = when the budget would admit the retry), because a request
+  was sent. `bridge_rate_limited` always means nothing was.
 
 ### Gateway errors of `get_read_state`
 
@@ -975,6 +1002,13 @@ and how the daemon may open Discord Gateway sessions.
 - `get_capabilities` reports `gateway_observation` at the top level and under
   `methods.get_read_state` (since tool contract revision 9; the canonical
   names since revision 12).
+- Since revision 13, `get_capabilities` also says when read state cannot be
+  current: with `disabled`, or while a hold stops IDENTIFY, `read_state` and
+  `methods.get_read_state` report `supported:"partial"`,
+  `source:"retained_gateway_observation"` and `reason` (`gateway_observation_disabled`
+  or `gateway_hold_on_record`), and `read_state.discord_mention_count_supported`
+  is `false`. With `disabled`, `events` is
+  `{"supported":false,"mode":"none",...,"reason":"gateway_observation_disabled"}`.
 - After changing the setting, verify it took effect: `get_capabilities` reports
   the expected `gateway_observation`, and the startup log has
   `gateway_observation="disabled"`. If the field is missing, an older binary is
@@ -999,9 +1033,9 @@ design is [persistent-gateway.md](persistent-gateway.md).
   "session_started_at","session_age_seconds","last_live_at","resumes",
   "identifies_last_24h","identify_cap_per_24h","next_attempt_at","last_close",
   "heartbeat":{"opcode","interval_ms","last_ack_at"},
-  "required_action_present","required_action_on_record",
-  "credential_rejected_on_record","hold_matches_current_token",
-  "background_paused_by_required_action","last_event_at","events",
+  "required_action_present","background_paused_by_required_action",
+  "holds":{"required_action_on_record","credential_rejected_on_record",
+  "hold_matches_current_token","blocks","about"},"last_event_at","events",
   "malformed_events","store":{"pending","write_errors",
   "consecutive_write_errors","stalled","activity_unknown_channel",
   "last_flush_at","internal_error"}}`.
@@ -1019,6 +1053,8 @@ design is [persistent-gateway.md](persistent-gateway.md).
   (`stopped_fatal`, `required_action`); it does not reconnect in this
   process. `required_action_present` is `true`, `false`, or `null` while the
   session does not know.
+  `holds` gathers what is on record (since revision 13; revision 12 reported
+  its first three fields at the top of `gateway_session`).
   `credential_rejected_on_record` is true while a credential rejection (a
   4004 or a REST 401) is on record, and `required_action_on_record` while a required
   action is: while either is, no IDENTIFY is sent in any mode, with any
@@ -1030,11 +1066,13 @@ design is [persistent-gateway.md](persistent-gateway.md).
   rejection was recorded for the token in the secret file now, `false` when
   for another, and `null` without a rejection or without a recorded
   fingerprint; it is information only. An unreadable record counts as on
-  record.
+  record. `blocks` lists what the holds stop: `gateway_identify` while any
+  hold is on record, and `background_rounds` while a required action is.
+  `about` says in one sentence that holds judge Gateway IDENTIFY only: whether
+  the current token works over REST is the top-level `credential`.
   `events` counts a fixed set of dispatch names plus `other`. In the other
   modes the object is `{"mode": ..., "state": null}` plus
-  `required_action_on_record`, `credential_rejected_on_record`,
-  `hold_matches_current_token` and `background_paused_by_required_action`.
+  `background_paused_by_required_action` and `holds`.
 - **`get_read_state`** never opens a session, whatever `refresh` says. It
   answers from the session (`source: "discord_gateway_session"`) once the
   session has had a READY in this process, else from the retained
@@ -1109,24 +1147,50 @@ design is [persistent-gateway.md](persistent-gateway.md).
 **Revision 12 notes.** `gateway_observation` reports `on_demand` instead of
 `enabled` (the variable still accepts `enabled`); `gateway_session` is new in
 `ping` and `get_capabilities`; `events.continuous_session` is new; the
-persistent mode adds the fields above. The schema version is 8. Revision 12
-is not released yet, so `credential_rejected_on_record`,
+persistent mode adds the fields above. The schema version is 8. Before
+revision 12 was released, `credential_rejected_on_record`,
 `hold_matches_current_token`, the `refresh_skipped.reason` values that
 name a hold, the `required_action` and `required_action_on_record` state
-reasons, and holds that only an operator clears join it rather than a
-revision 13.
+reasons, and holds that only an operator clears joined it.
+
+**Revision 13 notes.** Revision 12 has since been deployed, so these changes
+make revision 13:
+
+- `traffic_policy.request_budget` is new in `get_capabilities` (see "Requests
+  the bridge's budget refuses").
+- `identity_error` may carry `bridge_rate_limited`, as it carries
+  `credential_rejected`.
+- Paused jobs may carry `pause_reason`.
+- `read_state`, `methods.get_read_state` and `events` say when read state
+  cannot be current (see "Gateway observation switch").
+- `gateway_session.required_action_on_record`,
+  `.credential_rejected_on_record` and `.hold_matches_current_token` move
+  under `gateway_session.holds`, beside `blocks` and `about`. A hold from an
+  earlier token next to a healthy `credential` no longer reads as a judgement
+  of the current token.
+- `start_account_sync` reads the mentions inbox before its round (see
+  "Mentions inbox"). The job's progress adds `mentions_inbox`.
+  `list_recent_mentions` and `list_mentions` add a `mentions_inbox` coverage
+  object. `traffic_policy.mentions_inbox` and the methods'
+  `mentions_inbox_polled` are new in `get_capabilities`.
+- `recent_messages`, `messages_before` and `messages_after` may answer an
+  identical read made within 10 s from memory, with `source: "cache"`,
+  `stale: false`, `cache_reason: "answered_within_window"` and
+  `answered_ms_ago`. Only `stale: true` marks a fallback.
 
 ### Traffic policy switches
 
-Two daemon environment variables limit the Discord traffic the daemon starts by
-itself. They are parsed like `DISCORD_GATEWAY_OBSERVATION`: case-insensitive,
-empty means unset, and an invalid value stops startup naming the variable.
-Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
+Three daemon environment variables limit the Discord traffic the daemon
+starts by itself. They are parsed like `DISCORD_GATEWAY_OBSERVATION`:
+case-insensitive, empty means unset, and an invalid value stops startup
+naming the variable. Startup logs `thread_discovery`, `mentions_inbox` and
+`inventory_refresh_interval_secs`.
 
 | Variable | Values | Default |
 |---|---|---|
 | `DISCORD_THREAD_DISCOVERY` | `off`: discovery never crawls thread search. `on`: it queues every text, announcement, forum and media channel's thread search | `off` |
 | `DISCORD_INVENTORY_REFRESH_INTERVAL` | `<n>[s\|m\|h\|d]` (plain `<n>` is seconds), 1 s to 365 d | `24h` |
+| `DISCORD_MENTIONS_INBOX` | `on`: `start_account_sync` reads the mentions inbox before its round, at most once per 25 min. `off`: it never does | `on` |
 
 - `start_account_sync(refresh_inventory=true)` reads the inventory (guild list,
   guild channel lists, DM list) at most once per interval for a discovery scope
@@ -1156,11 +1220,46 @@ Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
 - `get_message_events` is on demand only; no other tool or job reads message
   events.
 - `get_capabilities` reports
-  `traffic_policy: {"thread_discovery", "inventory_refresh_interval_seconds"}`
-  at the top level, and `methods.start_account_sync.defaults` and `.ceilings`
-  (since tool contract revision 11).
+  `traffic_policy: {"thread_discovery", "mentions_inbox", "inventory_refresh_interval_seconds", "request_budget"}`
+  at the top level (`mentions_inbox` and `request_budget` since revision
+  13), and `methods.start_account_sync.defaults` and `.ceilings` (since tool
+  contract revision 11).
 
 Request counts before and after are in [traffic-policy.md](traffic-policy.md).
+
+### Mentions inbox
+
+With `DISCORD_MENTIONS_INBOX=on` (the default) and a user token, each
+`start_account_sync` job reads
+`GET /users/@me/mentions` before its round. It reads in the web
+notification inbox's form, at most once per 25 minutes per account, at
+background priority and within the request budget. A dry run, or a job
+scoped by `guild_ids` or `channel_ids`, reads none. The request shape,
+cadence and limits are in [traffic-policy.md](traffic-policy.md), "Mentions
+inbox".
+
+- New mentions are saved, and their channels' activity is raised, so the
+  same round reads those channels.
+- Unknown channels, typically threads, are looked up and enrolled as
+  targets, at most 5 per poll.
+- Excluded guilds and channels, and channels withheld by execution policy,
+  are never saved.
+- The job's progress adds
+  `mentions_inbox: {status, pages, mentions_new, stored, withheld, deferred, channels_marked, channels_enrolled, channel_lookups, unresolved_channels, reached_held_mark, page_cap_reached, newest_id, covered_from_id, error}`.
+  - `status` is `done`, `partial`, `skipped` (polled within the interval),
+    `paused` (the budget would refuse the page, with `pause_reason`) or
+    `failed`.
+  - A rejected credential fails the job as any round request does. Other
+    poll failures leave the round to run.
+- `list_recent_mentions` and `list_mentions` (not `list_replies`) return
+  `mentions_inbox: {enabled, source, interval_seconds, polled_by, last_attempt_at, last_success_at, newest_mention_id, covered_from_id, covers_oldest, last_status, includes}`.
+  - A mention newer than `newest_mention_id`, or posted after
+    `last_success_at`, may not be cached yet.
+  - With `covers_oldest: true`, the polls have read every mention from the
+    oldest one Discord returned up to `newest_mention_id`.
+  - `includes` is `["direct","role","everyone"]`, the inbox filter. Only
+    `list_mentions` classifies role and everyone mentions;
+    `list_recent_mentions` lists direct mentions and replies.
 
 ### Jobs
 

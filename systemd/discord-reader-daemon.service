@@ -37,6 +37,9 @@ Environment=DISCORD_TOKEN_KIND=user
 # interval: <n>[s|m|h|d], plain <n> is seconds, 1s..365d (default 24h).
 #Environment=DISCORD_THREAD_DISCOVERY=on
 #Environment=DISCORD_INVENTORY_REFRESH_INTERVAL=24h
+# Mentions inbox read before each account round: `on` (default, at most once
+# per 25 min) or `off`.
+#Environment=DISCORD_MENTIONS_INBOX=off
 Environment=RUST_LOG=info
 
 ExecStart=/usr/local/bin/discord-reader-daemon

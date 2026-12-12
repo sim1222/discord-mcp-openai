@@ -37,6 +37,9 @@ impl DiscordReaderTools {
     /// Call get_me first if identity is not initialized. Preview text is truncated;
     /// get_message retrieves full content. Payload is at most 12 KiB of compact JSON;
     /// this call stops waiting after 3 seconds. Existing detailed list_mentions is slower.
+    /// `mentions_inbox` says how far start_account_sync's reads of Discord's mentions
+    /// inbox reached (`newest_mention_id`, `last_success_at`); mentions newer than
+    /// that may be missing from the cache.
     #[tool(name = "list_recent_mentions")]
     pub async fn list_recent_mentions(
         &self,

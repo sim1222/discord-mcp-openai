@@ -53,6 +53,9 @@ impl DiscordReaderTools {
     /// channel inventories stay incomplete. Use `refresh: true` for one newest
     /// page per selected channel, not period backfill. Empty incomplete results
     /// do not establish that no contact occurred. Paging uses an immutable persisted snapshot cursor; keep scope/window unchanged and do not refresh on resume.
+    /// `mentions_inbox` says how far start_account_sync's reads of Discord's
+    /// mentions inbox reached; mentions newer than its `newest_mention_id` may
+    /// be missing from the cache.
     #[tool(name = "list_mentions")]
     pub async fn list_mentions(
         &self,

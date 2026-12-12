@@ -16,13 +16,13 @@ use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Dur
 use anyhow::Context;
 use discord_api::gateway_session::SessionConfig;
 use discord_api::{
-    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
-    TokenKind,
+    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, RequestBudget,
+    RequestBudgetConfig, Token, TokenKind,
 };
 use discord_reader_daemon::gateway_holds::{run_holds_command, HoldsCommand, OperatorHold};
 use discord_reader_daemon::{
     recorded_live_at, rpc, token_fingerprint, DaemonApi, GatewayMode, GatewayObservation,
-    LiveAccount, StoreSessionLedger, ThreadDiscovery, TrafficPolicy, WriterHandle,
+    LiveAccount, MentionsInbox, StoreSessionLedger, ThreadDiscovery, TrafficPolicy, WriterHandle,
 };
 use discord_store::Store;
 use tracing::{info, warn, Level};
@@ -45,6 +45,7 @@ const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
 const GATEWAY_OBSERVATION_ENV: &str = "DISCORD_GATEWAY_OBSERVATION";
 const THREAD_DISCOVERY_ENV: &str = "DISCORD_THREAD_DISCOVERY";
 const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL";
+const MENTIONS_INBOX_ENV: &str = "DISCORD_MENTIONS_INBOX";
 
 // Browser profile defaults: the Discord web client in Microsoft Edge stable on
 // Linux, the operator's login browser, captured 2026-12-11 (UTC). Edge
@@ -54,6 +55,19 @@ const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL
 // Both go stale: override them with DISCORD_BROWSER_USER_AGENT and
 // DISCORD_CLIENT_BUILD_NUMBER. The UA alone decides `browser`,
 // `browser_version` and `Sec-CH-UA`.
+/// The most REST requests the daemon sends, whoever asks: a person opening a
+/// few channels in a row, then a request every four seconds at most, and 180
+/// an hour sustained (both buckets start full: about 25 in any minute, at most
+/// about 360 in any hour). Background jobs leave 3 of the burst and 30 of the
+/// hour to tool calls. See docs/traffic-policy.md.
+const REQUEST_BUDGET: RequestBudgetConfig = RequestBudgetConfig {
+    burst: 10,
+    per_minute: 15,
+    per_hour: 180,
+    background_burst_reserve: 3,
+    background_hour_reserve: 30,
+};
+
 const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
 const DEFAULT_CLIENT_BUILD_NUMBER: u32 = 692_354;
 // Deployment-specific (docs/client-profile-evidence.md §4.2): set them to match
@@ -392,6 +406,13 @@ fn traffic_policy(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Traffi
             anyhow::bail!("{THREAD_DISCOVERY_ENV} must be `off` or `on`, got {other:?}")
         }
     };
+    let mentions_inbox = match setting(MENTIONS_INBOX_ENV).as_deref() {
+        None | Some("on") => MentionsInbox::On,
+        Some("off") => MentionsInbox::Off,
+        Some(other) => {
+            anyhow::bail!("{MENTIONS_INBOX_ENV} must be `on` or `off`, got {other:?}")
+        }
+    };
     let inventory_refresh_interval = match setting(INVENTORY_REFRESH_INTERVAL_ENV) {
         None => TrafficPolicy::default().inventory_refresh_interval,
         Some(value) => refresh_interval(&value).ok_or_else(|| {
@@ -402,6 +423,7 @@ fn traffic_policy(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Traffi
     };
     Ok(TrafficPolicy {
         thread_discovery,
+        mentions_inbox,
         inventory_refresh_interval,
     })
 }
@@ -445,10 +467,14 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         max_concurrent_requests = config.max_concurrent_requests,
         gateway_observation = config.gateway_observation.name(),
         thread_discovery = config.traffic.thread_discovery.name(),
+        mentions_inbox = config.traffic.mentions_inbox.name(),
         inventory_refresh_interval_secs = config.traffic.inventory_refresh_interval.as_secs(),
         database = %options.database.display(),
         socket = %options.socket.display(),
         rpc_deadline_secs = config.server.rpc_deadline.as_secs_f64(),
+        request_budget_burst = REQUEST_BUDGET.burst,
+        request_budget_per_minute = REQUEST_BUDGET.per_minute,
+        request_budget_per_hour = REQUEST_BUDGET.per_hour,
         "starting discord-reader-daemon"
     );
     if let ClientProfile::Browser(fingerprint) = &config.client_profile {
@@ -539,6 +565,26 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The daemon's one Discord client: the configured profile, holds put on
+/// record in `ledger` in every mode (a REST 401 is kept for later processes),
+/// and the daemon-wide request budget.
+fn discord_client(
+    token: Token,
+    config: &RuntimeConfig,
+    ledger: Arc<StoreSessionLedger>,
+) -> anyhow::Result<DiscordClient> {
+    Ok(DiscordClient::with_options(
+        token,
+        config.token_kind,
+        discord_api::endpoints::API_BASE.to_string(),
+        config.max_concurrent_requests,
+    )
+    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?
+    .with_hold_ledger(ledger as _)
+    .with_request_budget(RequestBudget::new(REQUEST_BUDGET)))
+}
+
 async fn run(options: Options) -> anyhow::Result<()> {
     let (raw_token, credential_source) = load_credential()?;
     let token = Token::new(raw_token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -579,17 +625,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
     info!(database = %options.database.display(), "cache ready");
     let store = Arc::new(store);
     let ledger = Arc::new(StoreSessionLedger::new(Arc::clone(&store), fingerprint));
-    // In every mode: a REST 401 puts the rejection on record for later processes.
-    let client = DiscordClient::with_options(
-        token,
-        config.token_kind,
-        discord_api::endpoints::API_BASE.to_string(),
-        config.max_concurrent_requests,
-    )
-    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
-    .map_err(|e| anyhow::anyhow!(e.to_string()))?
-    .with_hold_ledger(Arc::clone(&ledger) as _);
-    let client: Arc<DiscordClient> = Arc::new(client);
+    let client: Arc<DiscordClient> = Arc::new(discord_client(token, &config, Arc::clone(&ledger))?);
 
     let listener = rpc::bind_socket(&options.socket)
         .await
@@ -919,6 +955,9 @@ mod tests {
         assert!(logs.contains("credential_source=\"environment\""), "{logs}");
         assert!(logs.contains("rpc_deadline_secs=80"), "{logs}");
         assert!(logs.contains("max_concurrent_requests=4"), "{logs}");
+        assert!(logs.contains("request_budget_burst=10"), "{logs}");
+        assert!(logs.contains("request_budget_per_minute=15"), "{logs}");
+        assert!(logs.contains("request_budget_per_hour=180"), "{logs}");
     }
 
     #[test]
@@ -1223,12 +1262,50 @@ mod tests {
         ] {
             let policy = traffic_policy(env(pairs)).unwrap();
             assert_eq!(policy.thread_discovery, ThreadDiscovery::Off, "{pairs:?}");
+            assert_eq!(policy.mentions_inbox, MentionsInbox::On, "{pairs:?}");
             assert_eq!(
                 policy.inventory_refresh_interval,
                 Duration::from_secs(24 * 3600),
                 "{pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_daemons_discord_client_runs_under_the_request_budget() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ledger = Arc::new(StoreSessionLedger::new(store, "test-fingerprint".into()));
+        let config = RuntimeConfig {
+            token_kind: TokenKind::User,
+            client_profile: ClientProfile::Reader,
+            credential_source: "env",
+            max_concurrent_requests: 4,
+            gateway_observation: GatewayMode::Disabled,
+            traffic: TrafficPolicy::default(),
+            server: rpc::ServerConfig::default(),
+        };
+        let token = Token::new("budget-wiring-test-token").unwrap();
+        let client = discord_client(token, &config, ledger).unwrap();
+        assert_eq!(
+            client.request_budget().map(RequestBudget::config),
+            Some(REQUEST_BUDGET)
+        );
+    }
+
+    #[test]
+    fn the_mentions_inbox_poll_can_be_turned_off() {
+        for (value, expected) in [
+            ("off", MentionsInbox::Off),
+            (" OFF ", MentionsInbox::Off),
+            ("on", MentionsInbox::On),
+        ] {
+            let policy = traffic_policy(env(&[("DISCORD_MENTIONS_INBOX", value)])).unwrap();
+            assert_eq!(policy.mentions_inbox, expected, "{value:?}");
+        }
+        let error = traffic_policy(env(&[("DISCORD_MENTIONS_INBOX", "yes")]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("DISCORD_MENTIONS_INBOX"), "{error}");
     }
 
     #[test]
@@ -1308,6 +1385,7 @@ mod tests {
                     gateway_observation: GatewayMode::OnDemand,
                     traffic: TrafficPolicy {
                         thread_discovery: ThreadDiscovery::On,
+                        mentions_inbox: MentionsInbox::On,
                         inventory_refresh_interval: Duration::from_secs(3600),
                     },
                     server: rpc::ServerConfig::default(),
@@ -1315,6 +1393,7 @@ mod tests {
             );
         });
         assert!(logs.contains("thread_discovery=\"on\""), "{logs}");
+        assert!(logs.contains("mentions_inbox=\"on\""), "{logs}");
         assert!(
             logs.contains("inventory_refresh_interval_secs=3600"),
             "{logs}"

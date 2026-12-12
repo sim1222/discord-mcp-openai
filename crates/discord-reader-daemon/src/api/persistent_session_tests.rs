@@ -599,7 +599,10 @@ async fn a_required_action_on_record_pauses_rounds_even_when_a_ready_says_none()
     )));
     *api.me_id.lock().unwrap() = Some(ME.into());
     let ping = api.ping().await.unwrap();
-    assert_eq!(ping["gateway_session"]["required_action_on_record"], true);
+    assert_eq!(
+        ping["gateway_session"]["holds"]["required_action_on_record"],
+        true
+    );
     assert_eq!(
         ping["gateway_session"]["background_paused_by_required_action"],
         true
@@ -618,7 +621,10 @@ async fn a_required_action_on_record_pauses_rounds_even_when_a_ready_says_none()
     session.set_state(SessionState::Ready, Some(chrono::Utc::now()));
     session.status.lock().unwrap().required_action_present = Some(false);
     let ping = api.ping().await.unwrap();
-    assert_eq!(ping["gateway_session"]["required_action_on_record"], true);
+    assert_eq!(
+        ping["gateway_session"]["holds"]["required_action_on_record"],
+        true
+    );
     assert_eq!(
         ping["gateway_session"]["background_paused_by_required_action"],
         true
@@ -709,7 +715,7 @@ async fn capabilities_and_ping_describe_the_persistent_session() {
     assert_eq!(ping["gateway_session"]["state"], "ready");
     assert_eq!(ping["gateway_session"]["live"], true);
     let value = h.api.get_capabilities().await.unwrap();
-    assert_eq!(value["tool_contract_revision"], 12);
+    assert_eq!(value["tool_contract_revision"], 13);
     assert_eq!(value["gateway_observation"], "persistent");
     assert_eq!(value["gateway_session"]["mode"], "persistent");
     assert_eq!(value["events"]["mode"], "persistent_session");

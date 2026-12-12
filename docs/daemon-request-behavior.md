@@ -156,6 +156,7 @@ All variants are in `api/endpoints.rs:24-114`. Query strings are built in
 | `SearchChannelMessages` | `/channels/{c}/messages/search?content=Q&offset=N&limit≤25[&sort_by][&sort_order]` | `search_server_side` only (`d/api.rs:1969-1978`) |
 | `GetMessageEvents` | `/channels/{c}/messages/{m}/events` | `get_message_events` (`d/api.rs:2347-2352`) |
 | `GetMessage` | `/channels/{c}/messages/{m}` | **bot tokens only** (`d/message_lookup.rs:111-114`). For a user token the path is built only to validate the IDs (`d/message_lookup.rs:92-102`) |
+| `GetRecentMentions` (added after this measurement) | `/users/@me/mentions?[before=M&]limit=25&roles=true&everyone=true&feature=notifications-inbox` | the mentions inbox poll before an account round, user tokens only (`d/mentions_inbox.rs`; see [traffic-policy.md](traffic-policy.md), "Mentions inbox") |
 
 **Defined but never sent** (no non-test call site): `GetGuild`,
 `GetGuildActiveThreads`, `GetThread`, `ListPublicArchivedThreads`,
@@ -195,6 +196,36 @@ All variants are in `api/endpoints.rs:24-114`. Query strings are built in
 - **Wait budgets:** interactive requests may wait up to 10 s within a 25 s
   deadline; background requests up to 60 s within 90 s
   (`api/client.rs:55-68`).
+- **Request budget (opt-in, `api/request_budget.rs`):** a client built
+  `with_request_budget` admits every attempt, retries included, through two
+  token buckets: a burst refilled per minute, and an hourly allowance.
+  - An interactive attempt reserves its slot and waits for it within its
+    wait budget. If the wait would be longer, it is refused at once and
+    nothing is sent: `DiscordError::BridgeRateLimited`, which surfaces as
+    `error_source: "rate_limit"`, `code: "bridge_rate_limited"`,
+    `retryable: true` and `retry_after_ms`.
+  - A background attempt takes a token only above the reserves kept for
+    interactive calls. It never reserves ahead, and it waits or is refused
+    the same way.
+  - Retries count too: each attempt is admitted. A retry the budget refuses
+    after Discord answered 429 ends the request with that 429
+    (`rate_limited`), so `bridge_rate_limited` always means nothing was
+    sent.
+  - Refusals and waits are counted in the client metrics (`budget_refusals`,
+    `budget_waits`, `budget_wait_ms`). For the daemon's rates, see
+    [traffic-policy.md](traffic-policy.md).
+- **Coalescing:** identical requests in flight at the same time (same
+  priority, path and query) send one request and share its answer, error
+  included (`coalesced` in the metrics). If the request in flight is dropped,
+  a waiting caller sends its own.
+- **Freshness window (`d/fresh_answers.rs`):** `recent_messages`,
+  `messages_before` and `messages_after` keep Discord's answer for 10 s, the
+  web client's least spacing between two refetches of one channel. An
+  identical read within that time (same method, channel, cursor and limit)
+  sends nothing. It gets the same answer back, marked `source: "cache"`,
+  `stale: false`, `cache_reason: "answered_within_window"` and
+  `answered_ms_ago`. A channel the caller may no longer read is not answered
+  from memory. At most 64 answers are kept.
 - **After a rejection (since `d127527`):** after a 401 or a Gateway close
   4004, no new request starts until the process restarts
   (`api/client.rs:345-347`, `389`, `407-438`). Older builds kept sending

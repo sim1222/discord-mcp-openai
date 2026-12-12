@@ -54,7 +54,8 @@ pub struct ApiError {
     pub error_source: ErrorSource,
     /// Stable coarse code: `discord_error`, `not_found`, `forbidden`,
     /// `bot_only`, `credential_rejected`, `credential_superseded`,
-    /// `rate_limited`, `transport`,
+    /// `rate_limited`, `bridge_rate_limited` (the client's own request
+    /// budget refused it; nothing was sent), `transport`,
     /// `invalid_request`, `invalid_response`, `deadline_exceeded`,
     /// `write_forbidden`.
     pub code: &'static str,
@@ -110,6 +111,12 @@ impl ApiError {
     /// Whether this failure means Discord rejected the credential.
     pub fn is_credential_rejected(&self) -> bool {
         self.credential_rejection.is_some()
+    }
+
+    /// Whether the client's request budget refused the request before
+    /// anything was sent: neither Discord nor the resource failed.
+    pub fn is_bridge_rate_limited(&self) -> bool {
+        self.code == "bridge_rate_limited"
     }
 
     /// Whether Discord refused a token that had already been replaced: the
@@ -192,6 +199,19 @@ impl ApiError {
             DiscordError::RateLimited { retry_after } => Self {
                 error_source: ErrorSource::RateLimit,
                 code: "rate_limited",
+                http_status: None,
+                discord_code: None,
+                discord_message: None,
+                details: None,
+                retryable: true,
+                retry_after_ms: Some(ceil_millis(*retry_after)),
+                operation,
+                credential_rejection: None,
+                message: error.to_string(),
+            },
+            DiscordError::BridgeRateLimited { retry_after } => Self {
+                error_source: ErrorSource::RateLimit,
+                code: "bridge_rate_limited",
                 http_status: None,
                 discord_code: None,
                 discord_message: None,
@@ -373,6 +393,10 @@ pub struct ClientMetrics {
     rate_limit_pre_waits: AtomicU64,
     rate_limit_pre_wait_ms: AtomicU64,
     rate_limit_fast_fails: AtomicU64,
+    budget_refusals: AtomicU64,
+    budget_waits: AtomicU64,
+    budget_wait_ms: AtomicU64,
+    coalesced: AtomicU64,
     last_bucket_waits: Mutex<Vec<BucketWait>>,
 }
 
@@ -395,6 +419,13 @@ pub struct MetricsSnapshot {
     pub rate_limit_pre_waits: u64,
     pub rate_limit_pre_wait_ms: u64,
     pub rate_limit_fast_fails: u64,
+    /// Requests the request budget refused; none of them was sent.
+    pub budget_refusals: u64,
+    /// Requests that waited for the request budget before being sent.
+    pub budget_waits: u64,
+    pub budget_wait_ms: u64,
+    /// Requests answered by an identical request already in flight.
+    pub coalesced: u64,
     pub recent_waits: Vec<BucketWait>,
 }
 
@@ -423,6 +454,23 @@ impl ClientMetrics {
         self.rate_limit_fast_fails.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a request the request budget refused.
+    pub fn record_budget_refusal(&self) {
+        self.budget_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record waiting `wait` for the request budget.
+    pub fn record_budget_wait(&self, wait: Duration) {
+        self.budget_waits.fetch_add(1, Ordering::Relaxed);
+        self.budget_wait_ms
+            .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Record a request answered by an identical one in flight.
+    pub fn record_coalesced(&self) {
+        self.coalesced.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record a retry wait on `bucket` forced by a `429`.
     pub fn record_wait(&self, bucket: &str, wait: Duration) {
         self.rate_limit_waits.fetch_add(1, Ordering::Relaxed);
@@ -449,6 +497,10 @@ impl ClientMetrics {
             rate_limit_pre_waits: self.rate_limit_pre_waits.load(Ordering::Relaxed),
             rate_limit_pre_wait_ms: self.rate_limit_pre_wait_ms.load(Ordering::Relaxed),
             rate_limit_fast_fails: self.rate_limit_fast_fails.load(Ordering::Relaxed),
+            budget_refusals: self.budget_refusals.load(Ordering::Relaxed),
+            budget_waits: self.budget_waits.load(Ordering::Relaxed),
+            budget_wait_ms: self.budget_wait_ms.load(Ordering::Relaxed),
+            coalesced: self.coalesced.load(Ordering::Relaxed),
             recent_waits: self.last_bucket_waits.lock().expect("metrics lock").clone(),
         }
     }

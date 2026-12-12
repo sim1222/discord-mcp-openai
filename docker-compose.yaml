@@ -53,6 +53,9 @@ services:
       # How long the guild, channel and DM inventory answers from the cache
       # before Discord is asked again: <n>[s|m|h|d], 1s..365d.
       DISCORD_INVENTORY_REFRESH_INTERVAL: ${DISCORD_INVENTORY_REFRESH_INTERVAL:-24h}
+      # `on`: each account sync reads the mentions inbox before its round, at
+      # most once per 25 minutes. `off`: it never does.
+      DISCORD_MENTIONS_INBOX: ${DISCORD_MENTIONS_INBOX:-on}
       DISCORD_READER_SOCKET: /run/discord-reader/reader.sock
       DATABASE_URL: /data/discord.sqlite3
       RUST_LOG: info

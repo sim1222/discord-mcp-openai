@@ -48,6 +48,8 @@ pub(crate) struct AccountSyncOptions {
     pub(crate) session_inventory: Option<Value>,
     /// Targets a live session proves gone.
     pub(crate) known_gone: Option<Arc<dyn KnownGone>>,
+    /// The mentions inbox poll run before the round, when the daemon polls it.
+    pub(crate) mentions_inbox: Option<crate::mentions_inbox::MentionsInboxPolicy>,
 }
 
 /// A caller budget lowered to the daemon's ceiling.
@@ -90,6 +92,7 @@ impl Default for AccountSyncOptions {
             clamped: Vec::new(),
             session_inventory: None,
             known_gone: None,
+            mentions_inbox: None,
         }
     }
 }
@@ -249,6 +252,9 @@ enum PageError {
     /// Discord refused a token a Gateway READY had already replaced. The
     /// target or resource stays due and is blamed for nothing.
     CredentialSuperseded,
+    /// The bridge's own request budget refused the request before it was
+    /// sent. The job pauses; no target or discovery resource is blamed.
+    BridgeRateLimited(Value),
     /// This target or discovery resource failed; others may still succeed.
     Target(Value),
 }
@@ -284,6 +290,7 @@ impl PageError {
         match credential {
             Some(CredentialFailure::Rejected) => Self::CredentialRejected(payload),
             Some(CredentialFailure::Superseded) => Self::CredentialSuperseded,
+            None if payload["code"] == "bridge_rate_limited" => Self::BridgeRateLimited(payload),
             None => Self::Target(payload),
         }
     }
@@ -291,7 +298,9 @@ impl PageError {
     #[cfg(test)]
     fn into_payload(self) -> Value {
         match self {
-            Self::CredentialRejected(payload) | Self::Target(payload) => payload,
+            Self::CredentialRejected(payload)
+            | Self::BridgeRateLimited(payload)
+            | Self::Target(payload) => payload,
             Self::CredentialSuperseded => {
                 json!({"error_source":"discord","code":"credential_superseded","retryable":true})
             }
@@ -302,6 +311,12 @@ impl PageError {
 #[async_trait::async_trait]
 trait AccountSource: Send + Sync {
     async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, PageError>;
+
+    /// The wait after which the bridge's request budget would admit a page,
+    /// when a page asked for now would be refused unsent.
+    fn budget_refusal(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Job state the round reads and persists; every call may wait on the cache.
@@ -573,6 +588,10 @@ async fn collect_guild_inventory(
 }
 #[async_trait::async_trait]
 impl AccountSource for DiscordAccountSource {
+    fn budget_refusal(&self) -> Option<std::time::Duration> {
+        self.client.background_budget_refusal()
+    }
+
     async fn page(&self, target: &AccountTarget, limit: u8) -> Result<Vec<Message>, PageError> {
         let request = message_page_request(target, limit);
         let raw = self.client.execute_for_background(&request).await?;
@@ -906,8 +925,25 @@ async fn run_account_sync_inner(
             "account inventory refresh skipped"
         );
     }
+    let inbox = match &options.mentions_inbox {
+        Some(policy) if !state.cancelled(&id).await? => {
+            let poll = poll_mentions_inbox(source, &cache, &id, &user, policy);
+            Some(match options.execution_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, poll)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Ok(json!({"status":"paused","reason":"job_deadline_reached"}))
+                    })?,
+                None => poll.await?,
+            })
+        }
+        _ => None,
+    };
     let mut job = run_round(&state, source, job, &options).await?;
     let report = &mut job.progress;
+    if let Some(inbox) = inbox {
+        report["mentions_inbox"] = inbox;
+    }
     report["inventory_refresh_skipped"] = json!(refresh_skipped);
     report["skipped_known_gone"] = state.skipped.report();
     // Normal progress of a cycle split across rounds, not a reason to raise budgets.
@@ -920,6 +956,35 @@ async fn run_account_sync_inner(
     // The terminal status is written once, in the complete record.
     state.progress(&job).await?;
     Ok(job.progress)
+}
+
+/// Read the mentions inbox before the round, so channels with new mentions
+/// are read in it. Only a rejected credential stops the job.
+async fn poll_mentions_inbox(
+    source: &DiscordAccountSource,
+    cache: &JobCache,
+    id: &str,
+    user: &str,
+    policy: &crate::mentions_inbox::MentionsInboxPolicy,
+) -> Result<Value, AccountSyncError> {
+    let inbox = crate::mentions_inbox::DiscordMentions::new(
+        Arc::clone(&source.client),
+        Arc::clone(&source.channels),
+    );
+    let report = crate::mentions_inbox::poll(&inbox, cache, user, policy)
+        .await
+        .map_err(|rejected| AccountSyncError { data: rejected.0 })?;
+    tracing::info!(
+        job_id = id,
+        status = report["status"].as_str(),
+        pages = report["pages"].as_u64(),
+        mentions_new = report["mentions_new"].as_u64(),
+        stored = report["stored"].as_u64(),
+        channels_marked = report["channels_marked"].as_u64(),
+        channels_enrolled = report["channels_enrolled"].as_u64(),
+        "mentions inbox polled"
+    );
+    Ok(report)
 }
 
 /// Round progress is logged after this many attempted targets.
@@ -952,6 +1017,7 @@ async fn run_round(
     let mut attempted = 0;
     let mut saved = 0;
     let mut messages_saved = 0;
+    let mut pause_reason = None;
     job.status = "running".into();
     // A withheld candidate keeps the lane's turn, so its replacement comes from the same lane.
     while let Some(target) = schedule.next_in_turn() {
@@ -979,6 +1045,15 @@ async fn run_round(
             || remaining_messages == 0
             || !body_budget.reserve(1)
         {
+            job.status = "paused".into();
+            break;
+        }
+        // Recording an attempt would cost the target its turn for a page never sent.
+        if let Some(retry_after) = source.budget_refusal() {
+            let refusal = discord_api::DiscordError::BridgeRateLimited { retry_after };
+            pause_reason = Some(crate::credential::discord_failure(
+                &ApiError::from_discord_error(&refusal, None),
+            ));
             job.status = "paused".into();
             break;
         }
@@ -1113,6 +1188,11 @@ async fn run_round(
             }
             // Answered for a replaced token: the target stays due, unblamed.
             Err(PageError::CredentialSuperseded) => {}
+            // Never sent: the target stays due, unblamed, and the round waits.
+            Err(PageError::BridgeRateLimited(error)) => {
+                pause_reason = Some(error);
+                job.status = "paused".into();
+            }
             Err(PageError::Target(error)) => {
                 state
                     .fail(
@@ -1173,6 +1253,9 @@ async fn run_round(
     job.progress["identity_http_attempt_upper_bound"] = json!(options.identity_http_reservation);
     job.progress["budget_accounting"] = json!("conservative_maximum_client_retry_reservation");
     job.progress["cancel_actor"] = json!("unknown");
+    if let Some(reason) = pause_reason {
+        job.progress["pause_reason"] = reason;
+    }
     tracing::info!(
         job_id = job.job_id.as_str(),
         status = job.status.as_str(),
@@ -1852,6 +1935,12 @@ async fn discover_inventory(
             }
             // Answered for a replaced token: retried first, blamed for nothing.
             Err(PageError::CredentialSuperseded) => checkpoint.pending.push_front(task),
+            // Never sent: retried first next round, blamed for nothing.
+            Err(PageError::BridgeRateLimited(error)) => {
+                checkpoint.pending.push_front(task);
+                budget_blocked.push(error);
+                break;
+            }
             Err(PageError::Target(error)) => {
                 failed += 1;
                 let (guild_id, channel_id, parent_id) = match &task {
@@ -5095,6 +5184,191 @@ pub(crate) mod tests {
             checkpoint["pending"][0],
             json!({"GuildChannels":{"guild_id":"10"}})
         );
+    }
+
+    fn bridge_refusal() -> PageError {
+        let api = ApiError::from_discord_error(
+            &discord_api::DiscordError::BridgeRateLimited {
+                retry_after: std::time::Duration::from_secs(90),
+            },
+            Some("GET /channels/{channel.id}/messages".into()),
+        );
+        PageError::from(api)
+    }
+
+    struct RefusedSource {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for RefusedSource {
+        async fn page(&self, target: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            self.calls.lock().unwrap().push(target.channel_id.clone());
+            Err(bridge_refusal())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_the_bridge_budget_refuses_pauses_and_blames_no_target() {
+        assert!(matches!(bridge_refusal(), PageError::BridgeRateLimited(_)));
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let channels: Vec<_> = ["1", "2"]
+            .into_iter()
+            .map(|id| Channel {
+                id: id.into(),
+                kind: 1,
+                ..Default::default()
+            })
+            .collect();
+        store
+            .observe_account_targets("me", "g", &channels, "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+        let source = RefusedSource {
+            calls: Mutex::new(vec![]),
+        };
+        let job = run_round(&state, &source, job(), &AccountSyncOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(source.calls.lock().unwrap().len(), 1, "the round stopped");
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.progress["pause_reason"]["code"], "bridge_rate_limited");
+        assert_eq!(job.progress["pause_reason"]["retry_after_ms"], 90_000);
+        assert_eq!(job.progress["failures_total"], 0);
+        assert!(store
+            .account_gap_page("me", None, None, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .account_targets("me")
+            .unwrap()
+            .iter()
+            .all(|target| target.last_error.is_none() && target.history_status != "blocked"));
+    }
+
+    /// A source whose request budget would refuse any page now.
+    struct SpentBudgetSource {
+        calls: Mutex<usize>,
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for SpentBudgetSource {
+        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            *self.calls.lock().unwrap() += 1;
+            Err(bridge_refusal())
+        }
+        fn budget_refusal(&self) -> Option<std::time::Duration> {
+            Some(std::time::Duration::from_secs(120))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_the_budget_would_refuse_attempts_nothing_so_targets_keep_their_turn() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("me", "g", "2026-01-01")
+            .unwrap();
+        let channels = [Channel {
+            id: "1".into(),
+            kind: 1,
+            ..Default::default()
+        }];
+        store
+            .observe_account_targets("me", "g", &channels, "2026-01-01")
+            .unwrap();
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+        let source = SpentBudgetSource {
+            calls: Mutex::new(0),
+        };
+        let job = run_round(&state, &source, job(), &AccountSyncOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(*source.calls.lock().unwrap(), 0, "nothing was asked for");
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.progress["attempted"], 0);
+        assert_eq!(job.progress["pause_reason"]["code"], "bridge_rate_limited");
+        assert_eq!(job.progress["pause_reason"]["retry_after_ms"], 120_000);
+        let target = &store.account_targets("me").unwrap()[0];
+        assert!(target.last_attempt_at.is_none(), "the target kept its turn");
+    }
+
+    struct RefusedInventory {
+        channel_calls: Mutex<usize>,
+    }
+    #[async_trait::async_trait]
+    impl InventorySource for RefusedInventory {
+        async fn channel(&self, _: &str) -> Result<Channel, PageError> {
+            unreachable!("no explicit channel scope")
+        }
+        async fn guilds(&self, _: Option<String>) -> Result<Vec<Guild>, PageError> {
+            Ok(["10", "11"]
+                .into_iter()
+                .map(|id| Guild {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .collect())
+        }
+        async fn channels(&self, _: DiscordRequest) -> Result<Vec<Channel>, PageError> {
+            *self.channel_calls.lock().unwrap() += 1;
+            Err(bridge_refusal())
+        }
+        async fn threads(
+            &self,
+            _: &Channel,
+            _: Option<&str>,
+        ) -> Result<crate::thread_listing::ThreadPage, PageError> {
+            panic!("no parents")
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_the_bridge_budget_refuses_stops_keeps_the_task_first_and_blames_nothing() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut options = AccountSyncOptions::default();
+        options.scope.include_dms = false;
+        create_account_job(&store, "disc", "9").unwrap();
+        let source = RefusedInventory {
+            channel_calls: Mutex::new(0),
+        };
+        discover_inventory(
+            &source,
+            &JobCache::new(Arc::clone(&store)),
+            "disc",
+            "9",
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *source.channel_calls.lock().unwrap(),
+            1,
+            "discovery stopped"
+        );
+        let checkpoint = store
+            .account_discovery_checkpoint("9", &discovery_scope_key(&options.scope))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint["blocked"], json!([]));
+        assert_eq!(checkpoint["failures"], json!([]));
+        assert_eq!(
+            checkpoint["pending"][0],
+            json!({"GuildChannels":{"guild_id":"10"}})
+        );
+        assert_eq!(
+            checkpoint["pending"][1],
+            json!({"GuildChannels":{"guild_id":"11"}})
+        );
+        let inventory = store.account_inventory("9").unwrap().unwrap();
+        assert_eq!(
+            inventory.discovery["budget_blocked"][0]["code"],
+            "bridge_rate_limited"
+        );
+        assert!(store
+            .account_discovery_blocked_operations("9")
+            .unwrap()
+            .is_empty());
     }
 
     /// Answers every request with `401`, counting them.

@@ -935,10 +935,14 @@ only:
   "last_close": {"code": 4000, "reason": "…", "at": "…"},
   "heartbeat": {"opcode": 1, "interval_ms": 41250, "last_ack_at": "…"},
   "required_action_present": false,
-  "required_action_on_record": false,
-  "credential_rejected_on_record": false,
-  "hold_matches_current_token": null,
   "background_paused_by_required_action": false,
+  "holds": {
+    "required_action_on_record": false,
+    "credential_rejected_on_record": false,
+    "hold_matches_current_token": null,
+    "blocks": [],
+    "about": "Holds are records only an operator clears …"
+  },
   "last_event_at": "…",
   "events": {"READY": 1, "MESSAGE_CREATE": 120, "other": 30},
   "malformed_events": 0,
@@ -950,13 +954,19 @@ only:
 - `required_action_present` is `true`, `false`, or `null` while the session
   does not know (before READY, or after an unparsable one). Never the action
   itself (S10).
-- `required_action_on_record` is the value on record, read at startup and
+- `holds` gathers the records of §3.7 (since contract revision 13; revision
+  12 reported its first three fields at the top of `gateway_session`).
+  `blocks` lists what they stop: `gateway_identify` while any hold is on
+  record, plus `background_rounds` while a required action is. `about` says
+  that a hold does not judge the current token's REST access; the top-level
+  `credential` does.
+- `holds.required_action_on_record` is the value on record, read at startup and
   kept current by what this process learned (§3.7): while it is, no
   IDENTIFY is sent in any mode, with any token, and rounds stay paused;
   `background_paused_by_required_action` says whether rounds are paused now.
-- `credential_rejected_on_record` says whether a credential rejection is on
+- `holds.credential_rejected_on_record` says whether a credential rejection is on
   record: while it is, no IDENTIFY is sent in any mode, with any token
-  (§3.7). `hold_matches_current_token`
+  (§3.7). `holds.hold_matches_current_token`
   is `true` when the recorded fingerprint is that of the token in the secret
   file now, `false` when it is another one's, and `null` without a rejection
   or without a recorded fingerprint. An unreadable hold counts as on record,
@@ -1021,8 +1031,8 @@ working; the `on_demand` one-shot is refused (§3.7).
 | Field | `persistent` | Other modes |
 |---|---|---|
 | `gateway_observation` | `persistent` | `on_demand` / `disabled` (was `enabled` / `disabled`) |
-| `gateway_session` | §8.1 | `{"mode","state":null}` plus the four hold fields of §8.1 |
-| `events.mode` | `persistent_session` | `on_demand_ready_snapshot` |
+| `gateway_session` | §8.1 | `{"mode","state":null}` plus `background_paused_by_required_action` and `holds` (revision 13; revision 12 had the three hold fields at the top) |
+| `events.mode` | `persistent_session` | `on_demand_ready_snapshot`; `none` with `disabled` (revision 13) |
 | `events.continuous_subscription` | `false`; `continuous_session: true` | `false`, `continuous_session: false` |
 | `events.reason` | `guild_subscriptions_not_sent` | unchanged |
 | `client_afk` | `identify_presence` = the away form; `presence_updates_sent:false`; `reason:"identify_presence_only"` | unchanged |
@@ -1046,7 +1056,7 @@ space again.
 **Staged rollout (README), with stop criteria (S17):**
 
 1. **Stage 1:** deploy with `DISCORD_GATEWAY_OBSERVATION=disabled`. Check that
-   `tool_contract_revision` is 12, `gateway_observation` is `disabled` and
+   `tool_contract_revision` is 12 or later (13 since the request budget), `gateway_observation` is `disabled` and
    `gateway_session.state` is `null`. Stage 1 runs **at least 7 days with the
    token alive** before stage 2.
 2. **Stage 2,** only with the user's explicit go-ahead: set `persistent` and
