@@ -29,6 +29,7 @@ pub mod error;
 pub(crate) mod gateway_protocol;
 pub mod gateway_session;
 pub mod rate_limit;
+pub mod request_budget;
 #[cfg(test)]
 mod test_log;
 pub mod types;
@@ -39,3 +40,4 @@ pub use credential::{CredentialRejection, CredentialStatus, RejectionEvidence};
 pub use endpoints::DiscordRequest;
 pub use error::{ApiError, BucketWait, ClientMetrics, ErrorSource, MetricsSnapshot};
 pub use rate_limit::RequestPriority;
+pub use request_budget::{RequestBudget, RequestBudgetConfig};

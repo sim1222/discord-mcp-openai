@@ -195,6 +195,24 @@ All variants are in `api/endpoints.rs:24-114`. Query strings are built in
 - **Wait budgets:** interactive requests may wait up to 10 s within a 25 s
   deadline; background requests up to 60 s within 90 s
   (`api/client.rs:55-68`).
+- **Request budget (opt-in, `api/request_budget.rs`):** a client built
+  `with_request_budget` admits every attempt, retries included, through two
+  token buckets: a burst refilled per minute, and an hourly allowance.
+  - An interactive attempt reserves its slot and waits for it within its
+    wait budget. If the wait would be longer, it is refused at once and
+    nothing is sent: `DiscordError::BridgeRateLimited`, which surfaces as
+    `error_source: "rate_limit"`, `code: "bridge_rate_limited"`,
+    `retryable: true` and `retry_after_ms`.
+  - A background attempt takes a token only above the reserves kept for
+    interactive calls. It never reserves ahead, and it waits or is refused
+    the same way.
+  - Refusals and waits are counted in the client metrics (`budget_refusals`,
+    `budget_waits`, `budget_wait_ms`). For the daemon's rates, see
+    [traffic-policy.md](traffic-policy.md).
+- **Coalescing:** identical requests in flight at the same time (same
+  priority, path and query) send one request and share its answer, error
+  included (`coalesced` in the metrics). If the request in flight is dropped,
+  a waiting caller sends its own.
 - **After a rejection (since `d127527`):** after a 401 or a Gateway close
   4004, no new request starts until the process restarts
   (`api/client.rs:345-347`, `389`, `407-438`). Older builds kept sending

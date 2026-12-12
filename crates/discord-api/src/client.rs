@@ -28,7 +28,11 @@ use crate::{
         RateLimitError, RateLimiter, RequestPriority, WaitBudget, DEFAULT_MAX_CONCURRENT_REQUESTS,
         MAX_COOLDOWN,
     },
+    request_budget::{Admission, RequestBudget},
 };
+
+/// The answer an identical request in flight shares with its followers.
+type SharedAnswer = Option<Result<Value, DiscordError>>;
 
 /// Maximum number of attempts for one logical request (rate limit retries).
 const MAX_ATTEMPTS: u32 = 3;
@@ -111,7 +115,7 @@ impl serde::Serialize for Token {
 }
 
 /// Errors from the Discord client. None of these ever carry the credential.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DiscordError {
     #[error("write HTTP method {0} is forbidden: this client is read-only")]
     WriteMethodForbidden(String),
@@ -143,6 +147,9 @@ pub enum DiscordError {
     CredentialSuperseded { discord_code: Option<i64> },
     #[error("discord api rate limited; retry after {retry_after:?}")]
     RateLimited { retry_after: Duration },
+    /// The client's request budget refused the request; nothing was sent.
+    #[error("request not sent: the bridge's request budget is spent; retry after {retry_after:?}")]
+    BridgeRateLimited { retry_after: Duration },
     #[error("discord request exceeded its {0:?} deadline")]
     DeadlineExceeded(Duration),
     #[error("rate limit error: {0}")]
@@ -189,6 +196,35 @@ pub struct DiscordClient {
     gateway_session_started: std::sync::atomic::AtomicBool,
     /// Where a rejection that REST meets is recorded, if anywhere.
     holds: Option<Arc<dyn crate::gateway_session::HoldLedger>>,
+    /// Shapes every request, when set.
+    budget: Option<RequestBudget>,
+    /// Requests in flight, by priority and URL: an identical request waits
+    /// for their answer instead of sending its own.
+    in_flight: std::sync::Mutex<
+        std::collections::HashMap<String, tokio::sync::watch::Receiver<SharedAnswer>>,
+    >,
+}
+
+/// Removes a leader's in-flight entry when it finishes or is dropped.
+struct InFlightEntry<'a> {
+    client: &'a DiscordClient,
+    key: String,
+}
+
+impl Drop for InFlightEntry<'_> {
+    fn drop(&mut self) {
+        self.client
+            .in_flight
+            .lock()
+            .expect("in-flight lock")
+            .remove(&self.key);
+    }
+}
+
+/// Whether a request sends, or waits for an identical one in flight.
+enum Role {
+    Leader(tokio::sync::watch::Sender<SharedAnswer>),
+    Follower(tokio::sync::watch::Receiver<SharedAnswer>),
 }
 
 impl fmt::Debug for DiscordClient {
@@ -244,7 +280,22 @@ impl DiscordClient {
             profile,
             gateway_session_started: std::sync::atomic::AtomicBool::new(false),
             holds: None,
+            budget: None,
+            in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// Send every later request within `budget`. A request the budget
+    /// refuses fails with [`DiscordError::BridgeRateLimited`] and is never
+    /// sent.
+    pub fn with_request_budget(mut self, budget: RequestBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// The request budget, when one shapes this client's requests.
+    pub fn request_budget(&self) -> Option<&RequestBudget> {
+        self.budget.as_ref()
     }
 
     /// Record in `holds` a credential rejection that a REST request meets,
@@ -368,11 +419,94 @@ impl DiscordClient {
 
         let policy = RequestPolicy::for_priority(priority);
         let deadline = Instant::now() + policy.deadline;
-        let budget = WaitBudget::new(policy.max_wait, deadline);
-        let attempts = self.attempt_all(req, &path, priority, policy.deadline, budget);
-        match tokio::time::timeout_at(deadline, attempts).await {
-            Ok(result) => result,
-            Err(_) => Err(DiscordError::DeadlineExceeded(policy.deadline)),
+        let key = format!("{} {path}?{:?}", priority.as_str(), req.query());
+        loop {
+            match self.join(&key) {
+                Role::Leader(answer) => {
+                    let _entry = InFlightEntry {
+                        client: self,
+                        key: key.clone(),
+                    };
+                    let budget = WaitBudget::new(policy.max_wait, deadline);
+                    let attempts = self.attempt_all(req, &path, priority, policy.deadline, budget);
+                    let result = match tokio::time::timeout_at(deadline, attempts).await {
+                        Ok(result) => result,
+                        Err(_) => Err(DiscordError::DeadlineExceeded(policy.deadline)),
+                    };
+                    let _ = answer.send(Some(result.clone()));
+                    return result;
+                }
+                Role::Follower(mut answer) => {
+                    let shared = tokio::time::timeout_at(deadline, async {
+                        loop {
+                            if let Some(result) = answer.borrow_and_update().clone() {
+                                return Some(result);
+                            }
+                            if answer.changed().await.is_err() {
+                                return answer.borrow().clone();
+                            }
+                        }
+                    })
+                    .await;
+                    match shared {
+                        Ok(Some(result)) => {
+                            self.metrics.record_coalesced();
+                            return result;
+                        }
+                        // The request in flight was dropped unanswered: send this one.
+                        Ok(None) => continue,
+                        Err(_) => return Err(DiscordError::DeadlineExceeded(policy.deadline)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lead the request `key`, or follow an identical one in flight.
+    fn join(&self, key: &str) -> Role {
+        let mut in_flight = self.in_flight.lock().expect("in-flight lock");
+        if let Some(answer) = in_flight.get(key) {
+            return Role::Follower(answer.clone());
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        in_flight.insert(key.to_owned(), receiver);
+        Role::Leader(sender)
+    }
+
+    /// Wait until the request budget admits one attempt, or refuse it.
+    async fn admit(
+        &self,
+        route: &str,
+        priority: RequestPriority,
+        wait: &mut WaitBudget,
+    ) -> Result<(), DiscordError> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        loop {
+            let (pause, admitted) = match budget.admit(priority, wait.room()) {
+                Ok(Admission::SendAfter(pause)) => (pause, true),
+                Ok(Admission::AskAgainAfter(pause)) => (pause, false),
+                Err(retry_after) => {
+                    self.metrics.record_budget_refusal();
+                    info!(
+                        route,
+                        priority = priority.as_str(),
+                        retry_after_ms = retry_after.as_millis() as u64,
+                        "request budget spent; request not sent"
+                    );
+                    return Err(DiscordError::BridgeRateLimited { retry_after });
+                }
+            };
+            if !pause.is_zero() {
+                wait.wait(pause)
+                    .await
+                    .map_err(|_| DiscordError::BridgeRateLimited { retry_after: pause })?;
+                self.metrics.record_budget_wait(pause);
+            }
+            if admitted {
+                return Ok(());
+            }
         }
     }
 
@@ -390,6 +524,7 @@ impl DiscordClient {
         let query = req.query();
 
         for attempt in 1..=MAX_ATTEMPTS {
+            self.admit(&route, priority, &mut budget).await?;
             let spent_before = budget.spent();
             let acquired = self.rate.acquire(&key, priority, &mut budget).await;
             self.note_pre_wait(&route, priority, budget.spent() - spent_before);
@@ -850,6 +985,7 @@ mod tests {
         use super::*;
         use crate::account_observation::test_gateway;
         use crate::gateway_session::Hold;
+        use crate::request_budget::{RequestBudget, RequestBudgetConfig};
         use std::{collections::BTreeMap, sync::Mutex};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
@@ -993,6 +1129,173 @@ mod tests {
                 after: None,
                 around: None,
             }
+        }
+
+        fn budgeted(
+            mock: &MockDiscord,
+            burst: u32,
+            per_minute: u32,
+            per_hour: u32,
+        ) -> DiscordClient {
+            mock.client_as(TokenKind::User)
+                .with_request_budget(RequestBudget::new(RequestBudgetConfig {
+                    burst,
+                    per_minute,
+                    per_hour,
+                    background_burst_reserve: 0,
+                    background_hour_reserve: 0,
+                }))
+        }
+
+        #[tokio::test]
+        async fn requests_the_budget_refuses_never_reach_discord() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            // The next hourly token is 30 minutes away.
+            let client = budgeted(&mock, 2, 1, 2);
+            for id in ["1", "2"] {
+                client.execute(messages(id)).await.unwrap();
+            }
+            let started = Instant::now();
+            for id in ["3", "4", "5"] {
+                let error = client.execute_for(&messages(id)).await.unwrap_err();
+                assert_eq!(error.code, "bridge_rate_limited");
+                assert!(error.is_bridge_rate_limited());
+                assert_eq!(error.error_source, crate::ErrorSource::RateLimit);
+                assert!(error.retryable);
+                assert_eq!(error.http_status, None);
+                let retry = error.retry_after_ms.unwrap();
+                assert!((1_799_000..=1_800_000).contains(&retry), "{retry}");
+                assert!(!error.message.contains(SECRET));
+            }
+            let error = client
+                .execute_for_background(&messages("6"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.code, "bridge_rate_limited",
+                "the wait exceeds background's budget too"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "refused at once"
+            );
+            assert_eq!(mock.total_hits(), 2);
+            assert_eq!(client.metrics().snapshot().budget_refusals, 4);
+        }
+
+        #[tokio::test]
+        async fn requests_wait_their_turn_when_the_budget_allows_it() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            // One request every 100 ms after the first.
+            let client = budgeted(&mock, 1, 600, 1000);
+            let started = Instant::now();
+            for id in ["1", "2", "3"] {
+                client.execute_background(messages(id)).await.unwrap();
+            }
+            for id in ["4", "5"] {
+                client.execute(messages(id)).await.unwrap();
+            }
+            assert!(started.elapsed() >= Duration::from_millis(390));
+            assert_eq!(mock.total_hits(), 5);
+            let metrics = client.metrics().snapshot();
+            assert_eq!(metrics.budget_refusals, 0);
+            assert!(metrics.budget_waits >= 4, "{metrics:?}");
+        }
+
+        #[tokio::test]
+        async fn a_client_without_a_budget_is_not_shaped() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            for id in 0..20 {
+                mock.client
+                    .execute(messages(&id.to_string()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(mock.total_hits(), 20);
+            assert!(mock.client.request_budget().is_none());
+        }
+
+        #[tokio::test]
+        async fn identical_concurrent_requests_send_one_and_share_its_answer() {
+            let mock = MockDiscord::start(|path| match path {
+                "/channels/2/messages" => {
+                    http(403, &[], r#"{"message":"Missing Access","code":50001}"#)
+                }
+                _ => http(200, &[], r#"[{"id":"9"}]"#),
+            })
+            .await;
+            let client = &mock.client;
+            let (first, second, other) = tokio::join!(
+                client.execute(messages("1")),
+                client.execute(messages("1")),
+                client.execute(messages("3")),
+            );
+            assert_eq!(first.unwrap(), second.unwrap());
+            other.unwrap();
+            assert_eq!(mock.hits("/channels/1/messages"), 1);
+            assert_eq!(mock.hits("/channels/3/messages"), 1);
+
+            let denied = messages("2");
+            let (first, second) =
+                tokio::join!(client.execute_for(&denied), client.execute_for(&denied));
+            assert_eq!(first.unwrap_err(), second.unwrap_err());
+            assert_eq!(mock.hits("/channels/2/messages"), 1);
+            assert_eq!(client.metrics().snapshot().coalesced, 2);
+
+            // Finished requests are not reused: the next one is sent.
+            client.execute(messages("1")).await.unwrap();
+            assert_eq!(mock.hits("/channels/1/messages"), 2);
+        }
+
+        #[tokio::test]
+        async fn requests_of_another_priority_are_not_coalesced() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            let client = &mock.client;
+            let (first, second) = tokio::join!(
+                client.execute(messages("1")),
+                client.execute_background(messages("1")),
+            );
+            first.unwrap();
+            second.unwrap();
+            assert_eq!(mock.hits("/channels/1/messages"), 2);
+        }
+
+        #[tokio::test]
+        async fn a_follower_sends_its_own_request_when_the_one_in_flight_is_dropped() {
+            let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&answered);
+            let mock = MockDiscord::start_with(move |_| {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // The first request never gets an answer.
+                    Reply {
+                        bytes: String::new(),
+                        hold_open: true,
+                    }
+                } else {
+                    Reply {
+                        bytes: http(200, &[], "[]"),
+                        hold_open: false,
+                    }
+                }
+            })
+            .await;
+            let mut leader = Box::pin(mock.client.execute(messages("1")));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while mock.total_hits() == 0 {
+                    assert!(futures::poll!(&mut leader).is_pending());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the first request reaches the server");
+            let mut follower = Box::pin(mock.client.execute(messages("1")));
+            assert!(futures::poll!(&mut follower).is_pending());
+            drop(leader);
+            let answer = tokio::time::timeout(Duration::from_secs(5), follower)
+                .await
+                .expect("the follower must not wait for a dropped request");
+            assert_eq!(answer.unwrap(), serde_json::json!([]));
+            assert_eq!(mock.total_hits(), 2);
         }
 
         #[tokio::test]

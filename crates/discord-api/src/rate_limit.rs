@@ -79,6 +79,13 @@ impl WaitBudget {
         }
     }
 
+    /// The longest wait [`WaitBudget::check`] still accepts.
+    pub fn room(&self) -> Duration {
+        let until_deadline = self.deadline.saturating_duration_since(Instant::now());
+        self.remaining
+            .min(until_deadline.saturating_sub(Duration::from_millis(5)))
+    }
+
     /// Total cooldown time waited so far.
     pub fn spent(&self) -> Duration {
         self.spent
@@ -322,7 +329,7 @@ impl Default for RateLimiter {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum RateLimitError {
     #[error("rate limiter is shutting down")]
     ShuttingDown,
