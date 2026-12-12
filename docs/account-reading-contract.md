@@ -1226,10 +1226,11 @@ Request counts before and after are in [traffic-policy.md](traffic-policy.md).
 ### Mentions inbox
 
 With `DISCORD_MENTIONS_INBOX=on` (the default) and a user token, each
-`start_account_sync` job that is not a dry run reads
+`start_account_sync` job reads
 `GET /users/@me/mentions` before its round. It reads in the web
 notification inbox's form, at most once per 25 minutes per account, at
-background priority and within the request budget. The request shape,
+background priority and within the request budget. A dry run, or a job
+scoped by `guild_ids` or `channel_ids`, reads none. The request shape,
 cadence and limits are in [traffic-policy.md](traffic-policy.md), "Mentions
 inbox".
 

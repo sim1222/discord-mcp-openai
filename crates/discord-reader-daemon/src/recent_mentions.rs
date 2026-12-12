@@ -127,6 +127,7 @@ struct InboxPage<'a> {
     newest_candidate: Option<String>,
     /// Continue below this ID once every candidate is consumed (visit budget exhausted).
     visited_floor: Option<String>,
+    mentions_inbox: Option<Value>,
 }
 
 impl InboxPage<'_> {
@@ -140,7 +141,7 @@ impl InboxPage<'_> {
         cursor: Option<&String>,
         visit_budget_exhausted: bool,
     ) -> Value {
-        json!({
+        let mut response = json!({
             "mentions":self.mentions,
             "source":"cache",
             "complete":false,
@@ -163,7 +164,11 @@ impl InboxPage<'_> {
             "read_state_evaluated":false,
             "read_status_reason":"not_observed_by_fast_path",
             "excluded_kinds":["role","everyone","dm_without_direct_mention","self_authored"],
-        })
+        });
+        if let Some(inbox) = &self.mentions_inbox {
+            response["mentions_inbox"] = inbox.clone();
+        }
+        response
     }
 }
 
@@ -209,10 +214,14 @@ fn preview(view: &MessageView, candidate: &RecentMessageCandidate, matched_by: &
     })
 }
 
+/// One page of cached direct mentions and replies. `mentions_inbox`, the
+/// inbox poll's coverage when there is one, is part of the answer and of its
+/// byte limit.
 pub(crate) fn page(
     source: &impl RecentMessageReader,
     user: &str,
     request: Request,
+    mentions_inbox: Option<Value>,
 ) -> Result<Value, Error> {
     request.validate()?;
     let started = Instant::now();
@@ -237,6 +246,7 @@ pub(crate) fn page(
         newest_candidate: newest_visited
             .or_else(|| candidates.first().map(|candidate| candidate.row.id.clone())),
         visited_floor,
+        mentions_inbox,
     };
     for candidate in candidates.iter().take(SCAN_LIMIT) {
         if started.elapsed() >= Duration::from_secs(2) {
@@ -437,13 +447,13 @@ mod tests {
         let mut rows: Vec<_> = (3..=203).map(|id| candidate(id, false)).collect();
         rows.push(candidate(2, true));
         let source = Cached(rows);
-        let first = page(&source, "7", request(20)).unwrap();
+        let first = page(&source, "7", request(20), None).unwrap();
         assert_eq!(first["mentions"], json!([]));
         assert_eq!(first["scanned"], 200);
         assert_eq!(first["has_more"], true);
         let mut next = request(20);
         next.before_message_id = Some(first["next_before_message_id"].as_str().unwrap().into());
-        let last = page(&source, "7", next).unwrap();
+        let last = page(&source, "7", next, None).unwrap();
         assert_eq!(last["mentions"][0]["id"], "2");
         assert_eq!(last["has_more"], false);
         assert_eq!(last["complete"], false);
@@ -452,7 +462,7 @@ mod tests {
     #[test]
     fn count_limit_never_consumes_the_first_match_of_the_next_page() {
         let source = Cached((2..=5).map(|id| candidate(id, true)).collect());
-        let first = page(&source, "7", request(2)).unwrap();
+        let first = page(&source, "7", request(2), None).unwrap();
         assert_eq!(
             first["mentions"]
                 .as_array()
@@ -464,7 +474,7 @@ mod tests {
         );
         let mut next = request(2);
         next.before_message_id = Some(first["next_before_message_id"].as_str().unwrap().into());
-        let last = page(&source, "7", next).unwrap();
+        let last = page(&source, "7", next, None).unwrap();
         assert_eq!(
             last["mentions"]
                 .as_array()
@@ -475,6 +485,20 @@ mod tests {
             ["3", "2"]
         );
         assert_eq!(last["has_more"], false);
+    }
+
+    #[test]
+    fn the_inbox_coverage_counts_toward_the_byte_limit() {
+        let mut rows: Vec<_> = (2..=51).map(|id| candidate(id, true)).collect();
+        for row in &mut rows {
+            edit_metadata(row, |value| value["content"] = json!("x".repeat(1024)));
+        }
+        let source = Cached(rows);
+        let inbox = json!({"enabled": true, "note": "y".repeat(2048)});
+        let result = page(&source, "7", request(50), Some(inbox.clone())).unwrap();
+        assert_eq!(result["mentions_inbox"], inbox);
+        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_RESPONSE_BYTES);
+        assert_eq!(result["has_more"], true);
     }
 
     #[test]
@@ -489,7 +513,7 @@ mod tests {
         let mut req = request(50);
         let mut all = Vec::new();
         loop {
-            let result = page(&source, "7", req.clone()).unwrap();
+            let result = page(&source, "7", req.clone(), None).unwrap();
             assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_RESPONSE_BYTES);
             for hit in result["mentions"].as_array().unwrap() {
                 all.push(hit["id"].as_str().unwrap().to_owned());
@@ -509,7 +533,7 @@ mod tests {
         edit_metadata(&mut unicode, |value| {
             value["content"] = json!("猫🦀".repeat(300))
         });
-        let result = page(&Cached(vec![unicode]), "7", request(1)).unwrap();
+        let result = page(&Cached(vec![unicode]), "7", request(1), None).unwrap();
         assert_eq!(
             result["mentions"][0]["preview"]
                 .as_str()
@@ -558,6 +582,7 @@ mod tests {
             ]),
             "7",
             request(20),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -592,7 +617,7 @@ mod tests {
         store
             .persist_account_exclusions("7", &["31".into()], &[], "2026-01-01")
             .unwrap();
-        let result = page(&store, "7", request(20)).unwrap();
+        let result = page(&store, "7", request(20), None).unwrap();
         assert_eq!(result["mentions"].as_array().unwrap().len(), 1);
         assert_eq!(result["mentions"][0]["id"], "100");
         assert_eq!(result["has_more"], false);
@@ -605,14 +630,14 @@ mod tests {
     #[test]
     fn an_exhausted_visit_budget_continues_below_the_visited_floor() {
         let source = VisitBudget { floor: "700" };
-        let first = page(&source, "7", request(20)).unwrap();
+        let first = page(&source, "7", request(20), None).unwrap();
         assert_eq!(first["mentions"][0]["id"], "800");
         assert_eq!(first["has_more"], true);
         assert_eq!(first["visit_budget_exhausted"], true);
         assert_eq!(first["next_before_message_id"], "700");
         let mut next = request(20);
         next.before_message_id = Some("700".into());
-        let last = page(&source, "7", next).unwrap();
+        let last = page(&source, "7", next, None).unwrap();
         assert_eq!(last["mentions"][0]["id"], "5");
         assert_eq!(last["has_more"], false);
     }
@@ -632,16 +657,16 @@ mod tests {
             let mut req = request(20);
             req.since_message_id = invalid.into();
             assert!(matches!(
-                page(&Never, "7", req),
+                page(&Never, "7", req, None),
                 Err(Error::InvalidParams(_))
             ));
         }
         for limit in [0, 51] {
-            assert!(page(&Never, "7", request(limit)).is_err());
+            assert!(page(&Never, "7", request(limit), None).is_err());
         }
         let mut req = request(20);
         req.before_message_id = Some("1".into());
-        assert!(page(&Never, "7", req).is_err());
+        assert!(page(&Never, "7", req, None).is_err());
     }
 
     #[test]
@@ -657,7 +682,7 @@ mod tests {
         let mut req = request(20);
         req.guild_id = Some("30".into());
         req.channel_id = Some("20".into());
-        let result = page(&source, "7", req).unwrap();
+        let result = page(&source, "7", req, None).unwrap();
         assert_eq!(result["mentions"].as_array().unwrap().len(), 1);
         assert_eq!(result["mentions"][0]["id"], "2");
     }

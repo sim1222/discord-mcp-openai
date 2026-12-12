@@ -247,11 +247,11 @@ async fn run_poll(
                 break;
             }
         };
-        pages += 1;
         if let Some(invalid) = invalid_page(&page) {
             error = Some(invalid);
             break;
         }
+        pages += 1;
         page.sort_by_key(|message| std::cmp::Reverse(snowflake(&message.id)));
         reached_mark = mark.is_some_and(|mark| page.iter().any(|m| snowflake(&m.id) <= mark));
         short_page = page.len() < usize::from(RECENT_MENTIONS_PAGE);
@@ -391,12 +391,24 @@ async fn save_mentions(
             outcome.withheld += messages.len();
             continue;
         }
+        // Messages may omit their guild: the channel's own guild and parent decide.
+        let excludes = |channel: &Channel| {
+            channel
+                .guild_id
+                .as_ref()
+                .is_some_and(|guild| excluded_guilds.contains(guild))
+                || channel
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|parent| excluded_channels.contains(parent))
+        };
         let id = channel_id.to_owned();
-        let known = cache
-            .read(move |store| store.cached_channel(&id))
-            .await?
-            .is_some();
-        if !known {
+        let known = cache.read(move |store| store.cached_channel(&id)).await?;
+        if known.as_ref().is_some_and(excludes) {
+            outcome.withheld += messages.len();
+            continue;
+        }
+        if known.is_none() {
             if !lookups_open || outcome.lookups >= policy.max_channel_lookups {
                 outcome
                     .deferred
@@ -405,6 +417,10 @@ async fn save_mentions(
             }
             outcome.lookups += 1;
             match source.channel(channel_id).await {
+                Ok(channel) if excludes(&channel) => {
+                    outcome.withheld += messages.len();
+                    continue;
+                }
                 Ok(channel) => {
                     let owner = user.to_owned();
                     outcome.channels_enrolled += cache

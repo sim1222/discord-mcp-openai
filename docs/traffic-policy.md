@@ -210,8 +210,15 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   mentions arrive over the Gateway. The daemon's cadence is therefore that
   of **a person reopening the app about twice an hour**, not that of a
   client left open.
-- There is no poll on a dry run, for a bot token (bots have no inbox), or
-  with `DISCORD_MENTIONS_INBOX=off`.
+- There is no poll in these cases:
+  - a dry run;
+  - a bot token (bots have no inbox);
+  - a job scoped by `guild_ids` or `channel_ids`, which reads only what the
+    caller named;
+  - `DISCORD_MENTIONS_INBOX=off`.
+- The poll counts against the job's `max_duration_seconds`. If the deadline
+  passes during the poll, the poll stops and the job pauses, as it does
+  wherever the deadline finds it.
 
 **How far.**
 
@@ -245,6 +252,13 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
 - Mentions in excluded guilds and channels (`account_exclusions`) are never
   saved, nor are mentions in channels the execution policy withholds. Both
   are counted in `withheld`.
+  - The channel's own guild and parent decide, because a message may omit
+    its guild.
+  - A looked-up channel in an excluded guild, or under an excluded parent,
+    is not enrolled.
+- A saved mention leaves the channel's checkpoint and coverage as they were.
+  The round and `list_changed_channels` still see the messages between the
+  last page read and the mention as unread.
 - A rejected credential stops the job, as any other round request does. Any
   other failure goes into the report, and the round still runs.
 
@@ -265,7 +279,8 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   - `last_attempt_at`, `last_success_at` and `newest_mention_id`;
   - `covered_from_id`, `covers_oldest`, `last_status` and `includes`.
 
-  A mention newer than `newest_mention_id` may not be in the cache yet.
+  A mention newer than `newest_mention_id` may not be in the cache yet. In
+  `list_recent_mentions`, the object counts toward the 12 KiB limit.
 - `get_capabilities` reports `traffic_policy.mentions_inbox`. It also sets
   `mentions_inbox_polled` on `list_mentions` and `list_recent_mentions`.
 - The poll's state is kept per account in the store

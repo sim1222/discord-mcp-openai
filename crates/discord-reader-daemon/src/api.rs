@@ -998,12 +998,13 @@ impl DaemonApi {
         use crate::recent_mentions::Error;
         let inbox = self.mentions_inbox_policy();
         let result = cache_task::run(&self.store, budget, move |store| {
-            let mut page = crate::recent_mentions::page(store, &user, params);
-            if let Ok(page) = &mut page {
-                page["mentions_inbox"] =
-                    crate::mentions_inbox::coverage(store, &user, inbox.as_ref())?;
-            }
-            Ok(page)
+            let coverage = crate::mentions_inbox::coverage(store, &user, inbox.as_ref())?;
+            Ok(crate::recent_mentions::page(
+                store,
+                &user,
+                params,
+                Some(coverage),
+            ))
         })
         .await
         .map_err(Error::Cache)
@@ -2282,7 +2283,10 @@ impl ReaderApi for DaemonApi {
             options.session_inventory = live.inventory_skip(&user, Utc::now());
             options.known_gone = live.known_gone(Utc::now());
         }
-        options.mentions_inbox = self.mentions_inbox_policy();
+        // A scoped job reads only what the caller named.
+        let whole_account =
+            options.scope.guild_ids.is_none() && options.scope.channel_ids.is_none();
+        options.mentions_inbox = self.mentions_inbox_policy().filter(|_| whole_account);
         let job = self.account_jobs.start(&id);
         let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
         let (client, channels) = (Arc::clone(&self.client), Arc::clone(&self.channels));
@@ -3293,14 +3297,20 @@ pub(crate) mod tests {
     }
 
     async fn finished_account_sync(api: &DaemonApi) -> Value {
-        let started = api
-            .start_account_sync(AccountSyncParams {
+        settled_account_sync(
+            api,
+            AccountSyncParams {
                 max_duration_seconds: Some(600),
                 refresh_inventory: true,
                 ..Default::default()
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+    }
+
+    /// Start a job with `params` and return its progress once it settles.
+    async fn settled_account_sync(api: &DaemonApi, params: AccountSyncParams) -> Value {
+        let started = api.start_account_sync(params).await.unwrap();
         let id = started["job_id"].as_str().unwrap().to_owned();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -3312,7 +3322,7 @@ pub(crate) mod tests {
                 // terminal status is visible (§12).
                 if matches!(
                     progress["progress"]["status"].as_str(),
-                    Some("finished" | "partial" | "failed")
+                    Some("finished" | "partial" | "failed" | "paused")
                 ) && api.account_sync_lock.try_lock().is_ok()
                 {
                     break progress;
@@ -3442,6 +3452,84 @@ pub(crate) mod tests {
             "{second}"
         );
         assert!(!mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/users/@me/mentions")));
+    }
+
+    /// [`scheduled_discord`] with a mentions inbox that answers an empty
+    /// page after `delay`.
+    fn scheduled_discord_with_inbox(delay: std::time::Duration) -> Route {
+        let scheduled = scheduled_discord();
+        Arc::new(move |line: String| {
+            if line.contains("/users/@me/mentions") {
+                return Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    (200, "[]".to_string())
+                });
+            }
+            scheduled(line)
+        })
+    }
+
+    fn inbox_on(api: DaemonApi) -> DaemonApi {
+        api.with_traffic_policy(crate::TrafficPolicy {
+            mentions_inbox: crate::MentionsInbox::On,
+            ..crate::TrafficPolicy::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_scoped_round_leaves_the_mentions_inbox_alone() {
+        let mock = spawn_routed_mock(scheduled_discord_with_inbox(Duration::ZERO)).await;
+        let (api, _) = api_for(&mock.base);
+        let api = inbox_on(api);
+        api.get_capabilities().await.unwrap();
+        let scoped = settled_account_sync(
+            &api,
+            AccountSyncParams {
+                max_duration_seconds: Some(600),
+                guild_ids: Some(vec!["10".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            scoped["progress"]["mentions_inbox"],
+            Value::Null,
+            "{scoped}"
+        );
+        assert!(!mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/users/@me/mentions")));
+    }
+
+    #[tokio::test]
+    async fn the_mentions_inbox_poll_stops_at_the_jobs_deadline() {
+        let mock = spawn_routed_mock(scheduled_discord_with_inbox(Duration::from_secs(5))).await;
+        let (api, _) = api_for(&mock.base);
+        let api = inbox_on(api);
+        api.get_capabilities().await.unwrap();
+        let started = std::time::Instant::now();
+        let job = settled_account_sync(
+            &api,
+            AccountSyncParams {
+                max_duration_seconds: Some(1),
+                refresh_inventory: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        // The inbox answers after 5 s; the job pauses at its 1 s deadline,
+        // as it does wherever the deadline finds it.
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(job["progress"]["status"], "paused", "{job}");
+        assert!(mock
             .requests
             .lock()
             .unwrap()

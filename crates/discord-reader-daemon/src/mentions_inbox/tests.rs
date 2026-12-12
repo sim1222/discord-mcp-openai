@@ -159,6 +159,28 @@ async fn the_first_poll_reads_one_page_saves_it_and_marks_the_channel() {
 }
 
 #[tokio::test]
+async fn a_saved_mention_leaves_the_checkpoint_so_the_gap_is_still_read() {
+    let store = store_with_channel();
+    store
+        .record_page_coverage("200", ("1", "300"), ("1", "300"), "2026-12-01", false)
+        .unwrap();
+    let before = store.channel_sync("200").unwrap().unwrap();
+    poll(
+        &FakeInbox::with_pages(vec![vec![mention(900, "200", Some("100"))]]),
+        &JobCache::new(Arc::clone(&store)),
+        ME,
+        &policy(),
+    )
+    .await
+    .unwrap();
+    let after = store.channel_sync("200").unwrap().unwrap();
+    assert_eq!(after.last_synced_message_id, before.last_synced_message_id);
+    assert_eq!(store.coverage("200").unwrap().len(), 1);
+    let changed = store.changed_channels_page(None, None, 10).unwrap();
+    assert_eq!(changed, vec![("200".to_string(), Some("900".to_string()))]);
+}
+
+#[tokio::test]
 async fn a_later_poll_pages_back_until_the_mark_and_stops_there() {
     let store = store_with_channel();
     let cache = JobCache::new(Arc::clone(&store));
@@ -340,6 +362,7 @@ async fn a_mention_in_an_unknown_thread_is_looked_up_enrolled_and_due() {
         store.as_ref(),
         ME,
         serde_json::from_value(json!({"since_message_id": "1"})).unwrap(),
+        None,
     )
     .unwrap();
     assert_eq!(recent["mentions"][0]["id"], "900", "{recent}");
@@ -365,6 +388,37 @@ async fn an_excluded_guilds_mentions_are_never_saved() {
         "no lookup either"
     );
     assert!(!held(&store, 900) && !held(&store, 899));
+}
+
+#[tokio::test]
+async fn a_mention_without_its_guild_is_excluded_by_its_channels_guild() {
+    let store = store_with_channel();
+    store
+        .persist_account_exclusions(ME, &["100".into()], &["250".into()], "2026-12-01")
+        .unwrap();
+    let inbox = FakeInbox::with_pages(vec![vec![
+        mention(902, "301", None),
+        mention(901, "300", None),
+        mention(900, "200", None),
+    ]]);
+    for (thread, guild, parent) in [("301", "101", "250"), ("300", "100", "200")] {
+        inbox.channels.lock().unwrap().insert(
+            thread.into(),
+            Ok(serde_json::from_value(
+                json!({"id":thread,"type":11,"guild_id":guild,"parent_id":parent}),
+            )
+            .unwrap()),
+        );
+    }
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert_eq!(report["withheld"], 3, "{report}");
+    assert_eq!(report["stored"], 0);
+    assert_eq!(report["channels_enrolled"], 0);
+    assert!(!held(&store, 900) && !held(&store, 901) && !held(&store, 902));
+    assert!(target(&due(&store), "300").is_none());
+    assert!(target(&due(&store), "301").is_none());
 }
 
 #[tokio::test]
@@ -474,6 +528,22 @@ async fn any_other_failure_is_reported_and_spends_the_interval() {
     assert_eq!(report["error"]["code"], "invalid_response");
     assert!(state(&store)["last_attempt_at"].is_string());
     assert_eq!(state(&store)["newest_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_page_with_repeated_ids_is_not_a_success() {
+    let store = store_with_channel();
+    let inbox = FakeInbox::with_pages(vec![vec![
+        mention(900, "200", Some("100")),
+        mention(900, "200", Some("100")),
+    ]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error"]["code"], "invalid_response");
+    assert_eq!(state(&store)["last_success_at"], Value::Null);
+    assert!(!held(&store, 900));
 }
 
 #[tokio::test]

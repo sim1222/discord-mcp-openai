@@ -927,7 +927,15 @@ async fn run_account_sync_inner(
     }
     let inbox = match &options.mentions_inbox {
         Some(policy) if !state.cancelled(&id).await? => {
-            Some(poll_mentions_inbox(source, &cache, &id, &user, policy).await?)
+            let poll = poll_mentions_inbox(source, &cache, &id, &user, policy);
+            Some(match options.execution_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, poll)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Ok(json!({"status":"paused","reason":"job_deadline_reached"}))
+                    })?,
+                None => poll.await?,
+            })
         }
         _ => None,
     };

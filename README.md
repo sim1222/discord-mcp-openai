@@ -464,7 +464,9 @@ Gateway を無効にしていると、どこでメンションされたかを da
 - キャッシュにないチャンネル (主にスレッド) は、1 回の poll で最大 5 件まで `GET /channels/{id}` で調べ、同期対象に加えます。残りは次回に回します。
 - 除外したサーバー・チャンネルと、実行ポリシーで止めているチャンネルのメンションは保存しません。
 - 要求はバックグラウンド優先度で要求予算を通ります。予算が足りなければ何も送らず `paused` を報告し、25 分の間隔も消費しません。
-- dry run、bot token、`DISCORD_MENTIONS_INBOX=off` のときは読みません。
+- dry run、bot token、`guild_ids` か `channel_ids` で範囲を絞ったジョブ、`DISCORD_MENTIONS_INBOX=off` のときは読みません。
+- 読み取りはジョブの `max_duration_seconds` の内側で行います。途中で期限が来たら止め、ジョブは一時停止します。
+- サーバー除外の判定には、メッセージではなくチャンネル自身のサーバーと親チャンネルを使います (メッセージにはサーバー ID が入らないことがあるため)。
 - ジョブの進捗に `mentions_inbox` (`status` / `pages` / `stored` / `channels_marked` / `channels_enrolled` など) が付きます。`list_recent_mentions` と `list_mentions` は `mentions_inbox` (`newest_mention_id` / `last_success_at` / `covers_oldest` など) を返します。`newest_mention_id` より新しいメンションは、まだキャッシュにないかもしれません。
 
 #### 要求予算 (request budget)

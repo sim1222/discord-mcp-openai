@@ -320,7 +320,8 @@ goal, ranked by value per request:
 
 Commits after `01c65b8` (this audit), in order: `5d25b2e`, `59828af`,
 `9d94852`, `6522b2b`, `dd9acf7`, the freshness window (`b903b83`), then
-the mentions inbox poll with these two sections. Tool contract revision 13 carries the visible changes
+the mentions inbox poll with these two sections (`bebaeeb`) and its
+exclusion, scope and deadline fixes (the commit after it). Tool contract revision 13 carries the visible changes
 ([account-reading-contract.md](account-reading-contract.md), "Revision 13
 notes").
 
@@ -406,7 +407,10 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   activity, so the same round reads them.
 - Unknown channels, typically threads, are looked up and enrolled, at most
   5 a poll.
-- Exclusions and execution policy are honoured.
+- Exclusions and execution policy are honoured. Exclusion is decided by the
+  channel's own guild, because a message may omit it.
+- Jobs scoped by `guild_ids` or `channel_ids` do not poll. The poll stops at
+  the job's deadline.
 - `list_recent_mentions` and `list_mentions` report `mentions_inbox`: how far
   the polls reached and when.
 - **Latency.** The §5 row "A mention of the account anywhere" changes from
@@ -436,15 +440,21 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   - `scoped_sync`, `metadata_refetch`: a refusal pauses without blaming;
   - capabilities: holds, read state that cannot be current, `traffic_policy`
     with `mentions_inbox` and `mentions_inbox_polled`;
-  - `mentions_inbox/tests.rs` (15 tests):
+  - `mentions_inbox/tests.rs` (18 tests):
     - the first poll, paging to the mark, the page cap, a failure before the
       mark;
     - spacing, the interval, budget refusal before and at the first page;
-    - a rejected credential, exclusions, unknown threads looked up, enrolled
-      and due, the lookup cap, invalid pages, coverage;
+    - a rejected credential, exclusions (also for messages without a guild,
+      known channels and looked-up threads), unknown threads looked up,
+      enrolled and due, the lookup cap;
+    - invalid pages, which are not a success; a saved mention leaving the
+      checkpoint; coverage;
   - `a_round_reads_the_mentions_inbox_first_and_the_mention_tools_report_it`:
     the request line, poll before the first page, the tools' coverage, the
     second job skipped;
+  - `a_scoped_round_leaves_the_mentions_inbox_alone` and
+    `the_mentions_inbox_poll_stops_at_the_jobs_deadline`;
+  - `recent_mentions`: the inbox coverage counts toward the 12 KiB limit;
   - `fresh_answers` (2) and
     `an_identical_page_read_within_the_window_sends_nothing`;
   - `main.rs`: the budget constants in the startup log,
@@ -462,6 +472,7 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
 | M3: activity-based answers lag by up to a day, and the lag is not stated | Unchanged; for mentions, the inbox poll closes it | Stating the lag needs a per-channel "last checked" in `list_changed_channels`, a contract change |
 | Freshness window covers three page reads only | `get_message`, `message_context`, `read_thread` and `list_threads` still send each call, through the budget and coalescing | These have cursors or compound answers whose repetition the audit did not measure. The page reads were the loop pattern in §2 |
 | The budget is a constant, per process | A restart refills it, at most about 6 restarts a day | A setting invites raising it. Persisting the buckets across restarts was not worth a schema change at that restart rate |
+| The inbox poll's cadence is above an open web client's | The web client loads page 1 once per connection, then relies on the Gateway. The daemon polls about 48 times a day for as long as it runs. Deploying the branch turns the poll on | Without the Gateway, a poll is the only way a mention reaches the cache. Twice an hour matches a person reopening the app. `DISCORD_MENTIONS_INBOX=off` turns it off. The interval is a constant (`MentionsInboxPolicy`, 25 min) |
 | More than 100 new mentions between two polls | Reported as `page_cap_reached`; mentions between the 4th page and the old mark are not read | 4 pages is a person scrolling the inbox; reading further is not web-like |
 | Web evidence is static | Build 692354 main bundle only; lazy chunks were not read; no network capture | The audit's rule: no Discord token, nothing sent to Discord. Request shapes and cadences rest on modules 378939, 706341 and 226459 of that bundle |
 | No third-party cross-check of `/users/@me/mentions` | Not checked against public documentation such as userdoccers | The bundle is the primary source. A public page could confirm the parameters but could not override the bundle |
