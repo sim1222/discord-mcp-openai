@@ -14,8 +14,7 @@ profile (§3.4); every frame sent and every op received except a dispatch is
 logged at `info` (§8.2); and the store lets a waiting bounded caller take the
 writer between another caller's back-to-back writes (§3.6). The cause of the
 4003 is not established. **Decided 2026-12-13 (§15.4):** an IDENTIFY counts
-as ready only at the first heartbeat ACK after READY on its connection
-(§3.6), and a 4003 or an op 9 `d:false` within the first minute after READY
+as ready only at its session's first heartbeat ACK after READY (§3.6), and a 4003 or an op 9 `d:false` within the first minute after READY
 stops the session for the life of the process (`closed_after_ready`, §3.7).
 
 Base: branch `sim1222/persistent-client-like-gateway`, fast-forwarded from
@@ -340,8 +339,11 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   bound ran out. On 2026-12-12 an admission during a flush failed that way
   (`CACHE_BUSY`, then `identify_log_unavailable`). Now a caller about to take
   the writer while another one waits for it lets the waiter go first (two
-  poll intervals, 40 ms). A single store step that holds the writer longer
-  than the 4 s bound still fails closed and is retried.
+  poll intervals, 40 ms). That counts unbounded waiters, which block in the
+  lock, such as the ledger's ready, stable, hold and release writes. A
+  caller with less than 40 ms left does not pause; it tries the writer at
+  once. A single store step that holds the writer longer than the 4 s bound
+  still fails closed and is retried.
 - **An admission the session gave up on never counts (A-R1).** A timeout
   does not stop the blocking call, so it could still log an IDENTIFY that
   was never sent. Two guards:
@@ -362,12 +364,16 @@ transport backoff or the IDENTIFY spacing, and the minimum delay is 1 s.
   "still running"), and only a store error leaves the IDENTIFY counted
   (logged as "still logged").
 - **The first ACK after READY marks the entry (decided 2026-12-13,
-  §15.4).** A READY that parses does not mark its IDENTIFY yet. The first
-  heartbeat ACK (op 11) that arrives after it **on the same connection**
-  marks it `ready`. An ACK before READY does not count, nor does one on a
-  later, resumed connection. A session that Discord ends after READY but
-  before that ACK (the first beat goes out up to one interval after HELLO)
-  therefore counts as an IDENTIFY without READY. The one exception is a READY
+  §15.4).** A READY that parses does not mark its IDENTIFY yet. The pending
+  mark belongs to the session, not the socket. The session's first
+  heartbeat ACK (op 11) on a connection that has had READY or RESUMED marks
+  it `ready`. A session whose READY connection ended before that ACK and
+  that RESUMEd is therefore marked at the first ACK after RESUMED. An ACK
+  before READY, or before RESUMED on a resumed connection, does not count. A
+  session that Discord ends after READY but before that ACK (the first beat
+  goes out up to one interval after HELLO), and that is not resumed,
+  therefore counts as an IDENTIFY without READY. A READY without a
+  `session_id` makes no session, so its IDENTIFY is never marked. The one exception is a READY
   that carries a required action: it is marked at READY, since the client
   ends that session itself (§3.7). A session that stays ready for 10 minutes
   marks its IDENTIFY `stable`.
@@ -1369,6 +1375,8 @@ and store):
 | 90 | op 9 `d:false` within the first minute after READY stops the session, on the READY's connection and in answer to a RESUME | §15.4 |
 | 91 | An IDENTIFY is marked ready at the first ACK after READY, not at READY nor at an ACK before it; two sessions closed (4009) after READY but before their first ACK cap the session (`identify_without_ready`) for 24 h | §15.4 |
 | 92 | Across restarts: two starts that each meet the incident stop (`closed_after_ready`), 37.5 s apart; the third start is capped (`identify_without_ready`) for 24 h without connecting. Restarts after the first ACK keep the spacing and reach `identify_cap_reached` | §15.4, N4 |
+| 93 | A session whose READY connection ends (op 7, or a dropped socket) before the first ACK and that RESUMEs is marked ready at the first ACK after RESUMED, not at an ACK before it | Review r5 F1 |
+| 94 | An unbounded caller blocked on the writer counts as a waiter, so back-to-back holds let it in; a caller with less than a handover left tries the writer at once | Review r5 N2, N5 |
 
 ### 11.1 Where the tests are
 
@@ -1479,6 +1487,8 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 90 | gw `an_invalid_session_within_a_minute_of_ready_stops_the_session` |
 | 91 | gw `an_identify_counts_as_ready_only_after_its_first_ack`, `sessions_ended_after_ready_before_their_first_ack_cap_after_two` |
 | 92 | gw `restarts_after_sessions_ended_right_after_ready_cap_at_the_third`, `restarts_keep_the_spacing_and_the_cap_of_the_persisted_log` |
+| 93 | gw `an_identify_resumed_before_its_first_ack_counts_as_ready_at_the_resumed_ack` |
+| 94 | access `an_unbounded_waiter_gets_the_writer_between_back_to_back_holds`, `a_caller_with_less_than_a_handover_left_tries_the_writer_at_once` |
 
 Also from the code review: gw `a_latch_while_capped_stops_within_a_minute`
 (N8), `the_spacing_jitter_is_drawn_once_per_identify` (N5),
@@ -1537,11 +1547,14 @@ Implementation residuals (not web-client deviations):
 - The cause of the 4003 of 2026-12-12 is not established (§15). op 1 rules
   out one suspect; the other, an invalidation on Discord's side, is
   unaffected by it.
-- An IDENTIFY whose READY connection ends before its first ACK stays
-  without READY, whoever ends it: Discord, a transport blip followed by a
-  clean RESUME, or an operator restart within one heartbeat interval of
-  READY (§3.6). This errs on the side of fewer IDENTIFYs: two such in a
-  window cap the session until the older leaves it (§9 step 4).
+- An IDENTIFY whose session ends before its first ACK, and is not resumed,
+  stays without READY, whoever ends it: Discord, or an operator restart
+  within one heartbeat interval of READY (§3.6). A blip followed by a clean
+  RESUME is marked at the first ACK after RESUMED. This errs on the side of
+  fewer IDENTIFYs: two such in a window cap the session until the older
+  leaves it (§9 step 4).
+- A `mark_ready` that fails (a store error, or past the 5 s ledger bound)
+  leaves its row unready, also if the session later turns stable (N11).
 - A session that Discord ends within a minute of READY, but after its first
   ACK, stops (`closed_after_ready`) with its IDENTIFY counted as ready. Each
   restart may then IDENTIFY once more, bounded by the spacing and the cap.
@@ -1831,8 +1844,8 @@ day. Test 2 pinned that behaviour. The options were:
 
 **Decided 2026-12-13: (a) and (b) together.**
 
-- (a) An IDENTIFY is marked ready at the first heartbeat ACK after READY on
-  its connection (§3.6). A session ended before that ACK counts as an
+- (a) An IDENTIFY is marked ready at its session's first heartbeat ACK
+  after READY, on the READY's connection or after a RESUME (§3.6). A session ended before that ACK counts as an
   IDENTIFY without READY, so two in a row cap the session for 24 h, across
   restarts.
 - (b) A close 4003, or an op 9 `d:false`, less than 60 s after the last

@@ -924,9 +924,6 @@ struct Connection {
     /// The IDENTIFY may have reached Discord: its send started.
     identify_sent: bool,
     ready_at: Option<Instant>,
-    /// The IDENTIFY that got READY on this connection, until the
-    /// connection's first heartbeat ACK marks it ready in the ledger.
-    unacknowledged_identify: Option<DateTime<Utc>>,
     /// Discord said the account has to act.
     required_action: bool,
 }
@@ -937,6 +934,10 @@ struct Resumable {
     /// When the IDENTIFY of this session was logged, until it is marked
     /// stable.
     unstable_identify: Option<DateTime<Utc>>,
+    /// The same, until the session's first heartbeat ACK after READY or
+    /// RESUMED marks it ready: a session Discord ends before that counts as
+    /// an IDENTIFY without READY, one that lives on through a RESUME does not.
+    unacknowledged_identify: Option<DateTime<Utc>>,
     ready_at: Instant,
 }
 
@@ -1346,7 +1347,12 @@ impl<C: Connector> Runner<C> {
                 Some(11) => {
                     beat_unacknowledged = false;
                     self.last_ack = Some(Instant::now());
-                    if let Some(identified_at) = connection.unacknowledged_identify.take() {
+                    let pending = self
+                        .session
+                        .as_mut()
+                        .filter(|_| connection.ready_at.is_some())
+                        .and_then(|session| session.unacknowledged_identify.take());
+                    if let Some(identified_at) = pending {
                         self.detach(move |ledger| ledger.mark_ready(identified_at), "ready");
                     }
                     let at = self.clock.now();
@@ -1565,14 +1571,12 @@ impl<C: Connector> Runner<C> {
             id: id.to_owned(),
             url,
             unstable_identify: identified_at,
+            unacknowledged_identify: identified_at,
             ready_at: now,
         });
         self.last_ack = Some(now);
         self.last_ready = Some(now);
         connection.ready_at = Some(now);
-        // Marked ready at the first ACK: a session Discord ends before it
-        // counts as an IDENTIFY without READY.
-        connection.unacknowledged_identify = identified_at;
         self.shared.update(|status| {
             status.session_started_at = Some(at);
             status.last_frame_at = Some(at);
@@ -2729,6 +2733,42 @@ mod tests {
         send(&mut server, json!({"op":11})).await;
         settle().await;
         assert!(h.log.entries()[0].ready);
+    }
+
+    /// A session that lives on through a RESUME before its first ACK counts
+    /// as ready at the first ACK after RESUMED, whether op 7 or a dropped
+    /// socket ended the READY's connection.
+    #[tokio::test(start_paused = true)]
+    async fn an_identify_resumed_before_its_first_ack_counts_as_ready_at_the_resumed_ack() {
+        for dropped in [false, true] {
+            let mut h = start();
+            let (_, mut server) = h.accept().await;
+            assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+            ready(&mut server, "s1", json!({})).await;
+            if dropped {
+                drop(server);
+            } else {
+                send(&mut server, json!({"op":7,"d":null})).await;
+                assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+            }
+            let (_, mut server) = h.accept().await;
+            assert_eq!(
+                hello(&mut server, 41_250).await["op"],
+                6,
+                "dropped {dropped}"
+            );
+            // An ACK before RESUMED does not count: the RESUME may still fail.
+            send(&mut server, json!({"op":11})).await;
+            send(&mut server, json!({"op":0,"t":"RESUMED","s":2,"d":{}})).await;
+            settle().await;
+            assert_eq!(h.state(), SessionState::Ready, "dropped {dropped}");
+            assert!(!h.log.entries()[0].ready, "dropped {dropped}");
+            assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":2})));
+            send(&mut server, json!({"op":11})).await;
+            settle().await;
+            assert!(h.log.entries()[0].ready, "dropped {dropped}");
+            assert_eq!(h.log.entries().len(), 1);
+        }
     }
 
     /// Sessions that Discord ends after READY but before their first ACK
