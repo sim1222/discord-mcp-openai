@@ -71,10 +71,19 @@ constant (`REQUEST_BUDGET` in `main.rs`), not a setting:
 |---|---|---|
 | Burst after a quiet period | 10 requests | Opening the app or a few channels in a row |
 | Sustained rate | 15 a minute (one every 4 s) | A person switching channels every few seconds |
-| Hourly allowance | 180 | About 3 a minute averaged over the hour; the web client's idle usage is about 5 GETs a minute, with gaps ([mcp-to-discord-traffic.md](mcp-to-discord-traffic.md) §3) |
+| Hourly allowance | 180 sustained | About 3 a minute averaged over the hour; the web client's idle usage is about 5 GETs a minute, with gaps ([mcp-to-discord-traffic.md](mcp-to-discord-traffic.md) §3) |
 | Left to tool calls | 3 of the burst, 30 of the hour | Background jobs never take these |
 
-The budget counts attempts, so a client retry after a 429 takes a token too.
+Both buckets start full, so the true bounds are:
+
+- at most about 25 requests in any one minute (the burst plus a minute of
+  refill);
+- at most about 360 in any one hour (the full allowance plus an hour of
+  refill), which only the first hour after a quiet spell can reach;
+- 180 an hour sustained.
+
+The test `the_daemon_rates_bound_any_minute_and_any_hour` checks these. The
+budget counts attempts, so a client retry after a 429 takes a token too.
 
 - **Tool calls** (interactive) wait for their slot when it comes within
   their wait budget (10 s). Past that they are refused at once, before
@@ -89,7 +98,9 @@ The budget counts attempts, so a client retry after a 429 takes a token too.
   blames nothing:
   - an account round stops with `status: "paused"` and
     `pause_reason: {code: "bridge_rate_limited", retry_after_ms}`. The
-    target stays due, with no `last_error` and no gap;
+    target stays due, with no `last_error` and no gap. The round asks the
+    budget before it records an attempt, so a target whose page would be
+    refused keeps its place in the fair lane;
   - discovery puts the task back first in line, records the refusal in
     `budget_blocked`, and stops;
   - `start_sync` and refetch jobs end `paused` with `pause_reason`. No

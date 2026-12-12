@@ -883,7 +883,9 @@ is never sent, and fails with `code:"bridge_rate_limited"`,
   `fallback_reason:"bridge_rate_limited"`.
 - An account round stops with `status:"paused"` and
   `pause_reason:{code:"bridge_rate_limited", retry_after_ms, ...}`. The target
-  stays due, with no failure, gap or `last_error`.
+  stays due, with no failure, gap or `last_error`. The round asks the budget
+  before it records an attempt, so a target whose page would be refused keeps
+  its turn.
 - Discovery puts the task back first in line (see "Discovery").
 - `start_sync` stops with `status:"paused"` and `pause_reason`; refetch keeps its
   row cursor. No channel or row is listed as failed.
@@ -1141,15 +1143,14 @@ design is [persistent-gateway.md](persistent-gateway.md).
 **Revision 12 notes.** `gateway_observation` reports `on_demand` instead of
 `enabled` (the variable still accepts `enabled`); `gateway_session` is new in
 `ping` and `get_capabilities`; `events.continuous_session` is new; the
-persistent mode adds the fields above. The schema version is 8. Revision 12
-is not released yet, so `credential_rejected_on_record`,
+persistent mode adds the fields above. The schema version is 8. Before
+revision 12 was released, `credential_rejected_on_record`,
 `hold_matches_current_token`, the `refresh_skipped.reason` values that
 name a hold, the `required_action` and `required_action_on_record` state
-reasons, and holds that only an operator clears join it rather than a
-revision 13.
+reasons, and holds that only an operator clears joined it.
 
-**Revision 13 notes.** Revision 12 is deployed, so these changes make
-revision 13:
+**Revision 13 notes.** Revision 12 has since been deployed, so these changes
+make revision 13:
 
 - `traffic_policy.request_budget` is new in `get_capabilities` (see "Requests
   the bridge's budget refuses").

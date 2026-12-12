@@ -56,8 +56,9 @@ const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL
 // `browser_version` and `Sec-CH-UA`.
 /// The most REST requests the daemon sends, whoever asks: a person opening a
 /// few channels in a row, then a request every four seconds at most, and 180
-/// an hour. Background jobs leave 3 of the burst and 30 of the hour to tool
-/// calls. See docs/traffic-policy.md.
+/// an hour sustained (both buckets start full: about 25 in any minute, at most
+/// about 360 in any hour). Background jobs leave 3 of the burst and 30 of the
+/// hour to tool calls. See docs/traffic-policy.md.
 const REQUEST_BUDGET: RequestBudgetConfig = RequestBudgetConfig {
     burst: 10,
     per_minute: 15,

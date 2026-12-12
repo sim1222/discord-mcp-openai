@@ -298,6 +298,14 @@ impl DiscordClient {
         self.budget.as_ref()
     }
 
+    /// The wait a background request asking now would need, when it is
+    /// longer than a background request may wait: such a request would be
+    /// refused unsent as [`DiscordError::BridgeRateLimited`].
+    pub fn background_budget_refusal(&self) -> Option<Duration> {
+        let wait = self.budget.as_ref()?.wait_for(RequestPriority::Background);
+        (wait > RequestPolicy::for_priority(RequestPriority::Background).max_wait).then_some(wait)
+    }
+
     /// Record in `holds` a credential rejection that a REST request meets,
     /// as a Gateway session records its own, so that a later process does
     /// not IDENTIFY with a token Discord refused.
@@ -1200,6 +1208,20 @@ mod tests {
             let metrics = client.metrics().snapshot();
             assert_eq!(metrics.budget_refusals, 0);
             assert!(metrics.budget_waits >= 4, "{metrics:?}");
+        }
+
+        #[tokio::test]
+        async fn a_background_refusal_is_known_before_asking() {
+            let mock = MockDiscord::start(|_| http(200, &[], "[]")).await;
+            let client = budgeted(&mock, 2, 60, 2);
+            assert_eq!(client.background_budget_refusal(), None);
+            client.execute_for_background(&messages("1")).await.unwrap();
+            assert_eq!(client.background_budget_refusal(), None, "a token is left");
+            client.execute_for_background(&messages("2")).await.unwrap();
+            let wait = client.background_budget_refusal().unwrap();
+            assert!(wait > Duration::from_secs(60), "{wait:?}");
+            assert_eq!(mock.total_hits(), 2);
+            assert_eq!(mock.client.background_budget_refusal(), None, "no budget");
         }
 
         #[tokio::test]

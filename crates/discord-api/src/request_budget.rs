@@ -159,6 +159,19 @@ impl RequestBudget {
         }
     }
 
+    /// How long a request of `priority` would wait for its slot if it asked
+    /// now. Nothing is reserved.
+    pub fn wait_for(&self, priority: RequestPriority) -> Duration {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().expect("request budget lock");
+        buckets.iter_mut().for_each(|bucket| bucket.refill(now));
+        buckets
+            .iter()
+            .map(|bucket| bucket.wait(priority))
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Requests of each priority that could go out now without waiting.
     pub fn availability(&self) -> BudgetAvailability {
         let now = Instant::now();
@@ -209,6 +222,68 @@ mod tests {
             (actual - i128::from(expected_ms)).abs() <= 2,
             "{actual} ms, expected {expected_ms} ms"
         );
+    }
+
+    /// Send times of requests sent as early as `budget` admits them, for
+    /// `span`: each reservation queues behind the ones before it.
+    fn earliest_sends(budget: &RequestBudget, span: Duration) -> Vec<Duration> {
+        let mut sends = Vec::new();
+        loop {
+            let at = send_after(budget.admit(INTERACTIVE, FOREVER));
+            if at >= span {
+                return sends;
+            }
+            sends.push(at);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_rates_bound_any_minute_and_any_hour() {
+        let budget = RequestBudget::new(RequestBudgetConfig {
+            burst: 10,
+            per_minute: 15,
+            per_hour: 180,
+            background_burst_reserve: 3,
+            background_hour_reserve: 30,
+        });
+        let sends = earliest_sends(&budget, Duration::from_secs(3 * 3600));
+        let most_within = |window: Duration| {
+            sends
+                .iter()
+                .enumerate()
+                .map(|(first, start)| {
+                    sends[first..]
+                        .iter()
+                        .take_while(|at| **at < *start + window)
+                        .count()
+                })
+                .max()
+                .unwrap()
+        };
+        assert!(most_within(Duration::from_secs(60)) <= 25);
+        // A full allowance plus an hour of refill.
+        assert!(most_within(Duration::from_secs(3600)) <= 360);
+        let third_hour = sends
+            .iter()
+            .filter(|at| (7200..10_800).contains(&at.as_secs()))
+            .count();
+        assert!((179..=181).contains(&third_hour), "{third_hour}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_priority_reserves_nothing() {
+        let budget = RequestBudget::new(RequestBudgetConfig {
+            burst: 2,
+            per_minute: 60,
+            per_hour: 1000,
+            background_burst_reserve: 1,
+            background_hour_reserve: 0,
+        });
+        assert_eq!(budget.wait_for(BACKGROUND), Duration::ZERO);
+        assert_eq!(budget.wait_for(BACKGROUND), Duration::ZERO);
+        send_after(budget.admit(BACKGROUND, FOREVER));
+        approx(budget.wait_for(BACKGROUND), 1000);
+        assert_eq!(budget.wait_for(INTERACTIVE), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
