@@ -1067,7 +1067,10 @@ space again.
    `disabled` and recreate. Do not retry, with this token or the next,
    without a new decision.
 4. **Before any planned restart,** check `credential.rotated` (§3.8). At most 6
-   restarts per 24 h fit under the cap (N4).
+   restarts per 24 h fit under the cap (N4). After a start, do not restart
+   before `gateway_session.heartbeat.last_ack_at` is later than READY (up to
+   one heartbeat interval, about 41 s). An IDENTIFY counts as ready only at
+   that ACK (§3.6), and two that never reached it cap the session for 24 h.
 5. **Back out:** set `disabled` and recreate. Nothing in the store needs
    repair, except a hold on record (below): either hold keeps every mode
    from IDENTIFYing with any token until it is cleared, and a required
@@ -1365,6 +1368,7 @@ and store):
 | 89 | Replay of 17:38: READY, close 4003 162 ms later, a scripted RESUME and op 9 `d:false`. The session stops (`closed_after_ready`) at the 4003 with exactly one IDENTIFY, not marked ready, and no reconnect for 48 h | §15.4 |
 | 90 | op 9 `d:false` within the first minute after READY stops the session, on the READY's connection and in answer to a RESUME | §15.4 |
 | 91 | An IDENTIFY is marked ready at the first ACK after READY, not at READY nor at an ACK before it; two sessions closed (4009) after READY but before their first ACK cap the session (`identify_without_ready`) for 24 h | §15.4 |
+| 92 | Across restarts: two starts that each meet the incident stop (`closed_after_ready`), 37.5 s apart; the third start is capped (`identify_without_ready`) for 24 h without connecting. Restarts after the first ACK keep the spacing and reach `identify_cap_reached` | §15.4, N4 |
 
 ### 11.1 Where the tests are
 
@@ -1474,6 +1478,7 @@ Files: `gw` = `discord-api/src/gateway_session.rs`, `proto` =
 | 89 | gw `the_17_38_incident_ends_with_one_identify_and_no_reconnect` |
 | 90 | gw `an_invalid_session_within_a_minute_of_ready_stops_the_session` |
 | 91 | gw `an_identify_counts_as_ready_only_after_its_first_ack`, `sessions_ended_after_ready_before_their_first_ack_cap_after_two` |
+| 92 | gw `restarts_after_sessions_ended_right_after_ready_cap_at_the_third`, `restarts_keep_the_spacing_and_the_cap_of_the_persisted_log` |
 
 Also from the code review: gw `a_latch_while_capped_stops_within_a_minute`
 (N8), `the_spacing_jitter_is_drawn_once_per_identify` (N5),
@@ -1533,9 +1538,10 @@ Implementation residuals (not web-client deviations):
   out one suspect; the other, an invalidation on Discord's side, is
   unaffected by it.
 - An IDENTIFY whose READY connection ends before its first ACK stays
-  without READY, even when a RESUME carries the session on afterwards
-  (§3.6). This errs on the side of fewer IDENTIFYs: two such in a window cap
-  the session until the older leaves it.
+  without READY, whoever ends it: Discord, a transport blip followed by a
+  clean RESUME, or an operator restart within one heartbeat interval of
+  READY (§3.6). This errs on the side of fewer IDENTIFYs: two such in a
+  window cap the session until the older leaves it (§9 step 4).
 - A session that Discord ends within a minute of READY, but after its first
   ACK, stops (`closed_after_ready`) with its IDENTIFY counted as ready. Each
   restart may then IDENTIFY once more, bounded by the spacing and the cap.
@@ -1778,15 +1784,17 @@ here.
 
 ### 15.3 The reconnect and the `CACHE_BUSY` (Q3, Q4)
 
-**The reconnect is as designed (Q3).** 4003 is resumable (§3.5), as in the
-web client. Test 87 replays the incident: the client echoes the 4003 close
-and RESUMEs to `resume_gateway_url` with the session id and seq. The op 9
-`d:false` closes with 4000 and backs off for the IDENTIFY spacing
-(`identify_spacing`). The next IDENTIFY goes to the default URL 30–45 s after
-the first. It does not loop: every IDENTIFY goes through the ledger's
-spacing and cap. But each of those IDENTIFYs reached READY, so the rule on
-IDENTIFYs without READY never fired. §15.4 changes both: since 2026-12-13
-the session stops at the 4003.
+**The reconnect was as designed then (Q3).** On 2026-12-12 a 4003 was
+resumable at any time (§3.5), as in the web client. The client echoed the
+4003 close and RESUMEd to `resume_gateway_url` with the session id and seq.
+The op 9 `d:false` closed with 4000 and backed off for the IDENTIFY spacing
+(`identify_spacing`), and the next IDENTIFY would have gone to the default
+URL 30–45 s after the first. It did not loop: every IDENTIFY went through
+the ledger's spacing and cap. But each of those IDENTIFYs reached READY, so
+the rule on IDENTIFYs without READY never fired. §15.4 changed both on
+2026-12-13. The session now stops at the 4003, as test 89 shows by
+replaying the incident, and test 90 covers an op 9 `d:false` in answer to a
+RESUME. Past the first minute, test 87 still RESUMEs as above.
 
 **The `CACHE_BUSY` was real (Q4).** The starvation below is proven by
 test 88; that it is what happened at 52.849 is inferred from the timing [I].

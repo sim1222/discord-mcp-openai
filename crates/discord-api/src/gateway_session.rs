@@ -2322,16 +2322,70 @@ mod tests {
                 "restart {restart}"
             );
             ready(&mut server, "s", json!({})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Its first ACK after READY counts the IDENTIFY as ready.
+            assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+            send(&mut server, json!({"op":11})).await;
+            settle().await;
             h.shutdown().await;
         }
+        assert!(log.entries().iter().all(|entry| entry.ready));
         let times = log.times();
         let span = (times[5] - times[0]).num_seconds();
         assert!(span >= 30 + 120 + 480 + 1920 + 7200, "{span}");
+        assert!(span < 24 * 60 * 60, "{span}");
         let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, Arc::clone(&clock));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(h.state(), SessionState::Capped);
+        assert_eq!(
+            h.monitor.status().state_reason.as_deref(),
+            Some("identify_cap_reached")
+        );
         h.no_connection(Duration::from_secs(60)).await;
+    }
+
+    /// The 17:38 incident at every start: each start stops at the 4003, and
+    /// its IDENTIFY counts as one without READY, so the third start is
+    /// capped for 24 h without connecting.
+    #[tokio::test(start_paused = true)]
+    async fn restarts_after_sessions_ended_right_after_ready_cap_at_the_third() {
+        let log = Arc::new(MemoryLedger::default());
+        let clock = clock();
+        for restart in 0..2 {
+            let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, Arc::clone(&clock));
+            let (_, mut server) = h.accept().await;
+            assert_eq!(
+                hello(&mut server, 41_250).await["op"],
+                2,
+                "restart {restart}"
+            );
+            ready(&mut server, "s", json!({})).await;
+            test_gateway::close(&mut server, 4003).await;
+            assert_eq!(next(&mut server).await, Seen::Close(Some(4003)));
+            settle().await;
+            assert_eq!(
+                h.monitor.status().state_reason.as_deref(),
+                Some("closed_after_ready"),
+                "restart {restart}"
+            );
+            h.shutdown().await;
+        }
+        let times = log.times();
+        assert_eq!(times.len(), 2);
+        assert_eq!((times[1] - times[0]).num_milliseconds(), 37_500);
+        assert!(log.entries().iter().all(|entry| !entry.ready));
+        let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, Arc::clone(&clock));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let status = h.monitor.status();
+        assert_eq!(status.state, SessionState::Capped);
+        assert_eq!(
+            status.state_reason.as_deref(),
+            Some("identify_without_ready")
+        );
+        assert_eq!(
+            status.next_attempt_at,
+            Some(times[0] + chrono::Duration::hours(24) + chrono::Duration::seconds(1))
+        );
+        h.no_connection(Duration::from_secs(23 * 60 * 60)).await;
     }
 
     #[tokio::test(start_paused = true)]

@@ -414,7 +414,7 @@ sudo systemctl start discord-reader-daemon
    - `gateway_session.required_action_present` か `gateway_session.required_action_on_record` が true。
 
    `identifies_last_24h` が 3 以上になったら、止めて原因を調べてください。
-4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。`gateway_session.credential_rejected_on_record` か `required_action_on_record` が true なら、再起動しても接続しません (`held`)。
+4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。また、起動後は `gateway_session.heartbeat.last_ack_at` が READY より後になるまで (最大で heartbeat 間隔 1 回分、約 41 秒) 再起動しないでください。IDENTIFY はその ACK で初めて「READY あり」と数えられ、そこまで届かなかった IDENTIFY が 2 回続くと 24 時間 `capped` になります。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。`gateway_session.credential_rejected_on_record` か `required_action_on_record` が true なら、再起動しても接続しません (`held`)。
 5. **切り戻し:** `disabled` にして作り直すだけです。ストアの修復は要りません。ただし記録が残っている場合は別です。操作要求の記録はどのモードでも定期実行を止めたままにし、どちらの記録もどのモードでも、どの token でも IDENTIFY を止めたままにします。解除は上の `gateway-holds clear` で行います。
 
 ### 通信量の制限 (traffic policy)

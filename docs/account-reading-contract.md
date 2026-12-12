@@ -1012,8 +1012,9 @@ design is [persistent-gateway.md](persistent-gateway.md).
   `required_action_on_record`, `gateway_holds_unreadable` (the holds could
   not be read at startup; it lasts until a restart reads them),
   `session_lock_held`, `credential_rejected`,
-  `required_action`, `ready_unparsable`, `close_<code>` and
-  `internal_error`. A required action in READY or in
+  `required_action`, `ready_unparsable`, `closed_after_ready` (Discord
+  closed with 4003 or sent op 9 `d:false` within 60 s of READY; no
+  reconnect in this process), `close_<code>` and `internal_error`. A required action in READY or in
   `USER_REQUIRED_ACTION_UPDATE` closes the session with 1000 and stops it
   (`stopped_fatal`, `required_action`); it does not reconnect in this
   process. `required_action_present` is `true`, `false`, or `null` while the
