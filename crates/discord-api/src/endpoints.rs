@@ -28,6 +28,10 @@ pub const THREAD_SEARCH_PAGE: u32 = 25;
 /// `limit`; Discord's page is 25, and `offset` steps by it.
 pub const MESSAGE_SEARCH_PAGE: u32 = 25;
 
+/// Mentions in one page of [`DiscordRequest::GetRecentMentions`]: the fixed
+/// `limit` of the web client's notification inbox. A shorter page is the last.
+pub const RECENT_MENTIONS_PAGE: u8 = 25;
+
 /// The only HTTP method this crate ever sends.
 pub const READ_ONLY_METHOD: &str = "GET";
 
@@ -126,6 +130,11 @@ pub enum DiscordRequest {
         before: Option<String>,
         limit: u32,
     },
+    /// `GET /users/@me/mentions` in the web client's notification inbox
+    /// form: [`RECENT_MENTIONS_PAGE`] mentions of the account in every guild
+    /// and DM, role and `@everyone` mentions included, newest first, older
+    /// than `before` when given.
+    GetRecentMentions { before: Option<String> },
 }
 
 /// Result order of a message search: the three orders the web client offers.
@@ -202,6 +211,7 @@ impl DiscordRequest {
             Self::ListJoinedPrivateArchivedThreads { .. } => {
                 "GET /channels/{channel.id}/users/@me/threads/archived/private".to_string()
             }
+            Self::GetRecentMentions { .. } => "GET /users/@me/mentions".to_string(),
         }
     }
 
@@ -222,7 +232,8 @@ impl DiscordRequest {
             Self::GetCurrentUser
             | Self::ListGuilds { .. }
             | Self::ListUserDmChannels
-            | Self::GetOwnGuildMember { .. } => None,
+            | Self::GetOwnGuildMember { .. }
+            | Self::GetRecentMentions { .. } => None,
             Self::GetGuild { guild_id }
             | Self::GetGuildChannels { guild_id }
             | Self::GetGuildActiveThreads { guild_id }
@@ -339,6 +350,12 @@ impl DiscordRequest {
                     snowflake(channel_id)?
                 )
             }
+            Self::GetRecentMentions { before } => {
+                if let Some(before) = before {
+                    snowflake(before)?;
+                }
+                "/users/@me/mentions".to_string()
+            }
         };
         Ok(path)
     }
@@ -401,6 +418,14 @@ impl DiscordRequest {
             | Self::ListJoinedPrivateArchivedThreads { before, limit, .. } => {
                 push_opt(&mut q, "before", before);
                 q.push(("limit".into(), limit.to_string()));
+            }
+            // The inbox's key order; it passes no guild_id, so none is sent.
+            Self::GetRecentMentions { before } => {
+                push_opt(&mut q, "before", before);
+                q.push(("limit".into(), RECENT_MENTIONS_PAGE.to_string()));
+                q.push(("roles".into(), "true".into()));
+                q.push(("everyone".into(), "true".into()));
+                q.push(("feature".into(), "notifications-inbox".into()));
             }
             _ => {}
         }
@@ -508,6 +533,7 @@ mod tests {
                 before: None,
                 limit: 50,
             },
+            DiscordRequest::GetRecentMentions { before: None },
         ]
     }
 
@@ -710,6 +736,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recent_mentions_use_the_notification_inbox_form() {
+        let newest = DiscordRequest::GetRecentMentions { before: None };
+        assert_eq!(newest.path().unwrap(), "/users/@me/mentions");
+        assert_eq!(
+            query_string(&newest),
+            "limit=25&roles=true&everyone=true&feature=notifications-inbox"
+        );
+        let older = DiscordRequest::GetRecentMentions {
+            before: Some("9".into()),
+        };
+        assert_eq!(
+            query_string(&older),
+            "before=9&limit=25&roles=true&everyone=true&feature=notifications-inbox"
+        );
+        assert_eq!(older.bucket_key(), "GET /users/@me/mentions");
+        assert_eq!(older.rate_limit_key(), "GET /users/@me/mentions");
+        assert_eq!(RECENT_MENTIONS_PAGE, 25);
+        assert!(matches!(
+            DiscordRequest::GetRecentMentions {
+                before: Some("../x".into())
+            }
+            .path(),
+            Err(DiscordError::InvalidIdentifier(_))
+        ));
     }
 
     #[test]

@@ -467,6 +467,10 @@ fn priority_order(ranked: &[RankedTarget]) -> Vec<usize> {
 const TARGET_COLUMN_COUNT: usize = 16;
 const TARGET_COLUMNS: &str = "account_user_id,channel_id,guild_id,parent_id,kind,generation,first_discovered_at,last_seen_at,last_attempt_at,last_checked_at,next_check_at,backfill_before,increment_after,history_status,last_error_json,next_direction";
 
+/// Retained per-account key of the mentions inbox poll's state in the
+/// generic account-scoped JSON store; it never collides with inventory scopes.
+const MENTIONS_INBOX_KEY: &str = "mentions-inbox-v1";
+
 /// Retained per-account key of [`CHECKED_ACTIVITY`] in the generic
 /// account-scoped JSON store; it never collides with inventory scopes.
 const CHECKED_ACTIVITY_KEY: &str = "activity-checked-v1";
@@ -595,6 +599,27 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.writer()?.execute("INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,scope_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at",params![user,key,state.to_string(),at])?;
         Ok(())
+    }
+
+    /// The retained state of `user`'s mentions inbox poll, if it ever ran.
+    pub fn mentions_inbox_state(&self, user: &str) -> Result<Option<Value>, StoreError> {
+        self.account_discovery_checkpoint(user, MENTIONS_INBOX_KEY)
+    }
+
+    /// Retain `user`'s mentions inbox poll state: a JSON object, never one
+    /// with `blocked`, which discovery reads from every retained state.
+    pub fn save_mentions_inbox_state(
+        &self,
+        user: &str,
+        state: &Value,
+        at: &str,
+    ) -> Result<(), StoreError> {
+        if !state.is_object() || state.get("blocked").is_some() {
+            return Err(StoreError::Data(
+                "mentions inbox state must be an object without blocked".into(),
+            ));
+        }
+        self.save_account_discovery_checkpoint(user, MENTIONS_INBOX_KEY, state, at)
     }
 
     /// Retain explicit exclusions across future discovery and synchronization rounds.
@@ -1186,6 +1211,28 @@ mod tests {
 
     fn channel(id: &str) -> Channel {
         serde_json::from_value(serde_json::json!({"id":id,"type":0,"guild_id":"42"})).unwrap()
+    }
+
+    #[test]
+    fn the_mentions_inbox_state_round_trips_beside_discovery_without_blocking_anything() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.mentions_inbox_state("1").unwrap(), None);
+        let state = serde_json::json!({"newest_id":"9","last_attempt_at":"2026-12-13T00:00:00Z"});
+        store
+            .save_mentions_inbox_state("1", &state, "2026-12-13T00:00:00Z")
+            .unwrap();
+        assert_eq!(store.mentions_inbox_state("1").unwrap(), Some(state));
+        assert_eq!(store.mentions_inbox_state("2").unwrap(), None);
+        assert!(store
+            .account_discovery_blocked_operations("1")
+            .unwrap()
+            .is_empty());
+        for refused in [serde_json::json!([1]), serde_json::json!({"blocked":[]})] {
+            assert!(matches!(
+                store.save_mentions_inbox_state("1", &refused, "2026-12-13T00:00:00Z"),
+                Err(StoreError::Data(_))
+            ));
+        }
     }
 
     #[test]

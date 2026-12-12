@@ -1,7 +1,7 @@
 //! How much Discord traffic the daemon starts on its own: whether account
-//! discovery crawls thread search, and how long inventory read from Discord
-//! (guilds, channels, DMs, the account's own guild membership) answers
-//! requests before it is read again.
+//! discovery crawls thread search, whether account rounds read the mentions
+//! inbox, and how long inventory read from Discord (guilds, channels, DMs, the
+//! account's own guild membership) answers requests before it is read again.
 
 use std::time::Duration;
 
@@ -28,10 +28,31 @@ impl ThreadDiscovery {
     }
 }
 
+/// Whether account rounds read the notification inbox's mentions
+/// (`GET /users/@me/mentions`) before they pick targets. User tokens only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MentionsInbox {
+    /// The daemon's own default; the binary turns it on unless configured off.
+    #[default]
+    Off,
+    On,
+}
+
+impl MentionsInbox {
+    /// The configuration value naming this setting.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+}
+
 /// Limits on the Discord traffic the daemon starts by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrafficPolicy {
     pub thread_discovery: ThreadDiscovery,
+    pub mentions_inbox: MentionsInbox,
     /// How long an inventory observation stays fresh enough to answer from the cache.
     pub inventory_refresh_interval: Duration,
 }
@@ -88,6 +109,7 @@ impl Default for TrafficPolicy {
     fn default() -> Self {
         Self {
             thread_discovery: ThreadDiscovery::default(),
+            mentions_inbox: MentionsInbox::default(),
             inventory_refresh_interval: Self::DEFAULT_INVENTORY_REFRESH_INTERVAL,
         }
     }

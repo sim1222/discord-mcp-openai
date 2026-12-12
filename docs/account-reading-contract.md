@@ -1164,6 +1164,11 @@ make revision 13:
   under `gateway_session.holds`, beside `blocks` and `about`. A hold from an
   earlier token next to a healthy `credential` no longer reads as a judgement
   of the current token.
+- `start_account_sync` reads the mentions inbox before its round (see
+  "Mentions inbox"). The job's progress adds `mentions_inbox`.
+  `list_recent_mentions` and `list_mentions` add a `mentions_inbox` coverage
+  object. `traffic_policy.mentions_inbox` and the methods'
+  `mentions_inbox_polled` are new in `get_capabilities`.
 - `recent_messages`, `messages_before` and `messages_after` may answer an
   identical read made within 10 s from memory, with `source: "cache"`,
   `stale: false`, `cache_reason: "answered_within_window"` and
@@ -1171,15 +1176,17 @@ make revision 13:
 
 ### Traffic policy switches
 
-Two daemon environment variables limit the Discord traffic the daemon starts by
-itself. They are parsed like `DISCORD_GATEWAY_OBSERVATION`: case-insensitive,
-empty means unset, and an invalid value stops startup naming the variable.
-Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
+Three daemon environment variables limit the Discord traffic the daemon
+starts by itself. They are parsed like `DISCORD_GATEWAY_OBSERVATION`:
+case-insensitive, empty means unset, and an invalid value stops startup
+naming the variable. Startup logs `thread_discovery`, `mentions_inbox` and
+`inventory_refresh_interval_secs`.
 
 | Variable | Values | Default |
 |---|---|---|
 | `DISCORD_THREAD_DISCOVERY` | `off`: discovery never crawls thread search. `on`: it queues every text, announcement, forum and media channel's thread search | `off` |
 | `DISCORD_INVENTORY_REFRESH_INTERVAL` | `<n>[s\|m\|h\|d]` (plain `<n>` is seconds), 1 s to 365 d | `24h` |
+| `DISCORD_MENTIONS_INBOX` | `on`: `start_account_sync` reads the mentions inbox before its round, at most once per 25 min. `off`: it never does | `on` |
 
 - `start_account_sync(refresh_inventory=true)` reads the inventory (guild list,
   guild channel lists, DM list) at most once per interval for a discovery scope
@@ -1209,11 +1216,45 @@ Startup logs `thread_discovery` and `inventory_refresh_interval_secs`.
 - `get_message_events` is on demand only; no other tool or job reads message
   events.
 - `get_capabilities` reports
-  `traffic_policy: {"thread_discovery", "inventory_refresh_interval_seconds", "request_budget"}`
-  at the top level (`request_budget` since revision 13), and `methods.start_account_sync.defaults` and `.ceilings`
-  (since tool contract revision 11).
+  `traffic_policy: {"thread_discovery", "mentions_inbox", "inventory_refresh_interval_seconds", "request_budget"}`
+  at the top level (`mentions_inbox` and `request_budget` since revision
+  13), and `methods.start_account_sync.defaults` and `.ceilings` (since tool
+  contract revision 11).
 
 Request counts before and after are in [traffic-policy.md](traffic-policy.md).
+
+### Mentions inbox
+
+With `DISCORD_MENTIONS_INBOX=on` (the default) and a user token, each
+`start_account_sync` job that is not a dry run reads
+`GET /users/@me/mentions` before its round. It reads in the web
+notification inbox's form, at most once per 25 minutes per account, at
+background priority and within the request budget. The request shape,
+cadence and limits are in [traffic-policy.md](traffic-policy.md), "Mentions
+inbox".
+
+- New mentions are saved, and their channels' activity is raised, so the
+  same round reads those channels.
+- Unknown channels, typically threads, are looked up and enrolled as
+  targets, at most 5 per poll.
+- Excluded guilds and channels, and channels withheld by execution policy,
+  are never saved.
+- The job's progress adds
+  `mentions_inbox: {status, pages, mentions_new, stored, withheld, deferred, channels_marked, channels_enrolled, channel_lookups, unresolved_channels, reached_held_mark, page_cap_reached, newest_id, covered_from_id, error}`.
+  - `status` is `done`, `partial`, `skipped` (polled within the interval),
+    `paused` (the budget would refuse the page, with `pause_reason`) or
+    `failed`.
+  - A rejected credential fails the job as any round request does. Other
+    poll failures leave the round to run.
+- `list_recent_mentions` and `list_mentions` (not `list_replies`) return
+  `mentions_inbox: {enabled, source, interval_seconds, polled_by, last_attempt_at, last_success_at, newest_mention_id, covered_from_id, covers_oldest, last_status, includes}`.
+  - A mention newer than `newest_mention_id`, or posted after
+    `last_success_at`, may not be cached yet.
+  - With `covers_oldest: true`, the polls have read every mention from the
+    oldest one Discord returned up to `newest_mention_id`.
+  - `includes` is `["direct","role","everyone"]`, the inbox filter. Only
+    `list_mentions` classifies role and everyone mentions;
+    `list_recent_mentions` lists direct mentions and replies.
 
 ### Jobs
 

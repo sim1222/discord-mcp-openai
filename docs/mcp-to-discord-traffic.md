@@ -253,8 +253,11 @@ goal, ranked by value per request:
 
 1. **The notification inbox's mentions read,
    `GET /users/@me/mentions`** [L, read for this audit]. Module 378939
-   `fetchRecentMentions` is called only by the notification inbox (module
-   706341, `loadMoreInbox`, throttled to 1.5 s):
+   `fetchRecentMentions` is called by the notification inbox (module 706341,
+   `loadMoreInbox`, throttled to 1.5 s). Module 226459 also preloads the
+   inbox once per connection: `hasPreloaded`, throttled to 5 s,
+   `loadingTrigger: AUTO_LOAD`. The preload fetches mentions only, no
+   channels.
 
    ```text
    GET /api/v9/users/@me/mentions?limit=25&roles=true&everyone=true&feature=notifications-inbox
@@ -268,8 +271,11 @@ goal, ranked by value per request:
      `before` = the oldest mention held. `hasMoreAfter` is a full page of 25.
    - `CONNECTION_OPEN` clears the held mentions, so every app load starts
      again from the newest page. New mentions then arrive over the Gateway.
-   - One request covers every guild and DM. **Implemented on this branch
-     (§7.4).**
+   - One request covers every guild. Whether it also returns DM messages
+     is not established [I]; DMs keep their own lane.
+   - The web client has no periodic poll: page 1 loads once per app load.
+     **Implemented on this branch (§7.4)** at the cadence of a person
+     reopening the app.
 2. **Narrow the fair lane to what the owner reads.** The owner does not need
    threads they are not in. About 125,000 of the 140,000 targets are public
    threads, most of them archived. Leaving never-read threads out of the fair
@@ -312,8 +318,150 @@ goal, ranked by value per request:
 
 ## 7. Changes on this branch
 
-*Filled in as the changes land.*
+Commits after `01c65b8` (this audit), in order: `5d25b2e`, `59828af`,
+`9d94852`, `6522b2b`, `dd9acf7`, the freshness window (`b903b83`), then
+the mentions inbox poll with these two sections. Tool contract revision 13 carries the visible changes
+([account-reading-contract.md](account-reading-contract.md), "Revision 13
+notes").
+
+### 7.1 One request budget for the whole daemon (G1; bounds G2, G3, G5)
+
+- `discord-api` gains `RequestBudget`, opt-in through
+  `DiscordClient::with_request_budget`. Every attempt passes it before it is
+  sent, retries included; `attempt_all` holds the client's only send.
+- The daemon runs under `REQUEST_BUDGET` (`main.rs`): a burst of 10, refilled
+  at 15 a minute, and 180 an hour. Background work leaves 3 of the burst and
+  30 of the hour to tool calls.
+- **True bounds.** Both buckets start full, so these hold:
+  - about 25 requests in any minute;
+  - at most about 360 in any hour, and only in the first hour after a quiet
+    one;
+  - 180 an hour sustained.
+- **A tool call** waits for its slot when it comes within its 10 s wait
+  budget. Otherwise it is refused at once and nothing is sent.
+  - A live read with a cached answer returns it with `source: "cache"`,
+    `stale: true`, `fallback_reason: "bridge_rate_limited"` and
+    `retry_after_ms`.
+  - Any other call fails with `code: "bridge_rate_limited"`,
+    `error_source: "rate_limit"` and `retryable: true`.
+- **Background work** takes only tokens above the reserves.
+  - The account round, discovery, the scoped crawl and metadata refetch
+    pause with `pause_reason`. No target, channel or discovery task is
+    blamed.
+  - A round the budget would refuse attempts nothing, so its targets keep
+    their turn.
+- `get_capabilities` reports `traffic_policy.request_budget`.
+  `get_sync_status.metrics` counts `budget_refusals`, `budget_waits` and
+  `budget_wait_ms`.
+- **Effect on §2.** Every row is capped at about 25 a minute and 180 an hour
+  sustained. A `start_sync` restart loop drops from 5,000–12,600 an hour to
+  at most 150. An MCP loop now looks like a person clicking steadily: 15 a
+  minute at most, 3 a minute on average over an hour. That is still above a
+  person's 5 a minute during active minutes; see §8.
+
+### 7.2 Coalescing and a freshness window (G4)
+
+- Identical requests in flight at the same time send once and share the
+  answer, error included. "Identical" means the same priority, path and
+  query. They are counted in `coalesced`.
+- `recent_messages`, `messages_before` and `messages_after` keep Discord's
+  answer for **10 s**. That is the web client's stale-refetch throttle, one
+  per channel per 10 s (W1 §3.7).
+  - An identical read within that time (same channel, cursor and limit)
+    sends nothing. It gets the same answer back, marked `source: "cache"`,
+    `stale: false`, `cache_reason: "answered_within_window"` and
+    `answered_ms_ago`.
+  - A channel the caller may no longer read is not answered from memory.
+  - At most 64 answers are kept (`fresh_answers.rs`).
+
+### 7.3 Status that says what it means (G6, G8, M1, M2, M6)
+
+- **Holds (G6, M1).** The Gateway holds move under `gateway_session.holds`:
+  `required_action_on_record`, `credential_rejected_on_record`,
+  `hold_matches_current_token`, `blocks` and `about`. `blocks` lists what a
+  hold stops: `gateway_identify`, plus `background_rounds` for a required
+  action. The top-level `credential.status` stays the REST verdict. A hold
+  from token #5 beside `credential.status: "ok"` no longer reads as "the
+  token is rejected".
+- **Read state (G8, M2).** With the Gateway disabled or a hold on record,
+  `read_state` and `methods.get_read_state` report `supported: "partial"`,
+  `source: "retained_gateway_observation"`, a `reason` and
+  `discord_mention_count_supported: false`.
+- **Minor (M6).** In disabled mode, `events` reports `supported: false`,
+  `mode: "none"`. The limitation text says there is no automatic background
+  crawling, and that `start_account_sync` and `start_sync` run bounded rounds
+  only when called.
+
+### 7.4 The mentions inbox poll (G7 for mentions, M4)
+
+Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
+
+- Before its round, each `start_account_sync` job reads
+  `GET /users/@me/mentions` in the inbox's own form: the newest 25 mentions,
+  roles and everyone included. It reads at most once per 25 minutes per
+  account, at background priority and within the budget.
+- Later polls read newest first and stop at the last mention held, at most
+  4 pages, 1.5 s apart.
+- New mentions are saved. Their channels are marked as having unseen
+  activity, so the same round reads them.
+- Unknown channels, typically threads, are looked up and enrolled, at most
+  5 a poll.
+- Exclusions and execution policy are honoured.
+- `list_recent_mentions` and `list_mentions` report `mentions_inbox`: how far
+  the polls reached and when.
+- **Latency.** The §5 row "A mention of the account anywhere" changes from
+  "months to never" to **the next round, about 30 minutes**. Any thread or
+  channel counts, read before or not. The cost is about 48 requests a day,
+  plus up to 5 channel lookups a poll when mentions land in unknown threads.
+- **Cadence.** The web client loads page 1 once per app load and then
+  relies on the Gateway. Two loads an hour is a person reopening the app,
+  not an open client.
+
+### 7.5 Tests added
+
+- `discord-api`:
+  - `request_budget`: refill, burst and reserves, the true bounds
+    (`the_daemon_rates_bound_any_minute_and_any_hour`), `wait_for` reserving
+    nothing;
+  - `client`: refusal unsent, retries counted, coalescing with a dropped
+    leader, `a_background_refusal_is_known_before_asking`;
+  - `endpoints`: `recent_mentions_use_the_notification_inbox_form`.
+- `discord-store`: the mentions inbox state round trip and refusals.
+- `discord-reader-daemon`:
+  - `api/request_budget_tests.rs`: cache fallbacks past the burst, an error
+    with nothing cached, 6 identical reads → 1 request, capabilities with
+    and without a budget;
+  - `account_sync`: a refused round blames no target, refused discovery
+    keeps its task first, a round that would be refused attempts nothing;
+  - `scoped_sync`, `metadata_refetch`: a refusal pauses without blaming;
+  - capabilities: holds, read state that cannot be current, `traffic_policy`
+    with `mentions_inbox` and `mentions_inbox_polled`;
+  - `mentions_inbox/tests.rs` (15 tests):
+    - the first poll, paging to the mark, the page cap, a failure before the
+      mark;
+    - spacing, the interval, budget refusal before and at the first page;
+    - a rejected credential, exclusions, unknown threads looked up, enrolled
+      and due, the lookup cap, invalid pages, coverage;
+  - `a_round_reads_the_mentions_inbox_first_and_the_mention_tools_report_it`:
+    the request line, poll before the first page, the tools' coverage, the
+    second job skipped;
+  - `fresh_answers` (2) and
+    `an_identical_page_read_within_the_window_sends_nothing`;
+  - `main.rs`: the budget constants in the startup log,
+    `DISCORD_MENTIONS_INBOX` parsing.
 
 ## 8. Gaps left, and why
 
-*Filled in as the changes land.*
+| Gap | State | Why it is left |
+|---|---|---|
+| G2: `start_sync` and `start_account_sync` can still be restarted back to back | Bounded: background work gets at most 150 requests an hour sustained | The budget already makes a restart loop cost what one long job costs. Spacing between jobs would add a second rule without lowering the bound |
+| G3: `list_guilds`, `get_message_events`, `list_channels` and a stale `get_member` still send Tier A/B requests on every call | Rate-bounded only | Caching them is a contract change: `list_guilds` and `list_channels` are live reads by contract. The natural next step is the `list_dms` treatment, an answer from the cache within the inventory interval |
+| G5: reply previews add up to 5 lookups a read | Each lookup goes through the budget; the 10 s freshness window repeats none | Previews are a documented feature. Cache-only previews, or a smaller cap, change answers |
+| G7 for channels and threads: new messages that mention nobody still reach the cache hours to years late | Unchanged; proposals 2–6 in §5 | Proposal 2, narrowing the fair lane to what the owner reads, costs no request. It changes the ranking and the account contract, so it needs the owner's decision. Proposals 4–6 are not web-like or are blocked on stage 2 |
+| G9 / M5: `get_message_raw` and `get_attachment` have no cached fallback | Unchanged | It needs a decision on what a cached raw answer may claim; not traffic |
+| M3: activity-based answers lag by up to a day, and the lag is not stated | Unchanged; for mentions, the inbox poll closes it | Stating the lag needs a per-channel "last checked" in `list_changed_channels`, a contract change |
+| Freshness window covers three page reads only | `get_message`, `message_context`, `read_thread` and `list_threads` still send each call, through the budget and coalescing | These have cursors or compound answers whose repetition the audit did not measure. The page reads were the loop pattern in §2 |
+| The budget is a constant, per process | A restart refills it, at most about 6 restarts a day | A setting invites raising it. Persisting the buckets across restarts was not worth a schema change at that restart rate |
+| More than 100 new mentions between two polls | Reported as `page_cap_reached`; mentions between the 4th page and the old mark are not read | 4 pages is a person scrolling the inbox; reading further is not web-like |
+| Web evidence is static | Build 692354 main bundle only; lazy chunks were not read; no network capture | The audit's rule: no Discord token, nothing sent to Discord. Request shapes and cadences rest on modules 378939, 706341 and 226459 of that bundle |
+| No third-party cross-check of `/users/@me/mentions` | Not checked against public documentation such as userdoccers | The bundle is the primary source. A public page could confirm the parameters but could not override the bundle |

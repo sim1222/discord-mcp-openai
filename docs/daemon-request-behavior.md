@@ -156,6 +156,7 @@ All variants are in `api/endpoints.rs:24-114`. Query strings are built in
 | `SearchChannelMessages` | `/channels/{c}/messages/search?content=Q&offset=N&limit≤25[&sort_by][&sort_order]` | `search_server_side` only (`d/api.rs:1969-1978`) |
 | `GetMessageEvents` | `/channels/{c}/messages/{m}/events` | `get_message_events` (`d/api.rs:2347-2352`) |
 | `GetMessage` | `/channels/{c}/messages/{m}` | **bot tokens only** (`d/message_lookup.rs:111-114`). For a user token the path is built only to validate the IDs (`d/message_lookup.rs:92-102`) |
+| `GetRecentMentions` (added after this measurement) | `/users/@me/mentions?[before=M&]limit=25&roles=true&everyone=true&feature=notifications-inbox` | the mentions inbox poll before an account round, user tokens only (`d/mentions_inbox.rs`; see [traffic-policy.md](traffic-policy.md), "Mentions inbox") |
 
 **Defined but never sent** (no non-test call site): `GetGuild`,
 `GetGuildActiveThreads`, `GetThread`, `ListPublicArchivedThreads`,

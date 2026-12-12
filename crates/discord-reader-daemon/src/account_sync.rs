@@ -48,6 +48,8 @@ pub(crate) struct AccountSyncOptions {
     pub(crate) session_inventory: Option<Value>,
     /// Targets a live session proves gone.
     pub(crate) known_gone: Option<Arc<dyn KnownGone>>,
+    /// The mentions inbox poll run before the round, when the daemon polls it.
+    pub(crate) mentions_inbox: Option<crate::mentions_inbox::MentionsInboxPolicy>,
 }
 
 /// A caller budget lowered to the daemon's ceiling.
@@ -90,6 +92,7 @@ impl Default for AccountSyncOptions {
             clamped: Vec::new(),
             session_inventory: None,
             known_gone: None,
+            mentions_inbox: None,
         }
     }
 }
@@ -922,8 +925,17 @@ async fn run_account_sync_inner(
             "account inventory refresh skipped"
         );
     }
+    let inbox = match &options.mentions_inbox {
+        Some(policy) if !state.cancelled(&id).await? => {
+            Some(poll_mentions_inbox(source, &cache, &id, &user, policy).await?)
+        }
+        _ => None,
+    };
     let mut job = run_round(&state, source, job, &options).await?;
     let report = &mut job.progress;
+    if let Some(inbox) = inbox {
+        report["mentions_inbox"] = inbox;
+    }
     report["inventory_refresh_skipped"] = json!(refresh_skipped);
     report["skipped_known_gone"] = state.skipped.report();
     // Normal progress of a cycle split across rounds, not a reason to raise budgets.
@@ -936,6 +948,35 @@ async fn run_account_sync_inner(
     // The terminal status is written once, in the complete record.
     state.progress(&job).await?;
     Ok(job.progress)
+}
+
+/// Read the mentions inbox before the round, so channels with new mentions
+/// are read in it. Only a rejected credential stops the job.
+async fn poll_mentions_inbox(
+    source: &DiscordAccountSource,
+    cache: &JobCache,
+    id: &str,
+    user: &str,
+    policy: &crate::mentions_inbox::MentionsInboxPolicy,
+) -> Result<Value, AccountSyncError> {
+    let inbox = crate::mentions_inbox::DiscordMentions::new(
+        Arc::clone(&source.client),
+        Arc::clone(&source.channels),
+    );
+    let report = crate::mentions_inbox::poll(&inbox, cache, user, policy)
+        .await
+        .map_err(|rejected| AccountSyncError { data: rejected.0 })?;
+    tracing::info!(
+        job_id = id,
+        status = report["status"].as_str(),
+        pages = report["pages"].as_u64(),
+        mentions_new = report["mentions_new"].as_u64(),
+        stored = report["stored"].as_u64(),
+        channels_marked = report["channels_marked"].as_u64(),
+        channels_enrolled = report["channels_enrolled"].as_u64(),
+        "mentions inbox polled"
+    );
+    Ok(report)
 }
 
 /// Round progress is logged after this many attempted targets.

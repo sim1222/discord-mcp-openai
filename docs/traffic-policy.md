@@ -17,6 +17,7 @@ asks for explicitly, such as `list_threads`, `list_channels` or
 |---|---|---|---|
 | `DISCORD_THREAD_DISCOVERY` | `off`, `on` | `off` | Whether account discovery crawls thread search (below) |
 | `DISCORD_INVENTORY_REFRESH_INTERVAL` | `<n>[s\|m\|h\|d]`, plain `<n>` is seconds, 1 s to 365 d | `24h` | How long inventory read from Discord answers from the cache |
+| `DISCORD_MENTIONS_INBOX` | `off`, `on` | `on` | Whether `start_account_sync` reads the mentions inbox before its round (see "Mentions inbox") |
 
 The variables are parsed like the other daemon settings. An empty value
 means unset, and values are case-insensitive. An invalid value fails startup
@@ -29,11 +30,15 @@ rounds, so about 2.5 hours at a 30-minute schedule. With an interval below
 that, such as `1h`, later guilds are never listed and the inventory never
 becomes fresh. Keep the interval well above the cycle time.
 
-- The startup log records `thread_discovery` and
+- The startup log records `thread_discovery`, `mentions_inbox` and
   `inventory_refresh_interval_secs`.
-- `get_capabilities` reports both as
-  `traffic_policy: {thread_discovery, inventory_refresh_interval_seconds}`
-  (since tool contract revision 11).
+- `get_capabilities` reports them as
+  `traffic_policy: {thread_discovery, mentions_inbox, inventory_refresh_interval_seconds, request_budget}`
+  (since tool contract revision 11; `mentions_inbox` and `request_budget`
+  since revision 13).
+- `TrafficPolicy::default()` has the mentions inbox `off`, so tests and
+  embedders opt in; the daemon binary turns it `on` unless the variable says
+  `off`.
 - `main.rs` builds the `TrafficPolicy` and hands it to
   `DaemonApi::with_traffic_policy`. The API builds each account-sync job's
   options under it (`rpc::account_sync_options(params, policy)`), so a job
@@ -166,6 +171,105 @@ reaches its last parents: each day it starts over from the guild list. Use
 The switch is deliberately not the scope's `include_threads`. That flag is
 part of the discovery scope key and filters thread targets out of the round.
 The switch only decides whether discovery crawls for new threads.
+
+## Mentions inbox
+
+With the Gateway disabled, nothing tells the daemon where the account was
+mentioned. A mention in a thread or in a channel the round has not read for
+months stayed out of the cache
+([mcp-to-discord-traffic.md](mcp-to-discord-traffic.md) §5). Before its round,
+`start_account_sync` now reads the account's mentions inbox. A mention
+anywhere then reaches the cache within one round.
+
+**What is sent.** It is the notification inbox's own request. In web build
+692354 that is `fetchRecentMentions`, module 378939, read statically:
+
+```text
+GET /api/v9/users/@me/mentions?limit=25&roles=true&everyone=true&feature=notifications-inbox
+GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&everyone=true&feature=notifications-inbox
+```
+
+- The keys and their order are the web client's. The web client also passes
+  `guild_id: null`, which its HTTP layer drops (`web@989250`), so neither
+  client sends it.
+- `roles` and `everyone` are the inbox filter's defaults (`true`).
+- The request runs at background priority and goes through the request
+  budget. When the budget would refuse the page, the poll reports `paused`
+  and sends nothing. The interval is then not spent.
+
+**When.**
+
+- A poll runs at most once per 25 minutes per account
+  (`MentionsInboxPolicy::interval`), counted from the last poll that sent a
+  request. On a 30-minute schedule that is once per round. A job that
+  starts sooner reports `status: "skipped"`.
+- The web client preloads the inbox's first page once per Gateway connection
+  (module 226459: `hasPreloaded`, auto-load, throttled to 5 s). It drops the
+  mentions it holds at `CONNECTION_OPEN`.
+- While connected, the web client does not poll the endpoint, because new
+  mentions arrive over the Gateway. The daemon's cadence is therefore that
+  of **a person reopening the app about twice an hour**, not that of a
+  client left open.
+- There is no poll on a dry run, for a bot token (bots have no inbox), or
+  with `DISCORD_MENTIONS_INBOX=off`.
+
+**How far.**
+
+- The first poll reads one page: the newest 25 mentions.
+- A later poll reads newest first and stops at whichever comes first:
+  - the first mention an earlier poll already held (the mark);
+  - a short page;
+  - 4 pages (100 mentions).
+- Pages are 1.5 s apart, the inbox's scroll throttle.
+- A poll that reaches 4 pages reports `page_cap_reached`. Its coverage
+  restarts at the oldest mention it read. Mentions between that one and the
+  old mark are not read.
+- A poll that fails before it reaches the mark (`status: "partial"`) keeps
+  what it read but leaves the mark where it was. The next poll reads down to
+  the mark again.
+
+**What it saves.**
+
+- New mentions, those above the mark, are saved as messages, channel by
+  channel.
+- Each channel's activity is raised to its newest mention. The round's
+  priority lane then reads that channel in the same round, because the poll
+  runs first.
+- A channel the cache does not know, typically a thread, is looked up
+  through `ChannelDirectory` (`GET /channels/{id}`, background priority).
+  The channel is then enrolled as an account target.
+- At most 5 channels are looked up per poll. Channels with the newest
+  mentions go first. A lookup past the cap, or one the budget refuses, waits
+  for the next poll. The mark stays below the waiting mentions, so the next
+  poll reads them again.
+- Mentions in excluded guilds and channels (`account_exclusions`) are never
+  saved, nor are mentions in channels the execution policy withholds. Both
+  are counted in `withheld`.
+- A rejected credential stops the job, as any other round request does. Any
+  other failure goes into the report, and the round still runs.
+
+**Reports.**
+
+- The job's progress has `mentions_inbox`, with these fields:
+  - `status`: `done`, `partial`, `skipped`, `paused` or `failed`;
+  - `pages`, `mentions_new`, `stored`, `withheld` and `deferred`;
+  - `channels_marked`, `channels_enrolled`, `channel_lookups` and
+    `unresolved_channels`;
+  - `reached_held_mark`, `page_cap_reached`, `newest_id`,
+    `covered_from_id` and `error`.
+- The log line `mentions inbox polled` carries the counts. It names no
+  channel and no content.
+- `list_recent_mentions` and `list_mentions` return `mentions_inbox`, with
+  these fields:
+  - `enabled`, `source`, `interval_seconds` and `polled_by`;
+  - `last_attempt_at`, `last_success_at` and `newest_mention_id`;
+  - `covered_from_id`, `covers_oldest`, `last_status` and `includes`.
+
+  A mention newer than `newest_mention_id` may not be in the cache yet.
+- `get_capabilities` reports `traffic_policy.mentions_inbox`. It also sets
+  `mentions_inbox_polled` on `list_mentions` and `list_recent_mentions`.
+- The poll's state is kept per account in the store
+  (`mentions_inbox_state`, key `mentions-inbox-v1`).
 
 ## Channel metadata
 
@@ -363,6 +467,7 @@ observation is younger than the interval. No request is sent.
 | `GET /channels/{id}` | `ChannelDirectory`, for an unknown id: once while the cache keeps the answer; a refusal is asked again after one interval |
 | `GET /channels/{id}/threads/search` | `list_threads` on request; discovery only with `DISCORD_THREAD_DISCOVERY=on` |
 | `GET /channels/{id}/messages` | The message round (below), `start_sync` and the live message tools |
+| `GET /users/@me/mentions` | The mentions inbox poll before an account round: at most one poll per 25 min, 1 page typical, at most 4 |
 
 `list_guilds` and `list_channels` remain live reads. They are explicit
 tools, not part of the routine account round.
@@ -490,19 +595,20 @@ has about 146 guilds, 136 of them included.
 | Message round | 0 (`budget_timeout`) to 50 | ≤ 10 |
 | `list_dms` ×2 | 2 | 0 while the DM list is fresh; 1 per interval |
 | `GET /users/@me` | 0–1, plus 1 per `get_me` call | 1 per process |
+| Mentions inbox | — | 1 typical; ≤ 4 pages and ≤ 5 channel lookups |
 | Gateway sessions (`get_read_state` ×2) | 2 | 2; 0 with `DISCORD_GATEWAY_OBSERVATION=disabled` or `persistent` |
-| **REST per run** | **about 300 to about 1,050** | **≤ 10 typical; ≤ about 43 in the few rounds that refresh inventory** |
+| **REST per run** | **about 300 to about 1,050** | **≤ 11 typical; ≤ about 44 in the few rounds that refresh inventory** |
 
 At a 30-minute cadence the daily total comes to these figures:
 
-- **Now:** at most about 48 × 10 + 138 + 1 + 1 ≈ **620 REST requests**.[^estimate]
+- **Now:** at most about 48 × 11 + 138 + 1 + 1 ≈ **670 REST requests**.[^estimate]
 - **Before:** about 14,400–48,000 REST requests.
 - **Gateway:** unchanged. The Gateway switch is separate
   (`DISCORD_GATEWAY_OBSERVATION`).
 - **With `DISCORD_GATEWAY_OBSERVATION=persistent`** and the session live all
   day, inventory, `list_dms`, the own `get_member` and `/users/@me` cost
-  nothing, so the total is about **480 REST requests**, all of them message
-  rounds. The Gateway side is one IDENTIFY per process (at most 6 a day) and a
+  nothing, so the total is about **530 REST requests**: the message rounds
+  and their inbox polls. The Gateway side is one IDENTIFY per process (at most 6 a day) and a
   heartbeat every ~41 s. See [persistent-gateway.md](persistent-gateway.md)
   §6.8.
 
@@ -520,4 +626,6 @@ At a 30-minute cadence the daily total comes to these figures:
       retryably;
     - `list_dms` reads sent live because a later READY observation holds a
       new DM;
-    - the extra `max_targets` a caller may ask for, up to the ceiling of 25.
+    - the extra `max_targets` a caller may ask for, up to the ceiling of 25;
+    - inbox polls past the first page (more than 25 new mentions since the
+      last poll) and their channel lookups.

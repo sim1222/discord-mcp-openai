@@ -22,7 +22,7 @@ use discord_api::{
 use discord_reader_daemon::gateway_holds::{run_holds_command, HoldsCommand, OperatorHold};
 use discord_reader_daemon::{
     recorded_live_at, rpc, token_fingerprint, DaemonApi, GatewayMode, GatewayObservation,
-    LiveAccount, StoreSessionLedger, ThreadDiscovery, TrafficPolicy, WriterHandle,
+    LiveAccount, MentionsInbox, StoreSessionLedger, ThreadDiscovery, TrafficPolicy, WriterHandle,
 };
 use discord_store::Store;
 use tracing::{info, warn, Level};
@@ -45,6 +45,7 @@ const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
 const GATEWAY_OBSERVATION_ENV: &str = "DISCORD_GATEWAY_OBSERVATION";
 const THREAD_DISCOVERY_ENV: &str = "DISCORD_THREAD_DISCOVERY";
 const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL";
+const MENTIONS_INBOX_ENV: &str = "DISCORD_MENTIONS_INBOX";
 
 // Browser profile defaults: the Discord web client in Microsoft Edge stable on
 // Linux, the operator's login browser, captured 2026-12-11 (UTC). Edge
@@ -405,6 +406,13 @@ fn traffic_policy(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Traffi
             anyhow::bail!("{THREAD_DISCOVERY_ENV} must be `off` or `on`, got {other:?}")
         }
     };
+    let mentions_inbox = match setting(MENTIONS_INBOX_ENV).as_deref() {
+        None | Some("on") => MentionsInbox::On,
+        Some("off") => MentionsInbox::Off,
+        Some(other) => {
+            anyhow::bail!("{MENTIONS_INBOX_ENV} must be `on` or `off`, got {other:?}")
+        }
+    };
     let inventory_refresh_interval = match setting(INVENTORY_REFRESH_INTERVAL_ENV) {
         None => TrafficPolicy::default().inventory_refresh_interval,
         Some(value) => refresh_interval(&value).ok_or_else(|| {
@@ -415,6 +423,7 @@ fn traffic_policy(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Traffi
     };
     Ok(TrafficPolicy {
         thread_discovery,
+        mentions_inbox,
         inventory_refresh_interval,
     })
 }
@@ -458,6 +467,7 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         max_concurrent_requests = config.max_concurrent_requests,
         gateway_observation = config.gateway_observation.name(),
         thread_discovery = config.traffic.thread_discovery.name(),
+        mentions_inbox = config.traffic.mentions_inbox.name(),
         inventory_refresh_interval_secs = config.traffic.inventory_refresh_interval.as_secs(),
         database = %options.database.display(),
         socket = %options.socket.display(),
@@ -1243,12 +1253,29 @@ mod tests {
         ] {
             let policy = traffic_policy(env(pairs)).unwrap();
             assert_eq!(policy.thread_discovery, ThreadDiscovery::Off, "{pairs:?}");
+            assert_eq!(policy.mentions_inbox, MentionsInbox::On, "{pairs:?}");
             assert_eq!(
                 policy.inventory_refresh_interval,
                 Duration::from_secs(24 * 3600),
                 "{pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_mentions_inbox_poll_can_be_turned_off() {
+        for (value, expected) in [
+            ("off", MentionsInbox::Off),
+            (" OFF ", MentionsInbox::Off),
+            ("on", MentionsInbox::On),
+        ] {
+            let policy = traffic_policy(env(&[("DISCORD_MENTIONS_INBOX", value)])).unwrap();
+            assert_eq!(policy.mentions_inbox, expected, "{value:?}");
+        }
+        let error = traffic_policy(env(&[("DISCORD_MENTIONS_INBOX", "yes")]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("DISCORD_MENTIONS_INBOX"), "{error}");
     }
 
     #[test]
@@ -1328,6 +1355,7 @@ mod tests {
                     gateway_observation: GatewayMode::OnDemand,
                     traffic: TrafficPolicy {
                         thread_discovery: ThreadDiscovery::On,
+                        mentions_inbox: MentionsInbox::On,
                         inventory_refresh_interval: Duration::from_secs(3600),
                     },
                     server: rpc::ServerConfig::default(),
@@ -1335,6 +1363,7 @@ mod tests {
             );
         });
         assert!(logs.contains("thread_discovery=\"on\""), "{logs}");
+        assert!(logs.contains("mentions_inbox=\"on\""), "{logs}");
         assert!(
             logs.contains("inventory_refresh_interval_secs=3600"),
             "{logs}"

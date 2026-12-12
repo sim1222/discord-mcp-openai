@@ -230,6 +230,34 @@ The daemon routes a search the way the web client does.
   - The daemon does not retry. The web client retries after `Retry-After`
     (5 s by default) up to 5 times; a caller can do the same.
 
+## Mentions inbox (`GET /users/@me/mentions`)
+
+The mentions inbox poll (`DiscordRequest::GetRecentMentions`) sends the
+notification inbox's form of `fetchRecentMentions` (module 378939):
+
+```text
+?limit=25&roles=true&everyone=true&feature=notifications-inbox
+?before=M&limit=25&roles=true&everyone=true&feature=notifications-inbox
+```
+
+- The web client builds the query as
+  `{before, limit, guild_id, roles, everyone, feature}`. Null keys are
+  dropped (`web@989250`). The inbox passes no `guild_id` and no `before` on
+  the first page, so the daemon sends neither.
+- `limit` is always 25 (`RECENT_MENTIONS_PAGE`). A page shorter than 25 is
+  the last, as the web client's `hasMoreAfter: n.length >= 25` has it.
+- `before` is the oldest mention the poll has read. It is validated as a
+  snowflake, like every other cursor.
+- `roles` and `everyone` are `true`, the inbox filter's defaults. A person
+  can turn them off in the inbox; the daemon has no such setting (*inferred*:
+  most accounts keep the defaults).
+- The route has no major parameter. It shares the `GET /users/@me/mentions`
+  bucket key with nothing else.
+- The web client sends it with `retries: 2`, which apply only to 502, 504,
+  507, 522, 523, 524, 598 and 599 (see
+  [web client request behavior](web-client-request-behavior.md) §3.7 and
+  §5). The daemon does not retry a 5xx; the next poll reads again.
+
 ## Removed request
 
 `GetReactions` (`GET …/reactions/{emoji}`) had no call site and sent a shape

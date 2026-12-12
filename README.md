@@ -422,13 +422,14 @@ sudo systemctl start discord-reader-daemon
 
 ### 通信量の制限 (traffic policy)
 
-daemon が自分から Discord に送る要求を、次の 2 つの変数で抑えます。
+daemon が自分から Discord に送る要求を、次の 3 つの変数で抑えます。
 どちらも大文字小文字は区別せず、空は未設定と同じです。不正な値は変数名を示して起動失敗になります。
 
 | 変数 | 意味 | 既定値 |
 | --- | --- | --- |
 | `DISCORD_THREAD_DISCOVERY` | `off` (アカウント同期の探索でスレッド検索を巡回しない) か `on` (テキスト・アナウンス・フォーラム・メディアの全チャンネルのスレッド検索を巡回する) | `off` |
 | `DISCORD_INVENTORY_REFRESH_INTERVAL` | サーバー一覧・チャンネル一覧・DM 一覧をキャッシュから答える期間。`<n>[s\|m\|h\|d]` (単位なしは秒)、1 秒〜365 日 | `24h` |
+| `DISCORD_MENTIONS_INBOX` | `on` (`start_account_sync` がラウンドの前にメンション受信箱を読む。25 分に最大 1 回) か `off` (読まない) | `on` |
 
 - `off` でも `list_threads` / `read_thread` で 1 チャンネル分のスレッドは要求時に読めます。
 - `start_account_sync(refresh_inventory=true)` は、同じ範囲 (scope key。除外を変えると別の範囲) の前回の探索サイクルの開始がこの期間内なら探索を省き、`inventory_refresh_skipped: {reason, last_refreshed_at, refresh_interval_seconds}` を返します。
@@ -450,7 +451,21 @@ daemon が自分から Discord に送る要求を、次の 2 つの変数で抑�
 - チャンネル情報 (`GET /channels/{id}`) は、キャッシュにない ID だけ取得してキャッシュに保存します。
   - 記憶するのは、Discord がそのチャンネルを拒否した場合 (コード 50001 / 50013 / 20002、または 404 とコード 10003) だけです。記憶は 1 期間で消えます。
   - コードのない 403 や一時的な失敗は記憶しないので、次の呼び出しで取り直します。
-- 起動ログに `thread_discovery` / `inventory_refresh_interval_secs` が出ます。`get_capabilities` は `traffic_policy` として返します。
+- 起動ログに `thread_discovery` / `mentions_inbox` / `inventory_refresh_interval_secs` が出ます。`get_capabilities` は `traffic_policy` として返します。
+
+#### メンション受信箱 (mentions inbox)
+
+Gateway を無効にしていると、どこでメンションされたかを daemon に知らせるものがありません。スレッドや何か月も読んでいないチャンネルでのメンションは、キャッシュに入りませんでした。そこで `start_account_sync` は、ラウンドの前にアカウントのメンション受信箱を読みます。
+
+- 送る要求は Web クライアントの通知受信箱と同じ形です: `GET /users/@me/mentions?limit=25&roles=true&everyone=true&feature=notifications-inbox`。古いページには `before=` を付けます。
+- 頻度は 1 アカウントにつき 25 分に最大 1 回です (30 分ごとのスケジュールなら 1 ラウンドに 1 回)。Web クライアントは接続ごとに 1 回だけ先頭ページを読み、その後は Gateway で受け取ります。daemon の頻度は「アプリを 1 時間に 2 回ほど開き直す人」に相当します。開きっぱなしのクライアントと同等ではありません。
+- 初回は最新 25 件の 1 ページだけを読みます。以降は新しい順に読み、前回読んだ最新のメンションに届いたところで止めます。上限は 4 ページで、ページの間隔は 1.5 秒です。途中で失敗した場合は前回の位置を動かさず、次回にもう一度そこまで読みます。
+- 新しいメンションはメッセージとして保存し、そのチャンネルを「未確認の新着あり」にします。同じラウンドの優先レーンが、そのチャンネルを読みます。
+- キャッシュにないチャンネル (主にスレッド) は、1 回の poll で最大 5 件まで `GET /channels/{id}` で調べ、同期対象に加えます。残りは次回に回します。
+- 除外したサーバー・チャンネルと、実行ポリシーで止めているチャンネルのメンションは保存しません。
+- 要求はバックグラウンド優先度で要求予算を通ります。予算が足りなければ何も送らず `paused` を報告し、25 分の間隔も消費しません。
+- dry run、bot token、`DISCORD_MENTIONS_INBOX=off` のときは読みません。
+- ジョブの進捗に `mentions_inbox` (`status` / `pages` / `stored` / `channels_marked` / `channels_enrolled` など) が付きます。`list_recent_mentions` と `list_mentions` は `mentions_inbox` (`newest_mention_id` / `last_success_at` / `covers_oldest` など) を返します。`newest_mention_id` より新しいメンションは、まだキャッシュにないかもしれません。
 
 #### 要求予算 (request budget)
 
@@ -961,6 +976,7 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 | メッセージ | レベル | 主なフィールド |
 |---|---|---|
 | `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` / `thread_discovery` |
+| `mentions inbox polled` | `INFO` | `job_id` / `status` / `pages` / `mentions_new` / `stored` / `channels_marked` / `channels_enrolled`。ラウンドの前にメンション受信箱を読んだ |
 | `account inventory refresh skipped` | `INFO` | `job_id` / `last_refreshed_at` / `reason` (`refreshed_within_interval`、`listing_retry_pending`、`persistent` で常駐セッションが在庫を保っているときは `gateway_session_inventory`) / `listing_retry_at` (一覧の取り直しを待つときだけ)。在庫が新しいため探索を省いた (レポートの `inventory_refresh_skipped`) |
 | `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` (1 操作も実行できなかったとき、または要求予算に断られて止まったときに 1) / `cycle_complete` |
 | `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |

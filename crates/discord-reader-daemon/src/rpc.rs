@@ -723,6 +723,7 @@ pub(crate) fn account_sync_options(
         clamped,
         session_inventory: None,
         known_gone: None,
+        mentions_inbox: None,
     })
 }
 

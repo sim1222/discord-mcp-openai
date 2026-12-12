@@ -509,6 +509,14 @@ impl DaemonApi {
         self
     }
 
+    /// The mentions inbox poll account rounds run, when the traffic policy
+    /// turns it on and the account is a user's: bots have no inbox.
+    fn mentions_inbox_policy(&self) -> Option<crate::mentions_inbox::MentionsInboxPolicy> {
+        (self.traffic.mentions_inbox == crate::traffic_policy::MentionsInbox::On
+            && self.client.token_kind() == discord_api::TokenKind::User)
+            .then(crate::mentions_inbox::MentionsInboxPolicy::default)
+    }
+
     /// Channel metadata remembers Discord's refusals for one inventory interval.
     fn channel_directory(
         client: &SharedDiscordClient,
@@ -988,8 +996,14 @@ impl DaemonApi {
         budget: std::time::Duration,
     ) -> Result<Value, RpcError> {
         use crate::recent_mentions::Error;
+        let inbox = self.mentions_inbox_policy();
         let result = cache_task::run(&self.store, budget, move |store| {
-            Ok(crate::recent_mentions::page(store, &user, params))
+            let mut page = crate::recent_mentions::page(store, &user, params);
+            if let Ok(page) = &mut page {
+                page["mentions_inbox"] =
+                    crate::mentions_inbox::coverage(store, &user, inbox.as_ref())?;
+            }
+            Ok(page)
         })
         .await
         .map_err(Error::Cache)
@@ -1063,14 +1077,15 @@ impl DaemonApi {
         if let Some(cursor) = params.next_cursor.clone() {
             let params = params.clone();
             let budget = cache_task::INTERACTIVE_BUDGET.min(remaining());
+            let inbox = self.mentions_inbox_policy();
             return cache_task::run(&self.store, budget, move |store| {
-                Ok(crate::inbox_scan::resume(
-                    store,
-                    &me_id,
-                    &params,
-                    replies_only,
-                    &cursor,
-                ))
+                let mut page =
+                    crate::inbox_scan::resume(store, &me_id, &params, replies_only, &cursor);
+                if let (Ok(page), false) = (&mut page, replies_only) {
+                    page["mentions_inbox"] =
+                        crate::mentions_inbox::coverage(store, &me_id, inbox.as_ref())?;
+                }
+                Ok(page)
             })
             .await
             .map_err(store_error)?
@@ -1104,8 +1119,17 @@ impl DaemonApi {
             session_read_states,
         };
         let scan = budget.scan;
+        let inbox = self.mentions_inbox_policy();
         cache_task::run(&self.store, remaining(), move |store| {
-            Ok(crate::inbox_scan::list(store, &request, &scan))
+            let mut page = crate::inbox_scan::list(store, &request, &scan);
+            if let (Ok(page), false) = (&mut page, replies_only) {
+                page["mentions_inbox"] = crate::mentions_inbox::coverage(
+                    store,
+                    &request.account_user_id,
+                    inbox.as_ref(),
+                )?;
+            }
+            Ok(page)
         })
         .await
         .map_err(store_error)?
@@ -2258,6 +2282,7 @@ impl ReaderApi for DaemonApi {
             options.session_inventory = live.inventory_skip(&user, Utc::now());
             options.known_gone = live.known_gone(Utc::now());
         }
+        options.mentions_inbox = self.mentions_inbox_policy();
         let job = self.account_jobs.start(&id);
         let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
         let (client, channels) = (Arc::clone(&self.client), Arc::clone(&self.channels));
@@ -2337,6 +2362,7 @@ impl ReaderApi for DaemonApi {
                 store.schema_version().map_err(store_error)
             })
             .await?;
+        let inbox_polled = self.mentions_inbox_policy().is_some();
         let refresh_interval_seconds = self.traffic.inventory_refresh_interval.as_secs();
         let sync_defaults = crate::account_sync::AccountSyncOptions::default();
         let persistent = self.persistent();
@@ -2403,7 +2429,7 @@ impl ReaderApi for DaemonApi {
             "client_profile": profile.name(),
             "gateway_observation": self.gateway_observation.name(),
             "gateway_session": self.gateway_session_report(),
-            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds, "request_budget": self.request_budget_report()},
+            "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "mentions_inbox": self.traffic.mentions_inbox.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds, "request_budget": self.request_budget_report()},
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
@@ -2441,8 +2467,8 @@ impl ReaderApi for DaemonApi {
                 "message_context": {"supported": true},
                 "search_messages": {"supported": true, "notes": "local FTS over cached messages"},
                 "search_server_side": {"supported": "partial", "page_size":MESSAGE_SEARCH_PAGE, "notes": "one channel per search: a server channel through the guild search restricted to it, a DM or group DM through the channel search; free text only (search operators are refused); index_not_ready while Discord indexes"},
-                "list_mentions": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
-                "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false},
+                "list_mentions": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations","mentions_inbox_polled":inbox_polled},
+                "list_recent_mentions": {"supported":true,"source":"cache","network_requests":0,"scan_limit":200,"limit_default":20,"limit_max":50,"response_bytes_max":12288,"wait_timeout_seconds":2,"includes_self_posts":false,"read_state_evaluated":false,"classification":["direct","reply"],"paging":"live_exclusive_message_id","complete":false,"mentions_inbox_polled":inbox_polled},
                 "list_replies": {"supported": true,"time_bounds":"inclusive","guild_and_channel":"intersection","includes_self_posts":true,"coverage_basis":"cached_observations"},
                 "read_thread": {"supported": true},
                 "list_threads": {"supported": "partial", "requires":"channel_id", "filters":["archived","all"], "effective_limit_max":25,"notes": "GET parent channel threads/search in the web client's archived-thread form: archived threads only; parent metadata from the cache, fetched once per process when unknown; active, joined and guild-wide scopes unsupported"},
@@ -3347,6 +3373,80 @@ pub(crate) mod tests {
             "{scheduled:?}"
         );
         assert!(scheduled.len() <= 10, "{scheduled:?}");
+    }
+
+    #[tokio::test]
+    async fn a_round_reads_the_mentions_inbox_first_and_the_mention_tools_report_it() {
+        let scheduled = scheduled_discord();
+        let mock = spawn_routed_mock(Arc::new(move |line: String| {
+            if line.contains("/users/@me/mentions") {
+                return Box::pin(async {
+                    (
+                        200,
+                        r#"[{"id":"5000","channel_id":"100","guild_id":"10","author":{"id":"8","username":"bob"},"content":"<@7> hi","timestamp":"2026-12-13T00:00:00.000000+00:00","mentions":[{"id":"7","username":"alice"}]}]"#
+                            .to_string(),
+                    )
+                });
+            }
+            scheduled(line)
+        }))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        let api = api.with_traffic_policy(crate::TrafficPolicy {
+            mentions_inbox: crate::MentionsInbox::On,
+            ..crate::TrafficPolicy::default()
+        });
+        api.get_capabilities().await.unwrap();
+        let first = finished_account_sync(&api).await;
+        assert_eq!(
+            first["progress"]["mentions_inbox"]["status"], "done",
+            "{first}"
+        );
+        assert_eq!(first["progress"]["mentions_inbox"]["stored"], 1, "{first}");
+        let requests: Vec<String> = std::mem::take(&mut *mock.requests.lock().unwrap());
+        let mentions: Vec<&String> = requests
+            .iter()
+            .filter(|line| line.contains("/users/@me/mentions"))
+            .collect();
+        assert_eq!(mentions.len(), 1, "{requests:?}");
+        assert!(
+            mentions[0].contains(
+                "/users/@me/mentions?limit=25&roles=true&everyone=true&feature=notifications-inbox "
+            ),
+            "{mentions:?}"
+        );
+        let first_page = requests
+            .iter()
+            .position(|line| line.contains("/messages"))
+            .unwrap();
+        let inbox = requests
+            .iter()
+            .position(|line| line.contains("/users/@me/mentions"))
+            .unwrap();
+        assert!(inbox < first_page, "{requests:?}");
+        assert!(store.get_message("5000").unwrap().is_some());
+
+        let recent = api
+            .list_recent_mentions(serde_json::from_value(json!({"since_message_id":"1"})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(recent["mentions"][0]["id"], "5000", "{recent}");
+        assert_eq!(recent["mentions_inbox"]["newest_mention_id"], "5000");
+        assert_eq!(recent["mentions_inbox"]["enabled"], true);
+        let listed = api.list_mentions(InboxFilter::default()).await.unwrap();
+        assert_eq!(listed["mentions_inbox"]["newest_mention_id"], "5000");
+
+        let second = finished_account_sync(&api).await;
+        assert_eq!(
+            second["progress"]["mentions_inbox"]["status"], "skipped",
+            "{second}"
+        );
+        assert!(!mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/users/@me/mentions")));
     }
 
     #[tokio::test]
@@ -4991,7 +5091,7 @@ pub(crate) mod tests {
         let value = api.get_capabilities().await.unwrap();
         assert_eq!(
             value["traffic_policy"],
-            json!({"thread_discovery":"off","inventory_refresh_interval_seconds":86400,"request_budget":{"enabled":false}})
+            json!({"thread_discovery":"off","mentions_inbox":"off","inventory_refresh_interval_seconds":86400,"request_budget":{"enabled":false}})
         );
         let sync = &value["methods"]["start_account_sync"];
         assert_eq!(sync["defaults"]["max_targets"], 10);
@@ -5002,6 +5102,9 @@ pub(crate) mod tests {
             json!({"max_targets":25,"max_discovery_http_requests":100,"over_ceiling":"lowered_and_reported_in_budgets_clamped"})
         );
         assert_eq!(sync["thread_discovery"], "off");
+        for method in ["list_mentions", "list_recent_mentions"] {
+            assert_eq!(value["methods"][method]["mentions_inbox_polled"], false);
+        }
         assert_eq!(
             value["methods"]["get_message_events"]["on_demand_only"],
             true
@@ -5014,15 +5117,19 @@ pub(crate) mod tests {
         let (api, _) = api_for(&mock.base);
         let api = api.with_traffic_policy(crate::TrafficPolicy {
             thread_discovery: crate::ThreadDiscovery::On,
+            mentions_inbox: crate::MentionsInbox::On,
             inventory_refresh_interval: Duration::from_secs(3600),
         });
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
         assert_eq!(
             value["traffic_policy"],
-            json!({"thread_discovery":"on","inventory_refresh_interval_seconds":3600,"request_budget":{"enabled":false}})
+            json!({"thread_discovery":"on","mentions_inbox":"on","inventory_refresh_interval_seconds":3600,"request_budget":{"enabled":false}})
         );
         assert_eq!(value["methods"]["list_dms"]["cache_within_seconds"], 3600);
+        for method in ["list_mentions", "list_recent_mentions"] {
+            assert_eq!(value["methods"][method]["mentions_inbox_polled"], true);
+        }
         assert!(mock.requests.lock().unwrap().is_empty());
     }
 
