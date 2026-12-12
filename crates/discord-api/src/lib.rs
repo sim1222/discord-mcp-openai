@@ -29,6 +29,8 @@ pub mod error;
 pub(crate) mod gateway_protocol;
 pub mod gateway_session;
 pub mod rate_limit;
+#[cfg(test)]
+mod test_log;
 pub mod types;
 
 pub use client::{DiscordClient, DiscordError, SharedDiscordClient, Token, TokenKind};

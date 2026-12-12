@@ -68,7 +68,8 @@ Chrome: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 | IDENTIFY `capabilities` | `1734653` | `1734653` (see below) |
 | IDENTIFY `presence` (short observation) | absent | `{"status":"unknown","since":0,"activities":[],"afk":true}` |
 | IDENTIFY `presence` (persistent session) | `{"status":"idle","since":<IDENTIFY time, ms>,"activities":[],"afk":true}` | the same |
-| Heartbeat | op 1, `d` = last sequence | op 40, `{"seq":<last sequence>,"qos":{"active":false,"ver":32,"reasons":[]}}` |
+| Heartbeat (short observation) | op 1, `d` = last sequence | op 40, `{"seq":<last sequence>,"qos":{"active":false,"ver":32,"reasons":[]}}` |
+| Heartbeat (persistent session) | op 1, `d` = last sequence | op 1, the same (since 2026-12-13; see below) |
 | IDENTIFY `compress`, `client_state` | `false`, `{"guild_versions":{}}` | the same |
 
 The `reader` profile is byte-for-byte what the daemon sent before profiles
@@ -170,7 +171,10 @@ overrides a saved `dnd` or `invisible` status is inferred [I].
 No profile ever sends a presence update (op 3) or any operation other than
 Identify, Heartbeat and, in the persistent session, Resume (op 6). Tests
 enforce this with an exhaustive match over the outbound operations: `reader`
-may send ops 1, 2 and 6; `browser` ops 2, 6 and 40.
+may send ops 1, 2 and 6; `browser` ops 1, 2, 6 and 40. The persistent
+session sends only ops 1, 2 and 6 under either profile. Every frame sent is
+logged at `info` by opcode and kind, never with its payload
+([persistent-gateway.md](persistent-gateway.md) §8.2).
 
 ### Capabilities
 
@@ -261,11 +265,22 @@ rest are deliberate omissions or not yet implemented.
     tungstenite writes every header name in lower case and in its own order;
     Chrome's casing and order differ.
 - **Gateway behaviour.**
-  - The `reader` profile heartbeats with op 1. The `browser` profile uses
-    op 40 (QoS heartbeat) like the web client; `active: false` and the empty
-    `reasons` are inferred for an unfocused tab, and `ver: 32` is the
-    captured value.
-  - IDENTIFY carries no `qos_token` and no `installation_id`.
+  - The `reader` profile heartbeats with op 1. The `browser` profile's
+    short observation uses op 40 (QoS heartbeat) like the web client. Its
+    `ver: 32` is the captured value. `active: false` and the empty `reasons`
+    are what the web client's code sends from an unfocused tab without a
+    call (evidence §8). `seq` is `null` before the first dispatch; the web
+    client starts at 0.
+  - **The `browser` profile's persistent session heartbeats with op 1**
+    (since 2026-12-13), which the web client never sends. Its first
+    persistent session was closed with 4003 162 ms after READY, and op 40
+    without `qos_token` and op 41 was the only suspect on our side. Public
+    sources name no prerequisite for op 40, so op 1 rules out a suspect and
+    is not a proven fix. About 2,100 op 1 a day under a browser identity are
+    a constant non-web signal
+    ([persistent-gateway.md](persistent-gateway.md) §3.4, §15).
+  - IDENTIFY carries no `qos_token` and no `installation_id`, and the
+    daemon sends no op 41. The web client sends all three (evidence §8).
   - IDENTIFY keys are serialized in alphabetical order. They always were in
     the reader profile. Heartbeats (op 1, op 40) and RESUME (op 6) keep the
     web client's key order: `op` first, then `d` with its keys in the web

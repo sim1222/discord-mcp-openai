@@ -23,16 +23,18 @@ pub(crate) enum IdentifyPresence {
     Away { since_ms: i64 },
 }
 
-/// How a profile heartbeats.
+/// How a session heartbeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeartbeatDialect {
-    /// op 1 with the last sequence.
+    /// op 1 with the last sequence, which every client may send.
     Plain,
     /// op 40 QoS heartbeat, as the web client sends it from a background tab.
     Qos,
 }
 
 impl HeartbeatDialect {
+    /// The dialect of a short observation presented as `profile`. The
+    /// persistent session heartbeats with [`Self::Plain`] under every profile.
     pub(crate) fn of(profile: &ClientProfile) -> Self {
         match profile {
             ClientProfile::Reader => Self::Plain,
@@ -41,11 +43,11 @@ impl HeartbeatDialect {
     }
 }
 
-/// Declares the kinds of outbound operation once: the enum, its opcodes and
-/// the list of every kind come from the same lines, so a kind cannot be
-/// added without being listed.
+/// Declares the kinds of outbound operation once: the enum, its opcodes, log
+/// names and the list of every kind come from the same lines, so a kind
+/// cannot be added without being listed.
 macro_rules! outbound_kinds {
-    ($($(#[$doc:meta])* $kind:ident = $opcode:literal),+ $(,)?) => {
+    ($($(#[$doc:meta])* $kind:ident = $opcode:literal as $name:literal),+ $(,)?) => {
         /// Every kind of frame this crate can send.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(crate) enum OperationKind {
@@ -63,27 +65,34 @@ macro_rules! outbound_kinds {
                     $(Self::$kind => $opcode),+
                 }
             }
+
+            /// The kind's name in logs; a log line never carries a payload.
+            pub(crate) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $name),+
+                }
+            }
         }
     };
 }
 
 outbound_kinds! {
     /// op 1 with the last sequence.
-    PlainHeartbeat = 1,
-    Identify = 2,
-    Resume = 6,
+    PlainHeartbeat = 1 as "heartbeat",
+    Identify = 2 as "identify",
+    Resume = 6 as "resume",
     /// op 40, the web client's QoS heartbeat.
-    QosHeartbeat = 40,
+    QosHeartbeat = 40 as "qos_heartbeat",
 }
 
 impl OperationKind {
-    /// Whether a session presented as `profile` may send this kind: each
-    /// profile heartbeats in its own dialect only.
+    /// Whether a session presented as `profile` may send this kind: op 1
+    /// under every profile, op 40 only in the dialect of a profile that has
+    /// it.
     pub(crate) fn allowed_for(self, profile: &ClientProfile) -> bool {
         match self {
-            Self::PlainHeartbeat => HeartbeatDialect::of(profile) == HeartbeatDialect::Plain,
             Self::QosHeartbeat => HeartbeatDialect::of(profile) == HeartbeatDialect::Qos,
-            Self::Identify | Self::Resume => true,
+            Self::PlainHeartbeat | Self::Identify | Self::Resume => true,
         }
     }
 }
@@ -193,7 +202,8 @@ pub(crate) enum SendError {
 }
 
 /// The only way a frame reaches a Gateway socket: an allowlisted operation of
-/// a kind `profile` may send.
+/// a kind `profile` may send. Each frame sent is logged at `info` by opcode
+/// and kind, never with its payload.
 pub(crate) async fn send<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     operation: &GatewayOperation<'_>,
@@ -203,17 +213,26 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use futures::SinkExt;
-    if !operation.kind().allowed_for(profile) {
+    let kind = operation.kind();
+    if !kind.allowed_for(profile) {
         tracing::error!(
-            opcode = operation.kind().opcode(),
+            opcode = kind.opcode(),
             "gateway operation refused for the profile"
         );
         return Err(SendError::NotAllowed);
     }
-    socket
-        .send(Frame::Text(operation.text().into()))
-        .await
-        .map_err(|_| SendError::Transport)
+    let sent = socket.send(Frame::Text(operation.text().into())).await;
+    let (op, kind) = (kind.opcode(), kind.name());
+    match sent {
+        Ok(()) => {
+            tracing::info!(op, kind, "gateway op sent");
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!(op, kind, "gateway op could not be sent");
+            Err(SendError::Transport)
+        }
+    }
 }
 
 /// What a Gateway close code asks the client to do next.
@@ -282,7 +301,9 @@ pub(crate) fn resume_url(resume_gateway_url: &str, profile: &ClientProfile) -> O
 pub(crate) struct CloseFailed;
 
 /// Close `socket` with `code` and wait for the peer's close. A code other
-/// than 1000 or 1001 keeps the Gateway session resumable.
+/// than 1000 or 1001 keeps the Gateway session resumable. When the peer
+/// closed first, the reply on the wire echoes the peer's code instead, and
+/// the log says so.
 pub(crate) async fn close_socket<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     code: u16,
@@ -291,7 +312,11 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    use tokio_tungstenite::tungstenite::{
+        error::ProtocolError,
+        protocol::{frame::coding::CloseCode, CloseFrame},
+        Error,
+    };
     let close = socket
         .close(Some(CloseFrame {
             code: CloseCode::from(code),
@@ -299,7 +324,15 @@ where
         }))
         .await;
     // Receiving a peer close queues its reply; flush it even if a new close is rejected.
-    socket.flush().await.map_err(|_| CloseFailed)?;
+    let flushed = socket.flush().await;
+    match (&close, &flushed) {
+        (Ok(()), _) => tracing::info!(close_code = code, "gateway close sent"),
+        (Err(Error::Protocol(ProtocolError::SendAfterClosing)), Ok(())) => {
+            tracing::info!("gateway close echoed")
+        }
+        _ => tracing::warn!(close_code = code, "gateway close could not be sent"),
+    }
+    flushed.map_err(|_| CloseFailed)?;
     close.map_err(|_| CloseFailed)?;
     while let Some(frame) = socket.next().await {
         match frame {
@@ -379,7 +412,8 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(every, [1, 2, 6, 40], "a new outbound kind needs a decision");
         assert_eq!(allowed_opcodes(&ClientProfile::Reader), [1, 2, 6]);
-        assert_eq!(allowed_opcodes(&browser_profile()), [2, 6, 40]);
+        // op 1 for the persistent session, op 40 for the browser one-shot.
+        assert_eq!(allowed_opcodes(&browser_profile()), [1, 2, 6, 40]);
         let token = Token::new("secret-value").unwrap();
         for profile in [ClientProfile::Reader, browser_profile()] {
             for &kind in OperationKind::ALL {
@@ -424,6 +458,96 @@ pub(crate) mod tests {
             r#"{"op":1,"d":3}"#,
             "the refused op never reached the wire"
         );
+    }
+
+    #[test]
+    fn kinds_have_log_names_without_payloads() {
+        let names: Vec<&str> = OperationKind::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(names, ["heartbeat", "identify", "resume", "qos_heartbeat"]);
+    }
+
+    #[tokio::test]
+    async fn sends_and_client_closes_are_logged_by_op_and_kind_only() {
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let token = Token::new("FAKE-TOKEN-protocol-DO-NOT-LOG").unwrap();
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let mut client = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let mut server = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            server,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let reader = ClientProfile::Reader;
+        for kind in [
+            OperationKind::Identify,
+            OperationKind::Resume,
+            OperationKind::PlainHeartbeat,
+        ] {
+            send(&mut client, &example(kind, &token, &reader), &reader)
+                .await
+                .unwrap();
+        }
+        // Reading on past the close sends the peer's reply.
+        let closing = tokio::spawn(async move {
+            use futures::StreamExt;
+            while let Some(Ok(_)) = server.next().await {}
+        });
+        close_socket(&mut client, 4000).await.unwrap();
+        closing.await.unwrap();
+        let logs = captured.text();
+        for line in [
+            "gateway op sent op=2 kind=\"identify\"",
+            "gateway op sent op=6 kind=\"resume\"",
+            "gateway op sent op=1 kind=\"heartbeat\"",
+            "gateway close sent close_code=4000",
+        ] {
+            assert!(captured.has_line_ending(line), "{line} missing: {logs}");
+        }
+        assert!(!logs.contains("FAKE-TOKEN"), "token leaked: {logs}");
+        assert!(!logs.contains("session_id"), "payload leaked: {logs}");
+    }
+
+    /// After Discord closed first, the wire carries the library's echo of
+    /// Discord's code, never the code asked for: the log says so.
+    #[tokio::test]
+    async fn closing_after_the_peer_closed_is_logged_as_its_echo() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::{
+            frame::coding::CloseCode, CloseFrame, Role,
+        };
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let mut client =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        server
+            .send(Frame::Close(Some(CloseFrame {
+                code: CloseCode::from(4003),
+                reason: "Not authenticated.".into(),
+            })))
+            .await
+            .unwrap();
+        assert!(matches!(client.next().await, Some(Ok(Frame::Close(_)))));
+        let _ = close_socket(&mut client, 1000).await;
+        match server.next().await {
+            Some(Ok(Frame::Close(Some(close)))) => assert_eq!(u16::from(close.code), 4003),
+            other => panic!("expected the echo, got {other:?}"),
+        }
+        let logs = captured.text();
+        assert!(
+            captured.has_line_ending("gateway close echoed"),
+            "echo missing: {logs}"
+        );
+        assert!(!logs.contains("gateway close sent"), "{logs}");
     }
 
     #[test]

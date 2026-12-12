@@ -573,8 +573,15 @@ const IDENTIFY_SPACING_SECS: [u64; 6] = [0, 30, 120, 480, 1920, 7200];
 /// When this many of the newest IDENTIFYs in the window got no READY, the
 /// next waits until the oldest of them leaves the window.
 pub(crate) const MAX_IDENTIFIES_WITHOUT_READY: usize = 2;
+/// A 4003 or an op 9 `d:false` this soon after READY stops the session for
+/// the life of the process: Discord ended a session it had just opened.
+const CLOSED_AFTER_READY: Duration = Duration::from_secs(60);
 /// A client close that keeps the Gateway session resumable.
 const RESUMABLE_CLOSE: u16 = 4000;
+/// The persistent session heartbeats with op 1 under every profile. The
+/// browser profile's op 40 is kept to its short observation until what
+/// Discord requires around op 40 is known (persistent-gateway.md §3.4).
+const HEARTBEAT_DIALECT: HeartbeatDialect = HeartbeatDialect::Plain;
 const NORMAL_CLOSE: u16 = 1000;
 
 /// Wait before reconnect `failures` (1-based) of a row: full jitter over
@@ -658,7 +665,7 @@ pub(crate) fn spawn<C: Connector>(
     config: SessionConfig,
     seams: Seams<C>,
 ) -> SessionHandle {
-    let dialect = HeartbeatDialect::of(&profile);
+    let dialect = HEARTBEAT_DIALECT;
     let opcode = match dialect {
         HeartbeatDialect::Plain => 1,
         HeartbeatDialect::Qos => 40,
@@ -682,6 +689,7 @@ pub(crate) fn spawn<C: Connector>(
         transport_failures: 0,
         identify_jitter: None,
         last_ack: None,
+        last_ready: None,
         late_admission: None,
     };
     supervise(runner.run(), shared, shutdown, ledger)
@@ -926,6 +934,10 @@ struct Resumable {
     /// When the IDENTIFY of this session was logged, until it is marked
     /// stable.
     unstable_identify: Option<DateTime<Utc>>,
+    /// The same, until the session's first heartbeat ACK after READY or
+    /// RESUMED marks it ready: a session Discord ends before that counts as
+    /// an IDENTIFY without READY, one that lives on through a RESUME does not.
+    unacknowledged_identify: Option<DateTime<Utc>>,
     ready_at: Instant,
 }
 
@@ -970,6 +982,8 @@ struct Runner<C: Connector> {
     identify_jitter: Option<f64>,
     /// The last op 11, READY or RESUMED.
     last_ack: Option<Instant>,
+    /// The last READY that parsed.
+    last_ready: Option<Instant>,
     /// An admission that outlived its timeout, settled before the next.
     late_admission: Option<LateAdmission>,
 }
@@ -1215,15 +1229,24 @@ impl<C: Connector> Runner<C> {
             }
             _ => None,
         };
-        let Some(interval) = hello
+        let interval = hello
+            .as_ref()
             .filter(|hello| hello["op"] == 10)
             .and_then(|hello| hello["d"]["heartbeat_interval"].as_u64())
-            .filter(|interval| HELLO_INTERVALS.contains(interval))
-        else {
+            .filter(|interval| HELLO_INTERVALS.contains(interval));
+        let Some(interval) = interval else {
+            if let Some(frame) = &hello {
+                log_received(frame);
+            }
             warn!("gateway HELLO missing or invalid; reconnecting");
             close(socket, RESUMABLE_CLOSE).await;
             return Ending::Transport;
         };
+        info!(
+            op = 10,
+            heartbeat_interval_ms = interval,
+            "gateway op received"
+        );
         self.shared
             .update(|status| status.heartbeat.interval_ms = Some(interval));
         let interval = Duration::from_millis(interval);
@@ -1306,6 +1329,7 @@ impl<C: Connector> Runner<C> {
             if let Some(seq) = payload["s"].as_u64() {
                 self.seq = Some(seq);
             }
+            log_received(&payload);
             match payload["op"].as_u64() {
                 Some(0) => {
                     if let Some(ending) = self.dispatch(&payload, connection, identified_at) {
@@ -1323,6 +1347,14 @@ impl<C: Connector> Runner<C> {
                 Some(11) => {
                     beat_unacknowledged = false;
                     self.last_ack = Some(Instant::now());
+                    let pending = self
+                        .session
+                        .as_mut()
+                        .filter(|_| connection.ready_at.is_some())
+                        .and_then(|session| session.unacknowledged_identify.take());
+                    if let Some(identified_at) = pending {
+                        self.detach(move |ledger| ledger.mark_ready(identified_at), "ready");
+                    }
                     let at = self.clock.now();
                     let ready = connection.ready_at.is_some();
                     self.shared.update(|status| {
@@ -1393,7 +1425,6 @@ impl<C: Connector> Runner<C> {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        close(socket, NORMAL_CLOSE).await;
         let (code, reason) = match frame {
             Some(frame) => (
                 Some(u16::from(frame.code)),
@@ -1402,6 +1433,7 @@ impl<C: Connector> Runner<C> {
             None => (None, String::new()),
         };
         warn!(close_code = code, reason = %reason, "gateway closed the session");
+        close(socket, NORMAL_CLOSE).await;
         let at = self.clock.now();
         self.shared
             .update(|status| status.last_close = Some(CloseRecord { code, reason, at }));
@@ -1539,17 +1571,16 @@ impl<C: Connector> Runner<C> {
             id: id.to_owned(),
             url,
             unstable_identify: identified_at,
+            unacknowledged_identify: identified_at,
             ready_at: now,
         });
         self.last_ack = Some(now);
+        self.last_ready = Some(now);
         connection.ready_at = Some(now);
         self.shared.update(|status| {
             status.session_started_at = Some(at);
             status.last_frame_at = Some(at);
         });
-        if let Some(identified_at) = identified_at {
-            self.detach(move |ledger| ledger.mark_ready(identified_at), "ready");
-        }
         self.enter(SessionState::Ready, None, None);
         None
     }
@@ -1594,6 +1625,14 @@ impl<C: Connector> Runner<C> {
             Ending::CredentialRejected => return Next::Stop("credential_rejected".into()),
             Ending::ReadyUnparsable => return Next::Stop("ready_unparsable".into()),
             Ending::RequiredAction => return Next::Stop("required_action".into()),
+            Ending::Closed { code: 4003 } | Ending::Invalid { resumable: false }
+                if self
+                    .last_ready
+                    .is_some_and(|at| at.elapsed() < CLOSED_AFTER_READY) =>
+            {
+                warn!("Discord ended the gateway session within a minute of READY");
+                return Next::Stop("closed_after_ready".into());
+            }
             Ending::Closed { code } => match close_action(Some(*code)) {
                 CloseAction::Stop => return Next::Stop(format!("close_{code}")),
                 CloseAction::Reidentify => true,
@@ -1666,6 +1705,21 @@ impl<C: Connector> Runner<C> {
         if previous != state {
             info!(state = ?state, reason, "gateway session state");
         }
+    }
+}
+
+/// Log a frame received from Discord by its opcode, unless it is a
+/// dispatch: never its payload, only whether an op 9 is resumable.
+fn log_received(payload: &Value) {
+    match payload["op"].as_u64() {
+        Some(0) => {}
+        Some(9) => info!(
+            op = 9,
+            resumable = payload["d"] == true,
+            "gateway op received"
+        ),
+        Some(op) => info!(op, "gateway op received"),
+        None => info!("gateway frame without an op received"),
     }
 }
 
@@ -2079,6 +2133,23 @@ mod tests {
         })
     }
 
+    /// Answer the client's heartbeats for `period`; any other frame fails.
+    /// Returns the heartbeats' opcodes.
+    async fn ack_beats_for(server: &mut Socket, period: Duration) -> Vec<u64> {
+        let until = Instant::now() + period;
+        let mut ops = Vec::new();
+        while let Ok(seen) = tokio::time::timeout_at(until, next(server)).await {
+            match seen {
+                Seen::Op(op) if is_beat(&op) => {
+                    ops.push(op["op"].as_u64().unwrap());
+                    send(server, json!({"op":11})).await;
+                }
+                other => panic!("expected a heartbeat, got {other:?}"),
+            }
+        }
+        ops
+    }
+
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
     }
@@ -2181,7 +2252,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_browser_profile_identifies_away_and_heartbeats_with_op_40() {
+    async fn the_browser_profile_identifies_away_and_heartbeats_with_op_1() {
         let profile = crate::gateway_protocol::tests::browser_profile();
         let mut h = start_with(Arc::default(), profile, clock());
         let (_, mut server) = h.accept().await;
@@ -2194,23 +2265,32 @@ mod tests {
         let Seen::Op(beat) = next(&mut server).await else {
             panic!()
         };
-        assert_eq!(
-            beat,
-            json!({"op":40,"d":{"seq":1,"qos":{"active":false,"ver":32,"reasons":[]}}})
-        );
-        assert_eq!(h.monitor.status().heartbeat.opcode, 40);
+        assert_eq!(beat, json!({"op":1,"d":1}));
+        send(&mut server, json!({"op":11})).await;
+        send(&mut server, json!({"op":1})).await;
+        let Seen::Op(answer) = next(&mut server).await else {
+            panic!()
+        };
+        assert_eq!(answer, json!({"op":1,"d":1}));
+        assert_eq!(h.monitor.status().heartbeat.opcode, 1);
     }
 
+    /// Sessions that reach READY and their first ACK, then end in a close
+    /// that asks for a new IDENTIFY (4009), re-IDENTIFY spaced until the cap.
     #[tokio::test(start_paused = true)]
-    async fn invalid_sessions_reidentify_spaced_from_the_log_until_the_cap() {
+    async fn ready_sessions_reidentify_spaced_from_the_log_until_the_cap() {
         let mut h = start();
         for n in 0..6 {
             let (_, mut server) = h.accept().await;
             assert_eq!(hello(&mut server, 41_250).await["op"], 2, "attempt {n}");
             ready(&mut server, &format!("s{n}"), json!({})).await;
-            send(&mut server, json!({"op":9,"d":false})).await;
-            assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+            assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+            send(&mut server, json!({"op":11})).await;
+            test_gateway::close(&mut server, 4009).await;
+            assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4009)));
         }
+        settle().await;
+        assert!(h.log.entries().iter().all(|entry| entry.ready));
         let times = h.log.times();
         let gaps: Vec<f64> = times
             .windows(2)
@@ -2246,16 +2326,70 @@ mod tests {
                 "restart {restart}"
             );
             ready(&mut server, "s", json!({})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Its first ACK after READY counts the IDENTIFY as ready.
+            assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+            send(&mut server, json!({"op":11})).await;
+            settle().await;
             h.shutdown().await;
         }
+        assert!(log.entries().iter().all(|entry| entry.ready));
         let times = log.times();
         let span = (times[5] - times[0]).num_seconds();
         assert!(span >= 30 + 120 + 480 + 1920 + 7200, "{span}");
+        assert!(span < 24 * 60 * 60, "{span}");
         let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, Arc::clone(&clock));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(h.state(), SessionState::Capped);
+        assert_eq!(
+            h.monitor.status().state_reason.as_deref(),
+            Some("identify_cap_reached")
+        );
         h.no_connection(Duration::from_secs(60)).await;
+    }
+
+    /// The 17:38 incident at every start: each start stops at the 4003, and
+    /// its IDENTIFY counts as one without READY, so the third start is
+    /// capped for 24 h without connecting.
+    #[tokio::test(start_paused = true)]
+    async fn restarts_after_sessions_ended_right_after_ready_cap_at_the_third() {
+        let log = Arc::new(MemoryLedger::default());
+        let clock = clock();
+        for restart in 0..2 {
+            let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, Arc::clone(&clock));
+            let (_, mut server) = h.accept().await;
+            assert_eq!(
+                hello(&mut server, 41_250).await["op"],
+                2,
+                "restart {restart}"
+            );
+            ready(&mut server, "s", json!({})).await;
+            test_gateway::close(&mut server, 4003).await;
+            assert_eq!(next(&mut server).await, Seen::Close(Some(4003)));
+            settle().await;
+            assert_eq!(
+                h.monitor.status().state_reason.as_deref(),
+                Some("closed_after_ready"),
+                "restart {restart}"
+            );
+            h.shutdown().await;
+        }
+        let times = log.times();
+        assert_eq!(times.len(), 2);
+        assert_eq!((times[1] - times[0]).num_milliseconds(), 37_500);
+        assert!(log.entries().iter().all(|entry| !entry.ready));
+        let mut h = start_with(Arc::clone(&log), ClientProfile::Reader, Arc::clone(&clock));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let status = h.monitor.status();
+        assert_eq!(status.state, SessionState::Capped);
+        assert_eq!(
+            status.state_reason.as_deref(),
+            Some("identify_without_ready")
+        );
+        assert_eq!(
+            status.next_attempt_at,
+            Some(times[0] + chrono::Duration::hours(24) + chrono::Duration::seconds(1))
+        );
+        h.no_connection(Duration::from_secs(23 * 60 * 60)).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -2369,31 +2503,12 @@ mod tests {
         assert!(!status.live(h.clock.now()));
     }
 
-    /// Collects formatted trace output.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn logs_carry_neither_the_token_nor_message_content() {
         const BODY: &str = "FAKE-BODY-must-not-be-logged";
         const NAME: &str = "FAKE-CHANNEL-NAME-must-not-be-logged";
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _default = tracing::subscriber::set_default(subscriber);
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::TRACE);
         let mut h = start();
         let (_, mut server) = h.accept().await;
         hello(&mut server, 41_250).await;
@@ -2425,10 +2540,289 @@ mod tests {
         test_gateway::close(&mut server, 4004).await;
         settle().await;
         assert_eq!(h.monitor.status().malformed_events, 1);
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        assert!(!logs.is_empty(), "the capture works");
+        let logs = captured.text();
+        for sent in [
+            "gateway op sent op=2 kind=\"identify\"",
+            "gateway op sent op=6 kind=\"resume\"",
+        ] {
+            assert!(captured.has_line_ending(sent), "{sent} missing: {logs}");
+        }
         for secret in [TOKEN, BODY, NAME] {
             assert!(!logs.contains(secret), "{secret} leaked: {logs}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_frame_sent_and_every_op_received_is_logged_at_info() {
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 1_000).await["op"], 2);
+        ready(&mut server, "s1", json!({})).await;
+        assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+        send(&mut server, json!({"op":11})).await;
+        send(&mut server, json!({"op":1})).await;
+        assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+        send(&mut server, json!({"op":7,"d":null})).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 1_000).await["op"], 6);
+        send(&mut server, json!({"op":9,"d":false})).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        settle().await;
+        let logs = captured.text();
+        for line in [
+            "gateway op received op=10 heartbeat_interval_ms=1000",
+            "gateway op sent op=2 kind=\"identify\"",
+            "gateway op sent op=1 kind=\"heartbeat\"",
+            "gateway op received op=11",
+            "gateway op received op=1",
+            "gateway op received op=7",
+            "gateway close sent close_code=4000",
+            "gateway op sent op=6 kind=\"resume\"",
+            "gateway op received op=9 resumable=false",
+        ] {
+            assert!(captured.has_line_ending(line), "{line} missing: {logs}");
+        }
+        assert!(
+            !logs.contains("op=0"),
+            "dispatches are not logged as ops: {logs}"
+        );
+        assert!(!logs.contains(TOKEN), "token leaked: {logs}");
+    }
+
+    /// The close lines of `captured`, without their prefix.
+    fn close_lines(captured: &crate::test_log::Captured) -> Vec<String> {
+        captured
+            .text()
+            .lines()
+            .filter(|line| line.contains("gateway close"))
+            .map(|line| line.split_once(": ").map_or(line, |(_, message)| message))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The 2026-12-12 17:38 sequence, scripted in full: READY, close 4003
+    /// 162 ms later, then a RESUME that Discord answered with op 9
+    /// `d:false`. The session stops at the 4003, so the RESUME is never
+    /// reached: one IDENTIFY, which never counts as ready, and no reconnect.
+    #[tokio::test(start_paused = true)]
+    async fn the_17_38_incident_ends_with_one_identify_and_no_reconnect() {
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+        ready(&mut server, "s1", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(162)).await;
+        test_gateway::close(&mut server, 4003).await;
+        assert_eq!(next(&mut server).await, Seen::Close(Some(4003)));
+        assert_eq!(next(&mut server).await, Seen::End);
+        settle().await;
+        let status = h.monitor.status();
+        assert_eq!(status.state, SessionState::StoppedFatal);
+        assert_eq!(status.state_reason.as_deref(), Some("closed_after_ready"));
+        assert_eq!(status.next_attempt_at, None);
+        assert_eq!(status.last_close.map(|close| close.code), Some(Some(4003)));
+        // Next in the script: a RESUME, answered by op 9 `d:false`.
+        h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
+        let entries = h.log.entries();
+        assert_eq!(entries.len(), 1, "exactly one IDENTIFY");
+        assert!(!entries[0].ready, "no ACK came after READY");
+        assert_eq!(
+            close_lines(&captured),
+            [
+                "gateway closed the session close_code=4003 reason=",
+                "gateway close echoed",
+            ]
+        );
+        assert!(
+            captured.has_line_ending(
+                "gateway session stopped for the life of the process reason=closed_after_ready"
+            ),
+            "{}",
+            captured.text()
+        );
+    }
+
+    /// Past the first minute after READY, a 4003 is resumed as the web
+    /// client does, and an op 9 `d:false` in answer leads to an IDENTIFY.
+    /// The log tells the echo of Discord's 4003 from a close of our own.
+    #[tokio::test(start_paused = true)]
+    async fn a_4003_past_the_first_minute_resumes_and_an_invalid_session_reidentifies() {
+        let captured = crate::test_log::Captured::default();
+        let _default = captured.install(tracing::Level::INFO);
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+        ready(&mut server, "s1", json!({})).await;
+        ack_beats_for(&mut server, CLOSED_AFTER_READY + Duration::from_secs(1)).await;
+        test_gateway::close(&mut server, 4003).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4003)));
+        let (url, mut server) = h.accept().await;
+        assert!(url.starts_with(RESUME_URL), "{url}");
+        assert_eq!(
+            hello(&mut server, 41_250).await,
+            json!({"op":6,"d":{"token":TOKEN,"session_id":"s1","seq":1}})
+        );
+        send(&mut server, json!({"op":9,"d":false})).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        let (url, mut server) = h.accept().await;
+        assert_eq!(url, ClientProfile::Reader.gateway_url());
+        assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+        let entries = h.log.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].ready, "its first ACK after READY marked it");
+        assert_eq!(
+            close_lines(&captured),
+            [
+                "gateway closed the session close_code=4003 reason=",
+                "gateway close echoed",
+                "gateway close sent close_code=4000",
+            ]
+        );
+    }
+
+    /// op 9 `d:false` within the first minute after READY stops the session,
+    /// on the READY's own connection or in answer to a RESUME.
+    #[tokio::test(start_paused = true)]
+    async fn an_invalid_session_within_a_minute_of_ready_stops_the_session() {
+        for resumed in [false, true] {
+            let mut h = start();
+            let (_, mut server) = h.accept().await;
+            assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+            ready(&mut server, "s1", json!({})).await;
+            if resumed {
+                send(&mut server, json!({"op":7,"d":null})).await;
+                assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+                server = h.accept().await.1;
+                assert_eq!(hello(&mut server, 41_250).await["op"], 6);
+            }
+            send(&mut server, json!({"op":9,"d":false})).await;
+            assert_eq!(
+                next_non_beat(&mut server).await,
+                Seen::Close(Some(4000)),
+                "resumed {resumed}"
+            );
+            settle().await;
+            let status = h.monitor.status();
+            assert_eq!(
+                status.state,
+                SessionState::StoppedFatal,
+                "resumed {resumed}"
+            );
+            assert_eq!(status.state_reason.as_deref(), Some("closed_after_ready"));
+            h.no_connection(Duration::from_secs(48 * 60 * 60)).await;
+            assert_eq!(h.log.entries().len(), 1, "resumed {resumed}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_identify_counts_as_ready_only_after_its_first_ack() {
+        let mut h = start();
+        let (_, mut server) = h.accept().await;
+        assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+        // An ACK before READY does not count.
+        send(&mut server, json!({"op":11})).await;
+        ready(&mut server, "s1", json!({})).await;
+        settle().await;
+        assert_eq!(h.state(), SessionState::Ready);
+        assert!(!h.log.entries()[0].ready, "READY alone does not count");
+        assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":1})));
+        send(&mut server, json!({"op":11})).await;
+        settle().await;
+        assert!(h.log.entries()[0].ready);
+    }
+
+    /// A session that lives on through a RESUME before its first ACK counts
+    /// as ready at the first ACK after RESUMED, whether op 7 or a dropped
+    /// socket ended the READY's connection.
+    #[tokio::test(start_paused = true)]
+    async fn an_identify_resumed_before_its_first_ack_counts_as_ready_at_the_resumed_ack() {
+        for dropped in [false, true] {
+            let mut h = start();
+            let (_, mut server) = h.accept().await;
+            assert_eq!(hello(&mut server, 41_250).await["op"], 2);
+            ready(&mut server, "s1", json!({})).await;
+            if dropped {
+                drop(server);
+            } else {
+                send(&mut server, json!({"op":7,"d":null})).await;
+                assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+            }
+            let (_, mut server) = h.accept().await;
+            assert_eq!(
+                hello(&mut server, 41_250).await["op"],
+                6,
+                "dropped {dropped}"
+            );
+            // An ACK before RESUMED does not count: the RESUME may still fail.
+            send(&mut server, json!({"op":11})).await;
+            send(&mut server, json!({"op":0,"t":"RESUMED","s":2,"d":{}})).await;
+            settle().await;
+            assert_eq!(h.state(), SessionState::Ready, "dropped {dropped}");
+            assert!(!h.log.entries()[0].ready, "dropped {dropped}");
+            assert_eq!(next(&mut server).await, Seen::Op(json!({"op":1,"d":2})));
+            send(&mut server, json!({"op":11})).await;
+            settle().await;
+            assert!(h.log.entries()[0].ready, "dropped {dropped}");
+            assert_eq!(h.log.entries().len(), 1);
+        }
+    }
+
+    /// Sessions that Discord ends after READY but before their first ACK
+    /// count as IDENTIFYs without READY: after two, the session is capped.
+    #[tokio::test(start_paused = true)]
+    async fn sessions_ended_after_ready_before_their_first_ack_cap_after_two() {
+        let mut h = start();
+        for n in 0..2 {
+            let (_, mut server) = h.accept().await;
+            assert_eq!(hello(&mut server, 41_250).await["op"], 2, "attempt {n}");
+            ready(&mut server, &format!("s{n}"), json!({})).await;
+            // 4009 asks for a new IDENTIFY, and does not stop the session.
+            test_gateway::close(&mut server, 4009).await;
+            assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4009)));
+        }
+        settle().await;
+        let times = h.log.times();
+        assert_eq!(times.len(), 2);
+        assert!(h.log.entries().iter().all(|entry| !entry.ready));
+        let status = h.monitor.status();
+        assert_eq!(status.state, SessionState::Capped);
+        assert_eq!(
+            status.state_reason.as_deref(),
+            Some("identify_without_ready")
+        );
+        assert_eq!(
+            status.next_attempt_at,
+            Some(times[0] + chrono::Duration::hours(24) + chrono::Duration::seconds(1))
+        );
+        h.no_connection(Duration::from_secs(23 * 60 * 60)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_frame_that_is_not_a_valid_hello_is_logged_by_its_op() {
+        for (first, line) in [
+            (json!({"op":11}), "gateway op received op=11"),
+            (
+                json!({"op":9,"d":false}),
+                "gateway op received op=9 resumable=false",
+            ),
+            (
+                json!({"op":10,"d":{"heartbeat_interval":0}}),
+                "gateway op received op=10",
+            ),
+        ] {
+            let captured = crate::test_log::Captured::default();
+            let _default = captured.install(tracing::Level::INFO);
+            let mut h = start();
+            let (_, mut server) = h.accept().await;
+            send(&mut server, first.clone()).await;
+            assert_eq!(next(&mut server).await, Seen::Close(Some(4000)), "{first}");
+            settle().await;
+            let logs = captured.text();
+            assert!(captured.has_line_ending(line), "{first}: {logs}");
         }
     }
 
@@ -2787,10 +3181,14 @@ mod tests {
             ClientProfile::Reader,
             crate::gateway_protocol::tests::browser_profile(),
         ] {
-            let allowed = crate::gateway_protocol::tests::allowed_opcodes(&profile);
+            // The persistent session heartbeats with op 1 under every profile.
+            let allowed = [1, 2, 6];
+            let profiles = crate::gateway_protocol::tests::allowed_opcodes(&profile);
+            assert!(allowed.iter().all(|op| profiles.contains(op)));
             let mut h = start_with(Arc::default(), profile, clock());
             let mut ops = Vec::new();
-            // IDENTIFY, beats, op 1, a zombie, RESUME, op 9 false, re-IDENTIFY.
+            // IDENTIFY, beats, op 1, a zombie, RESUME, beats, op 9 false,
+            // re-IDENTIFY.
             let (_, mut server) = h.accept().await;
             ops.push(hello(&mut server, 1_000).await["op"].as_u64().unwrap());
             ready(&mut server, "s1", json!({})).await;
@@ -2800,6 +3198,8 @@ mod tests {
             }
             let (_, mut server) = h.accept().await;
             ops.push(hello(&mut server, 41_250).await["op"].as_u64().unwrap());
+            // Past the first minute after READY, op 9 `d:false` re-IDENTIFIES.
+            ops.extend(ack_beats_for(&mut server, CLOSED_AFTER_READY).await);
             send(&mut server, json!({"op":9,"d":false})).await;
             let _ = next_non_beat(&mut server).await;
             let (_, mut server) = h.accept().await;
@@ -3041,9 +3441,9 @@ mod tests {
         let as_of = h.monitor.status().last_frame_at.unwrap();
         assert!(h.monitor.read(|_| ()).is_some());
         assert_eq!(h.monitor.status().required_action_present, Some(false));
-        assert!(h.log.entries()[0].ready);
-        send(&mut server, json!({"op":9,"d":false})).await;
-        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4000)));
+        // 4009 asks for a new IDENTIFY without stopping the session.
+        test_gateway::close(&mut server, 4009).await;
+        assert_eq!(next_non_beat(&mut server).await, Seen::Close(Some(4009)));
         let (_, mut server) = h.accept().await;
         assert_eq!(hello(&mut server, 41_250).await["op"], 2);
         send(

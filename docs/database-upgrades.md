@@ -123,6 +123,19 @@ whole; a write that committed before the limit was observed stays committed. Wor
 bounded paths — background sync rounds other than target ranking, startup
 migration — is not cancelled this way.
 
+The writer lock is handed over to callers that wait for it. A bounded caller
+polls for the writer (every 20 ms at most), while an unbounded caller blocks.
+A caller that takes the writer, releases it and takes it again at once (a
+bulk write of many short transactions, such as the Gateway session's READY
+flush) would otherwise win almost every time, and a bounded waiter, such as
+the IDENTIFY ledger with its 4 s bound, would give up as `CACHE_BUSY`. So a
+caller about to take the writer while another one waits for it first lets
+the waiter go: it pauses for two poll intervals (40 ms). A caller with less
+than that left does not pause; it tries the writer at once, so it never
+sleeps out its limit. Waiters count whether they poll (bounded) or block in
+the lock (unbounded, such as the IDENTIFY ledger's ready, stable, hold and
+release writes). A caller that does not wait (`try` reads) never pauses.
+
 - `CACHE_BUSY` (retryable): no read connection or writer lock became free
   within the budget, or SQLite lock contention outlasted it (bounded leases cap
   `busy_timeout` at the remaining time).
@@ -554,7 +567,7 @@ and no existing row.
 
 | Table | Holds | Written by |
 |---|---|---|
-| `gateway_identifies(identified_at, ready, stable, waived)` | one row per IDENTIFY admitted (removed again if op 2 was certainly not sent); `ready` once its READY parsed; `stable` once the session lasted long enough to count as healthy; `waived` once an operator waived it for the two-without-READY rule | the session, before every IDENTIFY; the rolling 24-hour cap (6) and the spacing count every row, the two-without-READY rule skips waived rows. `gateway-holds clear --hold identify_without_ready` marks `waived` the rows of the last 24 h after the newest READY one that never reached READY, and keeps them |
+| `gateway_identifies(identified_at, ready, stable, waived)` | one row per IDENTIFY admitted (removed again if op 2 was certainly not sent); `ready` once its session's first heartbeat ACK after READY arrived, on the READY's connection or after RESUMED on a resumed one (at READY when READY carries a required action; before 2026-12-13, at READY); `stable` once the session lasted long enough to count as healthy; `waived` once an operator waived it for the two-without-READY rule | the session, before every IDENTIFY; the rolling 24-hour cap (6) and the spacing count every row, the two-without-READY rule skips waived rows. `gateway-holds clear --hold identify_without_ready` marks `waived` the rows of the last 24 h after the newest READY one that never reached READY, and keeps them |
 | `gateway_holds(hold, token_fingerprint, recorded_at)` | `credential_rejected` (a 4004 or another credential rejection; the secret-file token's 16-hex-digit SHA-256 prefix is kept for information, never the token) and `required_action` (Discord requires an action of the account; it also pauses background rounds). Either blocks every IDENTIFY in any mode, with any token, until an operator clears it; no READY clears it | the persistent session and the `on_demand` one-shot; read at every IDENTIFY admission and at startup. List and clear them with `discord-reader-daemon gateway-holds list` / `clear --hold …` while the daemon is stopped ([persistent-gateway.md](persistent-gateway.md) §9) |
 | `gateway_read_states(account_user_id, channel_id, observed_at, row_json)` | the read-state rows that changed since the retained observation was saved, one per channel | the cache writer, at most once a minute; a newer observation deletes the rows it supersedes |
 | `gateway_sessions(account_user_id, record_json, updated_at)` | the last session record per account: `last_live_at`, state, `session_started_at`, `identifies_last_24h`, `required_action_present` | the cache writer, on state changes, every 10 minutes and at shutdown |

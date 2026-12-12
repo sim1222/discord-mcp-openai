@@ -638,3 +638,50 @@ Paste the `Authorization` value only into the env file. Copy the token from a re
 - Issues: https://github.com/dolfies/discord.py-self/issues/950, https://github.com/aiko-chan-ai/discord.js-selfbot-v13/issues/647
 - Fetch standard: https://fetch.spec.whatwg.org/#append-a-request-origin-header
 - Mobile push vs desktop activity (user reports): https://support.discord.com/hc/en-us/community/posts/360052612473 , https://github.com/xaviergmail/DiscordNotificationDebug
+- Addendum §8 (fetched 2026-12-12): https://discord.com/assets/web.7313b47fcaa51471.js , https://discord.com/assets/fast-connect.f8c8d09df0319f09.js ; userdoccers at https://github.com/discord-userdoccers/discord-userdoccers/tree/bbd05352523ca466e8a1b36cea7897aa5e6c941e ; https://github.com/discord-userdoccers/discord-userdoccers/issues/406 , https://github.com/discord-userdoccers/discord-userdoccers/issues/627 ; discord.py-self https://github.com/dolfies/discord.py-self/commit/4c260b9cc4 , https://github.com/dolfies/discord.py-self/commit/d0de36789f ; https://github.com/diamondburned/arikawa/issues/242
+
+---
+
+## 8. Addendum 2026-12-12: op 40, `qos_token` and close 4003
+
+Why: the `browser` profile's first persistent session was closed with 4003
+162 ms after READY ([persistent-gateway.md](persistent-gateway.md) §15). The
+question was whether op 40 needs something this client does not send. Public
+sources only: no login, no token, no Gateway contact.
+
+**Web client, build 693686** (version hash
+`95e50e247a472e46ab00882c5f432dd75e665302`), fetched 2026-12-12 17:43 UTC
+and read statically. Byte offsets into each file are given as `web@…`.
+
+| Asset | SHA-256 |
+|---|---|
+| `web.7313b47fcaa51471.js` | `738c2dd294de17724f70c0757060abd49d6d1954cdfd2fa508f61af848b69198` |
+| `fast-connect.f8c8d09df0319f09.js` | `d4c4719b47b2415fa09a6573876c343985d2463266fbe983f38443dbe7e49b2f` |
+
+| Finding | Where | Label |
+|---|---|---|
+| Every heartbeat is op 40 `{seq, qos}`, also the answer to an op 1 from Discord (`_handleHeartbeatReceive` calls `_sendHeartbeat`). op 1 is never sent | `web@7685424`, `web@7678718` | [L] |
+| QoS payload `{active: reasons.length > 0, ver: 32, reasons}`. `reasons` holds only `foregrounded` (window focused) and `rtc_connected`, so an unfocused tab without a call sends `active:false, reasons:[]` | `web@4737503` | [L] |
+| First beat after `Math.floor(Math.random() * interval)`, then every interval | `web@7681330` | [L] |
+| `seq` starts at 0, and IDENTIFY resets it to 0 | `web@7671305`, `web@7682852` | [L] |
+| IDENTIFY carries `capabilities` 1767421 and `qos_token`. The token is a protobuf `discord_protos.qos_token.v1.QosToken` with `client_provided {is_active}` and `derived {claims, signature, key_id}`. The derived part is kept from READY's `qos_token` (`DerivedQosDataStore`) | `web@7684113`, `web@7684230`, `web@7665513`, `web@7587206`, `web@7691052` | [L] |
+| op 41 (`handleUpdateTimeSpentSessionId`) is sent only while the session is established, and an op 40 follows it at once. When it is triggered was not traced | `web@7672470` | [L]; trigger [S] (userdoccers: on connect and every 30 min) |
+| `_handleClose`: only 4004 is terminal. Every other close, 4003 included, reconnects with backoff and then resumes or identifies. op 9 `d:false` identifies; `d:true` resumes or identifies | `web@7679457`, `web@7677551` | [L] |
+
+**Third-party sources.**
+
+| Finding | Source | Label |
+|---|---|---|
+| op 1 and op 40 "are functionally the same in regards to the Gateway lifecycle"; op 40 "is recommended for all clients, but is not required". QoS `ver` "currently 31". op 41 "recommended, but not required". 4003: "You sent us a payload prior to identifying, or this session has been invalidated". No prerequisite of op 40 is named | userdoccers `bbd05352` (2026-11-01), `pages/gateway/using-gateway.mdx`, `gateway-events.mdx`, `opcodes-and-close-codes.mdx` | [S] |
+| A Python client heartbeating with op 40 only gets op 11. Discord also sends op 1 from time to time, which must be answered | userdoccers#406 (2025-07-22, the discord.py-self maintainer confirms) | [S] |
+| A fresh web client sends `qos_token:"CgA="`, which is an empty `client_provided` | userdoccers#627 (2026-09-10) | [S] |
+| discord.py-self sends op 40 (`ver` 27, `active:true`, `foregrounded`) from HELLO on, and op 41 with op 40 at READY. It sends no `qos_token`. Its tracker has no 4003 report about op 40 | commits `4c260b9cc4` (2026-03-20), `d0de36789f` (2026-03-23); master `f3301d9a` | [S] |
+| 4003 from a frame sent before IDENTIFY (a data race) | arikawa#242 (2021) | [S] |
+
+**Reading [I].** No source makes op 40 depend on `qos_token`, op 41 or a
+capability bit. No public client is shown keeping a session alive with our
+combination either (`ver` 32, `active:false`, no `qos_token`, no op 41). The
+4003 text also covers a session that Discord invalidated, which fits the
+RESUME being answered op 9 `d:false`. The evidence cannot tell the two
+apart. The daemon's persistent session now heartbeats with op 1, the
+documented baseline, and the cause remains unproven.
