@@ -531,8 +531,21 @@ impl DiscordClient {
         let key = req.rate_limit_key();
         let query = req.query();
 
+        // Discord's answer that called for the next attempt.
+        let mut answered: Option<DiscordError> = None;
         for attempt in 1..=MAX_ATTEMPTS {
-            self.admit(&route, priority, &mut budget).await?;
+            if let Err(refused) = self.admit(&route, priority, &mut budget).await {
+                // A request was already sent: the request ends with Discord's
+                // answer, and `bridge_rate_limited` keeps meaning "never sent".
+                return Err(match (answered, refused) {
+                    (
+                        Some(DiscordError::RateLimited { .. }),
+                        DiscordError::BridgeRateLimited { retry_after },
+                    ) => DiscordError::RateLimited { retry_after },
+                    (Some(answer), _) => answer,
+                    (None, refused) => refused,
+                });
+            }
             let spent_before = budget.spent();
             let acquired = self.rate.acquire(&key, priority, &mut budget).await;
             self.note_pre_wait(&route, priority, budget.spent() - spent_before);
@@ -610,7 +623,10 @@ impl DiscordClient {
                         })
                     }
                     // The token was superseded while this request was in flight.
-                    None if attempt < MAX_ATTEMPTS => continue,
+                    None if attempt < MAX_ATTEMPTS => {
+                        answered = Some(DiscordError::CredentialSuperseded { discord_code });
+                        continue;
+                    }
                     None => return Err(DiscordError::CredentialSuperseded { discord_code }),
                 }
             }
@@ -663,6 +679,7 @@ impl DiscordClient {
             }
             self.metrics.record_wait(&route, wait);
             budget.wait(wait).await?;
+            answered = Some(DiscordError::RateLimited { retry_after: wait });
         }
         unreachable!("the final attempt always returns")
     }
@@ -1189,6 +1206,20 @@ mod tests {
             );
             assert_eq!(mock.total_hits(), 2);
             assert_eq!(client.metrics().snapshot().budget_refusals, 4);
+        }
+
+        #[tokio::test]
+        async fn a_retry_the_budget_refuses_ends_with_discords_429() {
+            let mock = MockDiscord::start(|_| http(429, &[], r#"{"retry_after":0.01}"#)).await;
+            // One token: the retry after the 429 needs the next, an hour away.
+            let client = budgeted(&mock, 1, 1, 1);
+            let error = client.execute_for(&messages("1")).await.unwrap_err();
+            assert_eq!(mock.total_hits(), 1, "the retry counts against the budget");
+            assert_eq!(error.code, "rate_limited", "{error:?}");
+            assert!(!error.is_bridge_rate_limited(), "a request was sent");
+            let retry = error.retry_after_ms.unwrap();
+            assert!(retry > 3_500_000, "when the budget admits a retry: {retry}");
+            assert_eq!(client.metrics().snapshot().budget_refusals, 1);
         }
 
         #[tokio::test]

@@ -891,6 +891,10 @@ is never sent, and fails with `code:"bridge_rate_limited"`,
   row cursor. No channel or row is listed as failed.
 - `get_capabilities` reports a refused identity read as `identity_error`, as it
   does a rejected credential.
+- Retries count against the budget too. A retry it refuses after Discord
+  answered 429 ends the request with that 429 (`code:"rate_limited"`,
+  `retry_after_ms` = when the budget would admit the retry), because a request
+  was sent. `bridge_rate_limited` always means nothing was.
 
 ### Gateway errors of `get_read_state`
 

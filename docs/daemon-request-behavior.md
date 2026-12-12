@@ -207,6 +207,10 @@ All variants are in `api/endpoints.rs:24-114`. Query strings are built in
   - A background attempt takes a token only above the reserves kept for
     interactive calls. It never reserves ahead, and it waits or is refused
     the same way.
+  - Retries count too: each attempt is admitted. A retry the budget refuses
+    after Discord answered 429 ends the request with that 429
+    (`rate_limited`), so `bridge_rate_limited` always means nothing was
+    sent.
   - Refusals and waits are counted in the client metrics (`budget_refusals`,
     `budget_waits`, `budget_wait_ms`). For the daemon's rates, see
     [traffic-policy.md](traffic-policy.md).

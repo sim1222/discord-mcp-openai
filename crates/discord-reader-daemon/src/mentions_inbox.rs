@@ -21,7 +21,6 @@ use serde_json::{json, Value};
 use crate::channel_metadata::{ChannelDirectory, ChannelLookupError};
 use crate::credential::discord_failure;
 use crate::job_cache::JobCache;
-use crate::traffic_policy::TrafficPolicy;
 
 /// How often one account's inbox is read, and how far one poll reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +141,18 @@ struct PollState {
     last_report: Option<Value>,
 }
 
+/// Whether a poll at `at` (RFC 3339) is less than `interval` from `now`,
+/// either way: after a clock is set back, a poll that looks up to one
+/// interval ahead still counts. An unreadable time never does.
+fn polled_within(at: &str, now: chrono::DateTime<Utc>, interval: Duration) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| {
+        (now - at.with_timezone(&Utc))
+            .abs()
+            .to_std()
+            .is_ok_and(|gap| gap < interval)
+    })
+}
+
 fn snowflake(id: &str) -> u64 {
     id.parse().unwrap_or(0)
 }
@@ -205,7 +216,7 @@ async fn run_poll(
     if let Some(at) = state
         .last_attempt_at
         .as_deref()
-        .filter(|at| TrafficPolicy::is_within(at, now, policy.interval))
+        .filter(|at| polled_within(at, now, policy.interval))
     {
         return Ok(
             json!({"status":"skipped","reason":"polled_within_interval","last_attempt_at":at,"interval_seconds":policy.interval.as_secs()}),
@@ -236,7 +247,8 @@ async fn run_poll(
                 return Err(PollError::Credential(discord_failure(&api)));
             }
             Err(MentionsPageError::Discord(api)) if api.is_bridge_rate_limited() && pages == 0 => {
-                // Never sent: the interval is not spent.
+                // Never sent (a refused retry after a 429 ends as `rate_limited`):
+                // the interval is not spent.
                 state.last_attempt_at = previous_attempt;
                 save_state(cache, user, &state).await?;
                 let retry_after = api.retry_after_ms.unwrap_or(0);
@@ -408,6 +420,8 @@ async fn save_mentions(
             outcome.withheld += messages.len();
             continue;
         }
+        // A lookup that may succeed later: mentions it leaves withheld wait.
+        let mut lookup_may_succeed = false;
         if known.is_none() {
             if !lookups_open || outcome.lookups >= policy.max_channel_lookups {
                 outcome
@@ -443,7 +457,11 @@ async fn save_mentions(
                         .extend(messages.iter().map(|message| message.id.clone()));
                     continue;
                 }
-                Err(_) => outcome.unresolved.push(channel_id.to_owned()),
+                Err(failure) => {
+                    lookup_may_succeed =
+                        matches!(&failure, ChannelLookupError::Discord(api) if api.retryable);
+                    outcome.unresolved.push(channel_id.to_owned());
+                }
             }
         }
         let (owner, channel) = (user.to_owned(), channel_id.to_owned());
@@ -457,6 +475,9 @@ async fn save_mentions(
             .write(move |store| save_channel_mentions(store, &owner, &channel, &rows, &newest))
             .await?;
         match saved {
+            ChannelSave::Withheld(_) if lookup_may_succeed => outcome
+                .deferred
+                .extend(messages.iter().map(|message| message.id.clone())),
             ChannelSave::Withheld(count) => outcome.withheld += count,
             ChannelSave::Stored { count, marked } => {
                 outcome.stored += count;

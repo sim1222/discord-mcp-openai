@@ -363,7 +363,7 @@ Web クライアントを開いたまま離席した状態 (IDENTIFY の presenc
   - 拒否はシークレットファイルの token の指紋で記録されます。READY が token を差し替えた後に差し替え後の token が拒否された場合も同じです。そのため、Discord が一度も拒否していないファイルの token が `hold_matches_current_token:true` になることがあります。
 - READY を解釈できなかった場合もセッションは止まります (`stopped_fatal`、`state_reason:"ready_unparsable"`)。前のセッションの値を live として返すことはありません。
 - Discord がアカウントに操作を求めると (READY か `USER_REQUIRED_ACTION_UPDATE`)、常駐セッションは close 1000 で切断して止まり (`stopped_fatal`、`state_reason:"required_action"`)、このプロセスでは再接続しません。操作要求はデータベースに記録され、運用者がブラウザで操作を済ませて `gateway-holds clear --hold required_action` で消すまで、どのモードでも、どの token でも IDENTIFY は送られません。再起動しても常駐セッションは `state:"held"`、`state_reason:"required_action_on_record"` のまま接続しません。READY が操作なしと言っても記録は消えません。
-  - 記録がある間、`start_account_sync` (dry run 以外) は `gateway_required_action` で失敗します (`gateway_session.required_action_on_record`、`background_paused_by_required_action`)。`on_demand` の `get_read_state(refresh=true)` は接続せず、`refresh_skipped.reason:"required_action_on_record"` を付けて答えます。
+  - 記録がある間、`start_account_sync` (dry run 以外) は `gateway_required_action` で失敗します (`gateway_session.holds.required_action_on_record`、`background_paused_by_required_action`)。`on_demand` の `get_read_state(refresh=true)` は接続せず、`refresh_skipped.reason:"required_action_on_record"` を付けて答えます。
 - 起動時にデータベースの記録を読めなかったときは、常駐セッションも `state:"held"`、`state_reason:"gateway_holds_unreadable"` のまま、起動し直すまで接続しません (`ping` の表示と同じです)。
 - 1 つのデータベースで Gateway セッションを動かせるのは 1 プロセスだけです。データベースの横の `<データベース>.gateway-session.lock` がそのロックで、常駐セッションは起動した時点でロックを取ります。2 つ目の daemon は `state:"held"` (`session_lock_held`) のまま接続しません。このファイルは空で、消す必要はありません。
 
@@ -460,8 +460,9 @@ Gateway を無効にしていると、どこでメンションされたかを da
 - 送る要求は Web クライアントの通知受信箱と同じ形です: `GET /users/@me/mentions?limit=25&roles=true&everyone=true&feature=notifications-inbox`。古いページには `before=` を付けます。
 - 頻度は 1 アカウントにつき 25 分に最大 1 回です (30 分ごとのスケジュールなら 1 ラウンドに 1 回)。Web クライアントは接続ごとに 1 回だけ先頭ページを読み、その後は Gateway で受け取ります。daemon の頻度は「アプリを 1 時間に 2 回ほど開き直す人」に相当します。開きっぱなしのクライアントと同等ではありません。
 - 初回は最新 25 件の 1 ページだけを読みます。以降は新しい順に読み、前回読んだ最新のメンションに届いたところで止めます。上限は 4 ページで、ページの間隔は 1.5 秒です。途中で失敗した場合は前回の位置を動かさず、次回にもう一度そこまで読みます。
+- 間隔は送る前に記録します。期限切れ・クラッシュ・再起動で途中で止まっても、その回の間隔は使ったことになります。時計が戻っても、1 間隔以内の「未来」の記録は直近の poll として扱います。
 - 新しいメンションはメッセージとして保存し、そのチャンネルを「未確認の新着あり」にします。同じラウンドの優先レーンが、そのチャンネルを読みます。
-- キャッシュにないチャンネル (主にスレッド) は、1 回の poll で最大 5 件まで `GET /channels/{id}` で調べ、同期対象に加えます。残りは次回に回します。
+- キャッシュにないチャンネル (主にスレッド) は、1 回の poll で最大 5 件まで `GET /channels/{id}` で調べ、同期対象に加えます。残りは次回に回します。除外が 1 件でもあると範囲の分からないチャンネルは保存しないため、照会が一時的に失敗したメンション (5xx やタイムアウト) は次回に回します。
 - 除外したサーバー・チャンネルと、実行ポリシーで止めているチャンネルのメンションは保存しません。
 - 要求はバックグラウンド優先度で要求予算を通ります。予算が足りなければ何も送らず `paused` を報告し、25 分の間隔も消費しません。
 - dry run、bot token、`guild_ids` か `channel_ids` で範囲を絞ったジョブ、`DISCORD_MENTIONS_INBOX=off` のときは読みません。
@@ -476,6 +477,8 @@ daemon が送る REST 要求は、tool 呼び出しもバックグラウンド�
 - バースト 10、その後は毎分 15 (4 秒に 1 回)、持続で毎時 180。どちらの枠も満杯から始まるので、どの 1 分でも約 25、どの 1 時間でも最大約 360 (静かな時間の後の最初の 1 時間だけ) が上限です。バックグラウンドジョブは、バーストのうち 3、毎時のうち 30 を tool 呼び出しのために残します。
 - tool 呼び出しは、10 秒以内に枠が空くなら待ちます。それより先なら何も送らずに断ります。キャッシュで答えられる読み取りは `source:"cache"`、`stale:true`、`fallback_reason:"bridge_rate_limited"`、`retry_after_ms` 付きでキャッシュを返し、それ以外は `code:"bridge_rate_limited"` (`error_source:"rate_limit"`、`retryable:true`) で失敗します。
 - バックグラウンドジョブは予算が空くのを待ち、待ちきれなければ一時停止します (`status:"paused"`、`pause_reason.code:"bridge_rate_limited"`)。ターゲット・チャンネル・discovery の資源は失敗扱いにしません。
+  - 残しておく枠 (バースト 3、毎時 30) は tool 呼び出しのための下限で、補充分の取り分ではありません。そのためバックグラウンドだけでも daemon 全体の上限に届きます (静かな時間の後の最初の 1 時間で約 330、その後は毎時 180)。
+- 再試行も予算を通ります。Discord が 429 を返した後の再試行を予算が断った場合は、その 429 (`code:"rate_limited"`) で終わります。`bridge_rate_limited` は「何も送っていない」ことだけを意味します。
 - 同じ優先度・パス・クエリの要求が同時に重なった場合は 1 回だけ送り、答えを共有します。
 - `recent_messages` / `messages_before` / `messages_after` は、同じ読み取り (同じチャンネル・カーソル・件数) を 10 秒以内に繰り返すと、Discord に送らず直前の答えを返します (`source:"cache"`、`stale:false`、`cache_reason:"answered_within_window"`、`answered_ms_ago`)。Web クライアントも、1 チャンネルの再取得を 10 秒に 1 回までにしています。読めなくなったチャンネルにはこの答えを返しません。
 - `get_capabilities` の `traffic_policy.request_budget` に設定と今使える枠数が出ます。`get_sync_status.metrics` に `budget_refusals` / `budget_waits` / `budget_wait_ms` / `coalesced` が出ます。

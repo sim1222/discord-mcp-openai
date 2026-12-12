@@ -270,6 +270,47 @@ mod tests {
         assert!((179..=181).contains(&third_hour), "{third_hour}");
     }
 
+    /// Background requests sent as soon as `budget` lets them, for `span`.
+    async fn background_sends(budget: &RequestBudget, span: Duration) -> Vec<Duration> {
+        let started = Instant::now();
+        let mut sends = Vec::new();
+        while started.elapsed() < span {
+            match budget.admit(BACKGROUND, FOREVER) {
+                Ok(Admission::SendAfter(wait)) => {
+                    assert!(wait.is_zero());
+                    sends.push(started.elapsed());
+                }
+                Ok(Admission::AskAgainAfter(wait)) => tokio::time::advance(wait).await,
+                Err(wait) => panic!("refused with {wait:?}"),
+            }
+        }
+        sends
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_work_alone_can_reach_the_daemon_bounds() {
+        let budget = RequestBudget::new(RequestBudgetConfig {
+            burst: 10,
+            per_minute: 15,
+            per_hour: 180,
+            background_burst_reserve: 3,
+            background_hour_reserve: 30,
+        });
+        let sends = background_sends(&budget, Duration::from_secs(3 * 3600)).await;
+        let in_hour = |hour: u64| {
+            sends
+                .iter()
+                .filter(|at| (hour * 3600..(hour + 1) * 3600).contains(&at.as_secs()))
+                .count()
+        };
+        // The reserves keep a floor for interactive calls, not a share of the refill.
+        assert!((325..=332).contains(&in_hour(0)), "{}", in_hour(0));
+        assert!((179..=181).contains(&in_hour(2)), "{}", in_hour(2));
+        let free = budget.availability();
+        assert_eq!(free.background, 0);
+        assert!(free.interactive >= 3, "{free:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_wait_for_a_priority_reserves_nothing() {
         let budget = RequestBudget::new(RequestBudgetConfig {

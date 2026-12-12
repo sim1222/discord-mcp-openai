@@ -345,18 +345,27 @@ notes").
     `retry_after_ms`.
   - Any other call fails with `code: "bridge_rate_limited"`,
     `error_source: "rate_limit"` and `retryable: true`.
+  - `bridge_rate_limited` always means nothing was sent. Retries count
+    against the budget too. A retry the budget refuses after Discord
+    answered 429 ends the request with that 429 (`rate_limited`), with
+    `retry_after_ms` set to when the budget would admit the retry.
 - **Background work** takes only tokens above the reserves.
   - The account round, discovery, the scoped crawl and metadata refetch
     pause with `pause_reason`. No target, channel or discovery task is
     blamed.
   - A round the budget would refuse attempts nothing, so its targets keep
     their turn.
+  - The reserves keep a floor of tokens for tool calls, not a share of the
+    refill. Background work alone can therefore reach the daemon-wide
+    bounds: about 330 requests in the first hour after a quiet one, then 180
+    an hour (`background_work_alone_can_reach_the_daemon_bounds`). Tool calls
+    still find at least 3 tokens.
 - `get_capabilities` reports `traffic_policy.request_budget`.
   `get_sync_status.metrics` counts `budget_refusals`, `budget_waits` and
   `budget_wait_ms`.
 - **Effect on §2.** Every row is capped at about 25 a minute and 180 an hour
   sustained. A `start_sync` restart loop drops from 5,000–12,600 an hour to
-  at most 150. An MCP loop now looks like a person clicking steadily: 15 a
+  about 330 in its first hour and 180 an hour after that. An MCP loop now looks like a person clicking steadily: 15 a
   minute at most, 3 a minute on average over an hour. That is still above a
   person's 5 a minute during active minutes; see §8.
 
@@ -425,10 +434,13 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
 
 - `discord-api`:
   - `request_budget`: refill, burst and reserves, the true bounds
-    (`the_daemon_rates_bound_any_minute_and_any_hour`), `wait_for` reserving
-    nothing;
-  - `client`: refusal unsent, retries counted, coalescing with a dropped
-    leader, `a_background_refusal_is_known_before_asking`;
+    (`the_daemon_rates_bound_any_minute_and_any_hour`), what background work
+    alone reaches (`background_work_alone_can_reach_the_daemon_bounds`),
+    `wait_for` reserving nothing;
+  - `client`: refusal unsent, coalescing with a dropped leader,
+    `a_background_refusal_is_known_before_asking`, and
+    `a_retry_the_budget_refuses_ends_with_discords_429` (retries count
+    against the budget);
   - `endpoints`: `recent_mentions_use_the_notification_inbox_form`.
 - `discord-store`: the mentions inbox state round trip and refusals.
 - `discord-reader-daemon`:
@@ -440,7 +452,7 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   - `scoped_sync`, `metadata_refetch`: a refusal pauses without blaming;
   - capabilities: holds, read state that cannot be current, `traffic_policy`
     with `mentions_inbox` and `mentions_inbox_polled`;
-  - `mentions_inbox/tests.rs` (18 tests):
+  - `mentions_inbox/tests.rs` (22 tests):
     - the first poll, paging to the mark, the page cap, a failure before the
       mark;
     - spacing, the interval, budget refusal before and at the first page;
@@ -449,6 +461,10 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
       enrolled and due, the lookup cap;
     - invalid pages, which are not a success; a saved mention leaving the
       checkpoint; coverage;
+    - a mention whose lookup failed for now waiting under exclusions; the
+      interval written before the request goes out; a clock set back;
+    - over a real client: the poll asking at background priority, and a 429
+      whose retry the budget refuses spending the interval;
   - `a_round_reads_the_mentions_inbox_first_and_the_mention_tools_report_it`:
     the request line, poll before the first page, the tools' coverage, the
     second job skipped;
@@ -457,14 +473,15 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   - `recent_mentions`: the inbox coverage counts toward the 12 KiB limit;
   - `fresh_answers` (2) and
     `an_identical_page_read_within_the_window_sends_nothing`;
-  - `main.rs`: the budget constants in the startup log,
+  - `main.rs`: the budget constants in the startup log, the daemon's client
+    built with the budget (`the_daemons_discord_client_runs_under_the_request_budget`),
     `DISCORD_MENTIONS_INBOX` parsing.
 
 ## 8. Gaps left, and why
 
 | Gap | State | Why it is left |
 |---|---|---|
-| G2: `start_sync` and `start_account_sync` can still be restarted back to back | Bounded: background work gets at most 150 requests an hour sustained | The budget already makes a restart loop cost what one long job costs. Spacing between jobs would add a second rule without lowering the bound |
+| G2: `start_sync` and `start_account_sync` can still be restarted back to back | Bounded by the daemon-wide budget: about 330 requests in the first hour, 180 an hour sustained. Tool calls keep a floor of 3 tokens, not a share of the refill | The budget already makes a restart loop cost what one long job costs. Spacing between jobs would add a second rule without lowering the bound |
 | G3: `list_guilds`, `get_message_events`, `list_channels` and a stale `get_member` still send Tier A/B requests on every call | Rate-bounded only | Caching them is a contract change: `list_guilds` and `list_channels` are live reads by contract. The natural next step is the `list_dms` treatment, an answer from the cache within the inventory interval |
 | G5: reply previews add up to 5 lookups a read | Each lookup goes through the budget; the 10 s freshness window repeats none | Previews are a documented feature. Cache-only previews, or a smaller cap, change answers |
 | G7 for channels and threads: new messages that mention nobody still reach the cache hours to years late | Unchanged; proposals 2–6 in §5 | Proposal 2, narrowing the fair lane to what the owner reads, costs no request. It changes the ranking and the account contract, so it needs the owner's decision. Proposals 4–6 are not web-like or are blocked on stage 2 |

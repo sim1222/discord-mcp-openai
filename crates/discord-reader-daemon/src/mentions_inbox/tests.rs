@@ -28,6 +28,8 @@ struct FakeInbox {
     channels: Mutex<HashMap<String, Result<Channel, ChannelLookupError>>>,
     looked_up: Mutex<Vec<String>>,
     refusal: Option<Duration>,
+    /// Pages never answer.
+    hang: bool,
 }
 
 impl FakeInbox {
@@ -55,6 +57,9 @@ impl MentionsSource for FakeInbox {
             .lock()
             .unwrap()
             .push((before.map(str::to_owned), std::time::Instant::now()));
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
         self.pages
             .lock()
             .unwrap()
@@ -255,6 +260,154 @@ async fn a_later_poll_that_fails_before_the_mark_keeps_the_mark() {
     assert_eq!(state(&store)["newest_id"], "150");
 }
 
+#[tokio::test]
+async fn a_poll_cut_off_while_its_request_is_out_has_spent_the_interval() {
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    let stuck = FakeInbox {
+        hang: true,
+        ..FakeInbox::default()
+    };
+    let cut = tokio::time::timeout(
+        Duration::from_millis(50),
+        poll(&stuck, &cache, ME, &policy()),
+    )
+    .await;
+    assert!(cut.is_err(), "the page never answered");
+    assert_eq!(stuck.befores(), vec![None], "the request went out");
+    assert!(state(&store)["last_attempt_at"].is_string());
+    let next = FakeInbox::with_pages(vec![page(100, 3, "200")]);
+    let report = poll(&next, &cache, ME, &policy()).await.unwrap();
+    assert_eq!(report["status"], "skipped");
+    assert!(next.befores().is_empty());
+}
+
+#[tokio::test]
+async fn a_clock_set_back_does_not_let_an_extra_poll_through() {
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    poll(
+        &FakeInbox::with_pages(vec![page(100, 3, "200")]),
+        &cache,
+        ME,
+        &policy(),
+    )
+    .await
+    .unwrap();
+    let set_last_attempt = |at: chrono::DateTime<Utc>| {
+        let mut value = state(&store);
+        value["last_attempt_at"] = json!(at.to_rfc3339());
+        store
+            .save_mentions_inbox_state(ME, &value, "2026-12-01T00:00:00Z")
+            .unwrap();
+    };
+    // The last poll ran 10 minutes "ahead" of a clock set back since.
+    set_last_attempt(Utc::now() + chrono::Duration::minutes(10));
+    let inbox = FakeInbox::with_pages(vec![page(100, 3, "200")]);
+    let report = poll(&inbox, &cache, ME, &policy()).await.unwrap();
+    assert_eq!(report["status"], "skipped");
+    // A time more than one interval ahead cannot be the last poll's.
+    set_last_attempt(Utc::now() + chrono::Duration::hours(2));
+    let report = poll(&inbox, &cache, ME, &policy()).await.unwrap();
+    assert_eq!(report["status"], "done");
+}
+
+/// A Discord client over `mock` whose request budget is `budget`.
+fn budgeted_client(
+    mock: &crate::api::tests::MockServer,
+    budget: discord_api::RequestBudgetConfig,
+) -> SharedDiscordClient {
+    Arc::new(
+        discord_api::DiscordClient::with_options(
+            discord_api::Token::new("mentions-test-token").unwrap(),
+            discord_api::TokenKind::User,
+            mock.base.clone(),
+            2,
+        )
+        .unwrap()
+        .with_request_budget(discord_api::RequestBudget::new(budget)),
+    )
+}
+
+fn discord_inbox(client: &SharedDiscordClient, store: &Arc<Store>) -> DiscordMentions {
+    let channels = ChannelDirectory::new(
+        Arc::clone(client),
+        Arc::clone(store),
+        Duration::from_secs(86_400),
+    );
+    DiscordMentions::new(Arc::clone(client), Arc::new(channels))
+}
+
+#[tokio::test]
+async fn the_poll_asks_at_background_priority() {
+    let mock = crate::api::tests::spawn_routed_mock(Arc::new(|_| {
+        Box::pin(async { (200, "[]".to_string()) })
+    }))
+    .await;
+    let store = store_with_channel();
+    // Two hourly tokens, one kept for interactive calls.
+    let client = budgeted_client(
+        &mock,
+        discord_api::RequestBudgetConfig {
+            burst: 10,
+            per_minute: 60,
+            per_hour: 2,
+            background_burst_reserve: 0,
+            background_hour_reserve: 1,
+        },
+    );
+    let inbox = discord_inbox(&client, &store);
+    inbox.page(None).await.unwrap();
+    match inbox.page(None).await {
+        Err(MentionsPageError::Discord(api)) => assert!(api.is_bridge_rate_limited()),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(inbox.budget_refusal().is_some());
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    // The token the poll could not take is an interactive call's.
+    let messages = DiscordRequest::GetMessages {
+        channel_id: "200".into(),
+        limit: 1,
+        before: None,
+        after: None,
+        around: None,
+    };
+    client.execute(messages).await.unwrap();
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_429_whose_retry_the_budget_refuses_spends_the_interval() {
+    let mock = crate::api::tests::spawn_routed_mock(Arc::new(|_| {
+        Box::pin(async { (429, r#"{"retry_after":0.01}"#.to_string()) })
+    }))
+    .await;
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    // One token: the retry after Discord's 429 needs the next, an hour away.
+    let client = budgeted_client(
+        &mock,
+        discord_api::RequestBudgetConfig {
+            burst: 1,
+            per_minute: 1,
+            per_hour: 1,
+            background_burst_reserve: 0,
+            background_hour_reserve: 0,
+        },
+    );
+    let report = poll(&discord_inbox(&client, &store), &cache, ME, &policy())
+        .await
+        .unwrap();
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    assert_eq!(report["status"], "failed", "{report}");
+    assert_eq!(report["error"]["code"], "rate_limited");
+    assert!(state(&store)["last_attempt_at"].is_string());
+    let again = poll(&FakeInbox::default(), &cache, ME, &policy())
+        .await
+        .unwrap();
+    assert_eq!(again["status"], "skipped", "a request went out");
+}
+
 /// Moves the last attempt back past the interval.
 fn rewind_attempt(store: &Store) {
     let mut state = state(store);
@@ -419,6 +572,53 @@ async fn a_mention_without_its_guild_is_excluded_by_its_channels_guild() {
     assert!(!held(&store, 900) && !held(&store, 901) && !held(&store, 902));
     assert!(target(&due(&store), "300").is_none());
     assert!(target(&due(&store), "301").is_none());
+}
+
+#[tokio::test]
+async fn under_exclusions_a_mention_whose_lookup_failed_for_now_waits_for_the_next_poll() {
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    // Any exclusion withholds a channel whose scope is unknown.
+    store
+        .persist_account_exclusions(ME, &["999".into()], &[], "2026-12-01")
+        .unwrap();
+    let inbox = FakeInbox::with_pages(vec![vec![
+        mention(901, "301", Some("100")),
+        mention(900, "300", Some("100")),
+    ]]);
+    inbox.channels.lock().unwrap().insert(
+        "300".into(),
+        Err(ChannelLookupError::Discord(api_error(
+            discord_api::DiscordError::Api {
+                status: 502,
+                body: String::new(),
+            },
+        ))),
+    );
+    // 301's lookup fails for good (an answer that is not a channel).
+    let report = poll(&inbox, &cache, ME, &policy()).await.unwrap();
+    assert_eq!(report["deferred"], 1, "{report}");
+    assert_eq!(report["withheld"], 1, "{report}");
+    assert!(!held(&store, 900) && !held(&store, 901));
+    assert_eq!(state(&store)["newest_id"], "899", "900 is read again");
+
+    rewind_attempt(&store);
+    let next = FakeInbox::with_pages(vec![vec![
+        mention(901, "301", Some("100")),
+        mention(900, "300", Some("100")),
+    ]]);
+    next.channels.lock().unwrap().insert(
+        "300".into(),
+        Ok(serde_json::from_value(
+            json!({"id":"300","type":11,"guild_id":"100","parent_id":"200"}),
+        )
+        .unwrap()),
+    );
+    let report = poll(&next, &cache, ME, &policy()).await.unwrap();
+    assert_eq!(report["channels_enrolled"], 1, "{report}");
+    assert_eq!(report["stored"], 1, "{report}");
+    assert!(held(&store, 900));
+    assert_eq!(state(&store)["newest_id"], "901");
 }
 
 #[tokio::test]

@@ -565,6 +565,26 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The daemon's one Discord client: the configured profile, holds put on
+/// record in `ledger` in every mode (a REST 401 is kept for later processes),
+/// and the daemon-wide request budget.
+fn discord_client(
+    token: Token,
+    config: &RuntimeConfig,
+    ledger: Arc<StoreSessionLedger>,
+) -> anyhow::Result<DiscordClient> {
+    Ok(DiscordClient::with_options(
+        token,
+        config.token_kind,
+        discord_api::endpoints::API_BASE.to_string(),
+        config.max_concurrent_requests,
+    )
+    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?
+    .with_hold_ledger(ledger as _)
+    .with_request_budget(RequestBudget::new(REQUEST_BUDGET)))
+}
+
 async fn run(options: Options) -> anyhow::Result<()> {
     let (raw_token, credential_source) = load_credential()?;
     let token = Token::new(raw_token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -605,18 +625,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
     info!(database = %options.database.display(), "cache ready");
     let store = Arc::new(store);
     let ledger = Arc::new(StoreSessionLedger::new(Arc::clone(&store), fingerprint));
-    // In every mode: a REST 401 puts the rejection on record for later processes.
-    let client = DiscordClient::with_options(
-        token,
-        config.token_kind,
-        discord_api::endpoints::API_BASE.to_string(),
-        config.max_concurrent_requests,
-    )
-    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
-    .map_err(|e| anyhow::anyhow!(e.to_string()))?
-    .with_hold_ledger(Arc::clone(&ledger) as _)
-    .with_request_budget(RequestBudget::new(REQUEST_BUDGET));
-    let client: Arc<DiscordClient> = Arc::new(client);
+    let client: Arc<DiscordClient> = Arc::new(discord_client(token, &config, Arc::clone(&ledger))?);
 
     let listener = rpc::bind_socket(&options.socket)
         .await
@@ -1260,6 +1269,27 @@ mod tests {
                 "{pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_daemons_discord_client_runs_under_the_request_budget() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ledger = Arc::new(StoreSessionLedger::new(store, "test-fingerprint".into()));
+        let config = RuntimeConfig {
+            token_kind: TokenKind::User,
+            client_profile: ClientProfile::Reader,
+            credential_source: "env",
+            max_concurrent_requests: 4,
+            gateway_observation: GatewayMode::Disabled,
+            traffic: TrafficPolicy::default(),
+            server: rpc::ServerConfig::default(),
+        };
+        let token = Token::new("budget-wiring-test-token").unwrap();
+        let client = discord_client(token, &config, ledger).unwrap();
+        assert_eq!(
+            client.request_budget().map(RequestBudget::config),
+            Some(REQUEST_BUDGET)
+        );
     }
 
     #[test]

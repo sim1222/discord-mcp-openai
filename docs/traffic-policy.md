@@ -88,7 +88,16 @@ Both buckets start full, so the true bounds are:
 - 180 an hour sustained.
 
 The test `the_daemon_rates_bound_any_minute_and_any_hour` checks these. The
-budget counts attempts, so a client retry after a 429 takes a token too.
+budget counts attempts, so a client retry after a 429 takes a token too. A
+retry the budget refuses ends the request with Discord's 429
+(`code: "rate_limited"`, `retry_after_ms` = when the budget would admit the
+retry): a request was sent. `bridge_rate_limited` always means nothing was.
+
+The reserves keep a floor of tokens for tool calls, not a share of the
+refill. Background work alone can therefore reach the daemon-wide figures:
+about 330 requests in the first hour after a quiet one, then 180 an hour.
+Tool calls still find at least 3 tokens. The test
+`background_work_alone_can_reach_the_daemon_bounds` checks this.
 
 - **Tool calls** (interactive) wait for their slot when it comes within
   their wait budget (10 s). Past that they are refused at once, before
@@ -234,6 +243,14 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
 - A poll that fails before it reaches the mark (`status: "partial"`) keeps
   what it read but leaves the mark where it was. The next poll reads down to
   the mark again.
+- The interval counts from the last poll that sent a request. The poll
+  writes the time before it sends, so a poll cut off by the job's deadline,
+  a crash or a restart has spent it. A page the budget refuses unsent gives
+  it back. A 429 whose retry the budget refuses does not, because a request
+  went out.
+- After a clock is set back, a last poll that looks up to one interval
+  ahead still counts as recent. A time further ahead cannot be the last
+  poll's, and the next job polls.
 
 **What it saves.**
 
@@ -256,6 +273,11 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
     its guild.
   - A looked-up channel in an excluded guild, or under an excluded parent,
     is not enrolled.
+  - While any exclusion is on record, a channel whose scope is unknown is
+    withheld. When its lookup failed retryably (a 5xx or a timeout), its
+    mentions wait for the next poll instead, and the mark stays below them.
+    A lookup that keeps failing so keeps each poll reading down to them,
+    still at most 4 pages. A lookup that fails for good withholds them.
 - A saved mention leaves the channel's checkpoint and coverage as they were.
   The round and `list_changed_channels` still see the messages between the
   last page read and the mention as unread.
