@@ -617,7 +617,7 @@ mod tests {
         drop(conn);
         for _ in 0..2 {
             let store = Store::open(&path).unwrap();
-            assert_eq!(store.schema_version().unwrap(), 7);
+            assert_eq!(store.schema_version().unwrap(), 8);
             assert_eq!(ids(fetch(&store, &query())), ["10"]);
         }
         let backups = std::fs::read_dir(dir.path())

@@ -274,6 +274,14 @@ const READER_USER_AGENT: &str = concat!(
     " (read-only; +https://github.com/openai/discord-reader)"
 );
 
+/// The presence a persistent session IDENTIFYs with, for every profile:
+/// idle since `since_ms` (Unix milliseconds) and `afk`, as an AFK web client
+/// reports itself. `afk` keeps mobile push notifications flowing (inferred).
+/// Whether `idle` overrides a saved `dnd` or `invisible` is inferred too.
+pub fn away_presence(since_ms: i64) -> Value {
+    json!({"status":"idle","since":since_ms,"activities":[],"afk":true})
+}
+
 const WEB_CLIENT_ORIGIN: &str = "https://discord.com";
 /// The web client's home view; its REST calls come from pages under it.
 const WEB_CLIENT_REFERER: &str = "https://discord.com/channels/@me";

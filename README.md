@@ -49,7 +49,7 @@ Secure MCP Tunnel → ChatGPT
 
 - 書き込み API を実装しない (存在させない)
 - 常時巡回は行わない。通常は遅延取得し、明示的な `start_account_sync` の要求時だけ、上限付きのバックフィル・差分取得を進める。スレッド検索の巡回は既定で行わず、サーバー・チャンネル・DM 一覧の再取得は既定で 1 日 1 回まで ([通信量の制限](#通信量の制限-traffic-policy))
-- Gateway は明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat に限定し、ACK も presence 更新 (op 3) も送らない。`DISCORD_GATEWAY_OBSERVATION=disabled` で Gateway 接続そのものを止められる ([Gateway 観測の停止](#gateway-観測の停止))
+- Gateway は既定 (`on_demand`) では明示的な `get_read_state` の READY 取得のみ。送信操作は Identify / Heartbeat (常駐セッションでは Resume も) に限定し、ACK も presence 更新 (op 3) もサーバー購読 (op 37) も送らない。`DISCORD_GATEWAY_OBSERVATION=disabled` で Gateway 接続そのものを止められる。`persistent` では Web クライアントを開いたまま離席した状態のように 1 本のセッションを常駐させ、聞くだけでキャッシュを更新する ([Gateway 観測の停止](#gateway-観測の停止)、[常駐 Gateway セッション](#常駐-gateway-セッション-persistent))
 - 429 を必ず尊重し、同時リクエスト数を小さく保つ
 - 既定のクライアントプロファイル `reader` は User-Agent と IDENTIFY で自動化ツールであることを名乗る。`browser` プロファイルは公式 Web クライアントを模倣するが、規約上のリスクは消えない ([クライアントプロファイル](#クライアントプロファイル))
 
@@ -293,12 +293,14 @@ REST は Web クライアントと同じ API v9 を使い、パラメータの�
 
 ### Gateway 観測の停止
 
-`DISCORD_GATEWAY_OBSERVATION` で、daemon が Discord Gateway に接続してよいかを決めます。
-Gateway を使うのは `get_read_state` の `refresh=true` だけです。
+`DISCORD_GATEWAY_OBSERVATION` で、daemon が Discord Gateway に接続してよいか、どう接続するかを決めます。
+`on_demand` では Gateway を使うのは `get_read_state` の `refresh=true` だけです。
 
 | 変数 | 意味 | 既定値 |
 | --- | --- | --- |
-| `DISCORD_GATEWAY_OBSERVATION` | `enabled` (`refresh=true` のたびに短い Gateway セッションを 1 回開く) か `disabled` (MCP クライアントが何を要求しても Gateway に接続しない)。大文字小文字は区別しない。空は未設定と同じ。それ以外の値は起動失敗 | `enabled` |
+| `DISCORD_GATEWAY_OBSERVATION` | `on_demand` (`refresh=true` のたびに短い Gateway セッションを 1 回開く。旧名 `enabled` も同じ意味)、`disabled` (MCP クライアントが何を要求しても Gateway に接続しない)、`persistent` (起動時に常駐セッションを 1 本開き、短いセッションは開かない。user token のみ)。大文字小文字は区別しない。空は未設定と同じ。それ以外の値と、bot token での `persistent` は起動失敗 | `on_demand` |
+
+- tool contract revision 12 から、`get_capabilities` の `gateway_observation` は正規名 (`on_demand` / `disabled` / `persistent`) を返します。`"enabled"` と比較しているスケジューラは `"on_demand"` に直してください。
 
 - `disabled` のとき、`get_read_state(refresh=true)` はエラーにせず、保存済みの観測から `refresh=false` と同じ結果を返し、`refresh_skipped: {"reason":"gateway_observation_disabled"}` を付けます。定期実行はそのまま動きます。
 - 保存済みの観測がない場合も `refresh=false` と同じ結果 (`unobserved` の行、`complete:false`) に同じ印を付けます。
@@ -318,8 +320,63 @@ docker compose up -d --build
 - `get_capabilities` の `gateway_observation` が `"disabled"` であること。
 - 起動ログに `gateway_observation="disabled"` が出ていること。
 
-フィールドが無ければ古いバイナリが動いていて、スイッチは効いていません。変数名を間違えた場合も無視されて既定の `enabled` のままになります。
+フィールドが無ければ古いバイナリが動いていて、スイッチは効いていません。変数名を間違えた場合も無視されて既定の `on_demand` のままになります。
 詳細は [account reading contract](docs/account-reading-contract.md) の "Gateway observation switch" を参照してください。
+
+### 常駐 Gateway セッション (persistent)
+
+`DISCORD_GATEWAY_OBSERVATION=persistent` では、プロセスごとに 1 本の Gateway セッションを常駐させます。
+Web クライアントを開いたまま離席した状態 (IDENTIFY の presence は `idle`、`afk: true`) を模し、
+受け取ったイベントをローカルの SQLite に書くだけです。Discord に送るのは Identify / Heartbeat / Resume だけで、
+イベントをきっかけに REST を送ることはありません。設計は [docs/persistent-gateway.md](docs/persistent-gateway.md) を参照してください。
+
+- セッションが live (ready で、heartbeat 間隔の 2 倍 + 5 秒以内に Discord から受信がある) の間:
+  - `get_read_state` は Gateway を開かずセッションの値を返します (`source:"discord_gateway_session"`)。DM や自分宛てのメンションが来た行は、Discord が改めて数を示すまで `discord_mention_count` が null になり、観測した件数の下限を `mentions_observed_since_observation` で示します (`on_demand` の `refresh=true` は Discord の正確な値を返すので、ここは後退です)。
+  - `list_dms`、自分の `get_member`、`get_me` は REST を送らずセッションから答えます。
+  - `start_account_sync` はサーバー・チャンネル・DM 一覧の再取得を省き (`inventory_refresh_skipped.reason:"gateway_session_inventory"`)、退出したサーバーや削除されたチャンネル・スレッドを対象から外します (`skipped_known_gone`)。
+- live でない間の動きは次のとおりです。
+  - `list_dms`、自分の `get_member`、`get_me` はすぐに通常の経路に戻ります (期間内なら保存済みのキャッシュ、なければ REST)。
+  - `start_account_sync` の在庫の再取得は、最後に live だった時刻から在庫の再取得間隔が過ぎるまで省かれたままです。過ぎると REST で再取得します。
+  - `get_read_state` は REST を使わず、最後に live だった時点の値 (このプロセスで READY を受け取る前なら保存済みの観測) を返し、`refresh_skipped.reason:"gateway_session_not_live"` を付けます。
+- キャッシュへの書き込みが 3 回続けて失敗すると、書き込みが成功するまで live でない扱いになります (`gateway_session.store.stalled`)。
+- `ping` と `get_capabilities` の `gateway_session` で状態を確認できます (`state`、`state_reason`、`live`、`identifies_last_24h`、`required_action_present`、`store.write_errors` など)。
+- 1 日の REST 要求は定期実行の既定で約 620 から約 480 に減ります ([docs/traffic-policy.md](docs/traffic-policy.md))。
+- IDENTIFY は 24 時間で最大 6 回です。再起動のたびに 1 回 IDENTIFY するので、計画的な再起動も 24 時間で 6 回までにしてください。上限に達するとセッションは `capped` で待ち、REST の経路で動き続けます。
+- IDENTIFY したのに READY が届かないこと (切断、タイムアウト、読めない READY) が 2 回続くと、古い方が 24 時間の窓から出るまで IDENTIFY しません (`capped`、`state_reason:"identify_without_ready"`)。再起動してもこの記録は残ります。
+- Discord が close 4004 (credential 拒否) を返すとセッションは止まり、プロセスの credential も拒否扱いになります。拒否はデータベースに記録され (token そのものではなく、前後の空白を除いた token の SHA-256 の先頭 8 バイトの指紋と一緒に)、同じ token ファイルのまま再起動しても接続しません (`state:"held"`、`state_reason:"credential_rejected_on_record"`)。token ファイルを替えると解除されます。
+- READY を解釈できなかった場合もセッションは止まります (`stopped_fatal`、`state_reason:"ready_unparsable"`)。前のセッションの値を live として返すことはありません。
+- Discord がアカウントに操作を求めている間 (`required_action_present` が true)、`start_account_sync` (dry run 以外) は `gateway_required_action` で失敗します。この状態もデータベースに記録され、再起動後もどのモードでも続きます (`gateway_session.required_action_on_record`、`background_paused_by_required_action`)。`persistent` では次の READY が操作なしと言えば解除されますが、`disabled` や `on_demand` では記録を手で消すまで解除されません (下記)。
+- 1 つのデータベースで Gateway セッションを動かせるのは 1 プロセスだけです。データベースの横の `<データベース>.gateway-session.lock` がそのロックで、2 つ目の daemon は `state:"held"` (`session_lock_held`) のまま接続しません。このファイルは空で、消す必要はありません。
+
+記録を手で消すときは、daemon を止めてから次を実行します。
+
+```sh
+sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='credential_rejected'"
+sqlite3 /data/discord.sqlite3 "DELETE FROM gateway_holds WHERE hold='required_action'"
+```
+
+移行のバックアップが途中で失敗した場合、`<データベース>.backup-v3-*.sqlite3.partial` はその場で消え、プロセスが落ちて残ったものも 15 分以上経っていれば次の起動で消えます。
+
+#### 段階導入と停止基準
+
+1. **段階 1:** `DISCORD_GATEWAY_OBSERVATION=disabled` のまま新しいバイナリを入れ、`tool_contract_revision` が 12、`gateway_observation` が `disabled`、`gateway_session.state` が `null` であることを確認します。token が生きたまま **7 日以上** 動かしてから段階 2 に進みます。
+2. **段階 2 (利用者の明示的な許可を得てから):** `persistent` にしてサービスを作り直し、順に確認します。
+   - 起動ログに `gateway_observation="persistent"` が出ている。
+   - 1 分以内に `ping.gateway_session.state` が `ready`、`live` が true、`identifies_last_24h` が 1、`events.READY` が 1、`required_action_present` が false。
+   - 1 時間後も `identifies_last_24h` が 1 のままで、`credential.status` が `ok`。
+   - `events.MESSAGE_CREATE` と `events.PASSIVE_UPDATE_V2` が増えている。
+   - 定期実行の `start_account_sync` に `inventory_refresh_skipped.reason = "gateway_session_inventory"` が出る。
+   - `list_dms` が `source:"gateway_session"` で答える。
+3. **停止基準:** 次のどれかが出たら `disabled` にして作り直し、新しい判断なしに (この token でも次の token でも) 再試行しないでください。
+   - `gateway_session.last_close.code` が 4004。
+   - `gateway_session.state` が `"stopped_fatal"` で、`state_reason` が `"credential_rejected"` か `"ready_unparsable"`。
+   - `gateway_session.state` が `"held"`。
+   - `credential.status` が `"rejected"`。
+   - `gateway_session.required_action_present` が true。
+
+   `identifies_last_24h` が 3 以上になったら、止めて原因を調べてください。
+4. **計画的な再起動の前に** `ping` の `credential.rotated` を確認してください。true なら READY が token を差し替えており、再起動するとシークレットファイルの古い token で IDENTIFY します (Web クライアントなら捨てている token です)。
+5. **切り戻し:** `disabled` にして作り直すだけです。ストアの修復は要りません。ただし記録が残っている場合は別です。操作要求の記録はどのモードでも定期実行を止めたままにし、credential 拒否の記録はその token での `persistent` の IDENTIFY を止めたままにします。解除は上の SQL で行います。
 
 ### 通信量の制限 (traffic policy)
 
@@ -368,7 +425,7 @@ docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`
 状態取得の既定は集計のみです。詳細は `include_details=true` または `channel_id` を指定し、
 返された `next_cursor` を同じ対象範囲へ渡します。最大100対象/ページで、未取得をゼロ扱いしません。
 `get_read_state` は既定で固定snapshotを使い、続きは `refresh=false` で取得します。
-`DISCORD_GATEWAY_OBSERVATION=disabled` のときは `refresh=true` でも Gateway に接続せず、保存済みの観測に `refresh_skipped` を付けて返します。
+`DISCORD_GATEWAY_OBSERVATION=disabled` のときは `refresh=true` でも Gateway に接続せず、保存済みの観測に `refresh_skipped` を付けて返します。`persistent` のときは常駐セッションの値を返します。
 `pagination_mode="live"` を指定すると従来のLIVEページングを使えます。
 同期は対象・除外・通信／本文／時間予算を指定でき、`dry_run=true` は無通信のpreviewです。
 `patch_inbox_state` はrevision付き部分更新、`notification_outbox` は永続dedup・claim・配送結果の記録を提供します。
@@ -539,7 +596,10 @@ docker compose では `.env` に書きます (例: `DISCORD_THREAD_DISCOVERY=on`
 アクティブなスレッドは、追加のリクエストなしで次の 2 経路から見つかります。
 取得済みの親チャンネルのページにスレッドの開始メッセージがあれば、そのスレッドを
 キャッシュし、親が台帳にあるアカウントの同期対象に加えます。もう 1 つは Gateway
-の観測です。`DISCORD_GATEWAY_OBSERVATION=disabled` のときは `list_threads` と
+の観測です (`persistent` では常駐セッションが `THREAD_CREATE` なども取り込みます)。
+`persistent` でセッションが live の間は、サーバー購読を送らないため、理由は
+`active_threads_without_guild_subscription` になります。
+`DISCORD_GATEWAY_OBSERVATION=disabled` のとき (と `persistent` で live でないとき) は `list_threads` と
 `get_account_coverage` の理由に `active_threads_unobserved` が付き、フォーラムの投稿や、
 開始メッセージが取得済みページの外にあるスレッドはアーカイブされるまで見えません。検索中の変更に対する固定スナップショットではありません。
 オフセット上限に達しても最後のページは返し、`has_more=true` /
@@ -717,7 +777,11 @@ ChatGPT の場合は上記「ChatGPT (Secure MCP Tunnel) セットアップ」�
 
 SQLite (`DATABASE_URL`, Docker では `/data/discord.sqlite3`) にキャッシュします。
 
-既存DBは起動時にバックアップを取得してトランザクション内でv3へ移行します。
+既存DBは起動時にバックアップを取得してトランザクション内で現在のスキーマ (v8) へ移行します。
+v8 は常駐 Gateway セッション用の 3 テーブルを追加するだけですが、v7 から上げるときも DB 全体のバックアップ
+(`VACUUM INTO`) を DB と同じ場所に書きます。本番 DB は約 30 GB なので、同じファイルシステムに約 30 GB の空きと、
+その書き込み時間 (その間 daemon は応答しません) が必要です。デプロイ前に `df` で確認してください。
+古いバイナリは v8 の DB を開けないので、切り戻すにはこのバックアップを戻します。
 旧行のメンション・返信情報は要再取得として区別し、同期範囲は推測しません。
 接続先・バージョン・移行履歴の確認方法と制約は
 [SQLite cache upgrades](docs/database-upgrades.md) を参照してください。

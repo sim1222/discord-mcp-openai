@@ -23,6 +23,7 @@ use discord_store::{
     Store, StoreError,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -42,6 +43,11 @@ pub(crate) struct AccountSyncOptions {
     pub(crate) traffic: TrafficPolicy,
     /// Caller budgets the traffic policy's ceilings lowered.
     pub(crate) clamped: Vec<ClampedBudget>,
+    /// The `inventory_refresh_skipped` report of a live session keeping the
+    /// inventory current; discovery is skipped while it is set.
+    pub(crate) session_inventory: Option<Value>,
+    /// Targets a live session proves gone.
+    pub(crate) known_gone: Option<Arc<dyn KnownGone>>,
 }
 
 /// A caller budget lowered to the daemon's ceiling.
@@ -82,6 +88,8 @@ impl Default for AccountSyncOptions {
             execution_deadline: None,
             traffic: TrafficPolicy::default(),
             clamped: Vec::new(),
+            session_inventory: None,
+            known_gone: None,
         }
     }
 }
@@ -331,6 +339,56 @@ trait AccountSyncState: Send + Sync {
 
 struct SqliteAccountState {
     cache: JobCache,
+    /// Targets a live source proves gone are not selected, only counted.
+    known_gone: Option<Arc<dyn KnownGone>>,
+    skipped: Arc<SkippedKnownGone>,
+}
+
+impl SqliteAccountState {
+    fn new(cache: JobCache) -> Self {
+        Self {
+            cache,
+            known_gone: None,
+            skipped: Arc::default(),
+        }
+    }
+}
+
+/// Why a live source proves a target gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoneReason {
+    LeftGuild,
+    DeletedChannel,
+    DeletedThread,
+}
+
+/// Proves targets gone, so a round does not select them; nothing is deleted.
+pub(crate) trait KnownGone: Send + Sync {
+    fn gone(&self, target: &AccountTarget) -> Option<GoneReason>;
+}
+
+/// The report's `skipped_known_gone` counts.
+#[derive(Debug, Default)]
+struct SkippedKnownGone {
+    left_guild: AtomicU64,
+    deleted_channel: AtomicU64,
+    deleted_thread: AtomicU64,
+}
+
+impl SkippedKnownGone {
+    fn count(&self, reason: GoneReason) {
+        let counter = match reason {
+            GoneReason::LeftGuild => &self.left_guild,
+            GoneReason::DeletedChannel => &self.deleted_channel,
+            GoneReason::DeletedThread => &self.deleted_thread,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn report(&self) -> Value {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        json!({"left_guild": load(&self.left_guild), "deleted_channel": load(&self.deleted_channel), "deleted_thread": load(&self.deleted_thread)})
+    }
 }
 #[async_trait::async_trait]
 impl AccountSyncState for SqliteAccountState {
@@ -342,10 +400,20 @@ impl AccountSyncState for SqliteAccountState {
         budget: std::time::Duration,
     ) -> Result<AccountSchedule, StoreError> {
         let (user, at, scope) = (user.to_owned(), at.to_owned(), scope.clone());
+        let (known_gone, skipped) = (self.known_gone.clone(), Arc::clone(&self.skipped));
         self.cache
             .within(budget, move |store| {
                 store.due_account_schedule(&user, &at, TrafficPolicy::DM_ACTIVE_WINDOW, |target| {
-                    scope.target(target)
+                    if !scope.target(target) {
+                        return false;
+                    }
+                    match known_gone.as_ref().and_then(|rule| rule.gone(target)) {
+                        Some(reason) => {
+                            skipped.count(reason);
+                            false
+                        }
+                        None => true,
+                    }
                 })
             })
             .await
@@ -788,9 +856,24 @@ async fn run_account_sync_inner(
         })
         .await?;
     let state = SqliteAccountState {
-        cache: cache.clone(),
+        known_gone: options.known_gone.clone(),
+        ..SqliteAccountState::new(cache.clone())
     };
-    let refresh = options.refresh_inventory && !state.cancelled(&id).await?;
+    // A live session keeps an existing inventory current; explicit channel
+    // scopes keep their tasks, and an account without an inventory discovers.
+    let mut session_inventory = options
+        .session_inventory
+        .clone()
+        .filter(|_| options.refresh_inventory && options.scope.channel_ids.is_none());
+    if session_inventory.is_some() {
+        let owner = user.clone();
+        let inventory = cache
+            .read(move |store| store.account_inventory(&owner))
+            .await?;
+        session_inventory = session_inventory.filter(|_| inventory.is_some());
+    }
+    let refresh =
+        options.refresh_inventory && session_inventory.is_none() && !state.cancelled(&id).await?;
     let fresh_since = if refresh {
         fresh_inventory_cycle(&cache, &user, &options).await?
     } else {
@@ -813,7 +896,7 @@ async fn run_account_sync_inner(
             job.generation = inventory.generation;
         }
     }
-    let refresh_skipped = fresh_since.map(|cycle| {
+    let refresh_skipped = session_inventory.or(fresh_since.map(|cycle| {
         let report = cycle.report();
         tracing::info!(
             job_id = id.as_str(),
@@ -823,9 +906,10 @@ async fn run_account_sync_inner(
             "account inventory refresh skipped"
         );
         report
-    });
+    }));
     let mut report = run_round(&state, source, job, &options).await?;
     report["inventory_refresh_skipped"] = json!(refresh_skipped);
+    report["skipped_known_gone"] = state.skipped.report();
     // Normal progress of a cycle split across rounds, not a reason to raise budgets.
     report["inventory_refresh_in_progress"] = json!(refresh_in_progress);
     report["budgets"] = options.budgets();
@@ -2208,9 +2292,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let options = AccountSyncOptions {
             max_targets: 4,
             page_size: 1,
@@ -2249,9 +2331,7 @@ mod tests {
         store
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = FairFixtureSource {
             calls: Mutex::new(vec![]),
         };
@@ -2359,9 +2439,7 @@ mod tests {
         store
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = RestrictionDuringRoundSource {
             store: Arc::clone(&store),
             calls: Mutex::new(vec![]),
@@ -2539,9 +2617,7 @@ mod tests {
         store
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let candidates = state
             .targets("9", &now_iso(), &AccountScope::default(), RANKING)
             .await
@@ -2602,9 +2678,7 @@ mod tests {
         store
             .record_account_attempt("9", "2", "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let scope = AccountScope {
             guild_ids: Some(vec!["41".into()]),
             ..Default::default()
@@ -2709,9 +2783,7 @@ mod tests {
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
         let state = SpacedRoundsState {
-            inner: SqliteAccountState {
-                cache: JobCache::new(Arc::clone(&store)),
-            },
+            inner: SqliteAccountState::new(JobCache::new(Arc::clone(&store))),
             withheld: "20",
         };
         let source = RecordingSource(Mutex::new(vec![]));
@@ -2745,9 +2817,7 @@ mod tests {
         store
             .observe_account_targets("9", "g", &channels, "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = RestrictionDuringRoundSource {
             store: Arc::clone(&store),
             calls: Mutex::new(vec![]),
@@ -3282,9 +3352,7 @@ mod tests {
         store
             .observe_account_targets("9", "g", &[channel], "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = PagedSource::new(vec![vec![], vec!["200", "190"], vec![], vec!["180", "170"]]);
         let round = || async {
             let mut job = job();
@@ -3382,9 +3450,7 @@ mod tests {
         store
             .observe_account_targets("9", "g", &[channel], "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = WirePage(json!([{
             "id":"200","channel_id":"1","author":{"id":"7","username":"alice"},
             "content":"starts a thread","timestamp":"2026-10-05T00:00:00.000000+00:00",
@@ -3424,9 +3490,7 @@ mod tests {
         store
             .request_account_cancel("cancelled", &now_iso())
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let report = run_round(
             &state,
             &Source { messages: vec![] },
@@ -4816,9 +4880,7 @@ mod tests {
         store
             .observe_account_targets("me", "g", &channels, "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = RejectingSource {
             calls: Mutex::new(vec![]),
         };
@@ -4957,9 +5019,7 @@ mod tests {
         store
             .observe_account_targets("me", "g", &channels, "2026-01-01")
             .unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = SupersededSource {
             calls: Mutex::new(vec![]),
         };
@@ -5181,9 +5241,7 @@ mod tests {
                 }
             })
         };
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let source = ObservedSource(Arc::new(AtomicBool::new(false)));
         let started = std::time::Instant::now();
         let outcome = run_round(
@@ -5327,9 +5385,8 @@ mod tests {
             .observe_account_targets("9", "g", &[channel], "2026-01-01")
             .unwrap();
         let before = store.account_targets("9").unwrap();
-        let state = SqliteAccountState {
-            cache: short_budgets(&store, std::time::Duration::from_millis(200)),
-        };
+        let state =
+            SqliteAccountState::new(short_budgets(&store, std::time::Duration::from_millis(200)));
         let source = LockingSource {
             path,
             lock: Mutex::new(None),
@@ -5383,9 +5440,7 @@ mod tests {
         }
         let store = seeded_store();
         let before = store.account_targets("9").unwrap();
-        let state = SqliteAccountState {
-            cache: JobCache::new(Arc::clone(&store)),
-        };
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
         let mut job = job();
         job.account_user_id = "9".into();
         let report = run_round(

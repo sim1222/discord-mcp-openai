@@ -214,11 +214,15 @@ impl GatewayCredential for Credential {
             .map(|active| (active.generation, active.token))
     }
 
-    fn on_ready(&self, generation: u64, replacement: Option<Token>) {
-        if let Some(token) = replacement {
-            if !self.rotate(generation, token) {
-                debug!("READY replacement token not adopted: unchanged, superseded or rejected");
-            }
+    fn on_ready(&self, generation: u64, replacement: Option<Token>) -> u64 {
+        let Some(token) = replacement else {
+            return generation;
+        };
+        if self.rotate(generation, token) {
+            generation + 1
+        } else {
+            debug!("READY replacement token not adopted: unchanged, superseded or rejected");
+            generation
         }
     }
 
@@ -327,6 +331,23 @@ mod tests {
         );
         assert_eq!(credential.rejection(), Some(&rejection));
         assert_eq!(credential.identify_token().unwrap_err(), rejection);
+    }
+
+    #[test]
+    fn on_ready_reports_the_generation_the_connection_now_holds() {
+        let credential = credential();
+        assert_eq!(credential.on_ready(0, None), 0);
+        assert_eq!(
+            credential.on_ready(0, Some(Token::new(REPLACEMENT).unwrap())),
+            1,
+            "a rotation moves the connection to the new token"
+        );
+        assert_eq!(
+            credential.on_ready(0, Some(Token::new("FAKE-STALE-READY-TOKEN").unwrap())),
+            0,
+            "a stale READY changes nothing"
+        );
+        assert!(credential.on_close(1, 4004).is_some());
     }
 
     #[test]

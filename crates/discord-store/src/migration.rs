@@ -1,14 +1,14 @@
 use std::{
     fs::OpenOptions,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::sqlite::StoreError;
 
-const VERSION: i64 = 7;
+const VERSION: i64 = 8;
 const V4_ADDED_COLUMNS: [(&str, &str); 4] = [
     ("channel_sync", "metadata_fetched_at"),
     ("channel_sync", "body_fetch_attempted_at"),
@@ -20,6 +20,9 @@ const V2_ADDED_COLUMNS: [(&str, &str); 3] = [
     ("messages", "fetched_at"),
     ("channels", "last_message_id"),
 ];
+/// A `.partial` backup this old is left from a migration that did not
+/// finish, not one in progress, and is removed.
+const STALE_PARTIAL: Duration = Duration::from_secs(15 * 60);
 const HISTORY: &str = "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, backup_path TEXT)";
 
 pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreError> {
@@ -31,6 +34,9 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
         [],
         |row| row.get(0),
     )?;
+    if !database.is_empty() {
+        remove_stale_partials(Path::new(&database));
+    }
     let version = schema_version(conn)?;
     if !(0..=VERSION).contains(&version) {
         return Err(StoreError::Schema(format!(
@@ -52,7 +58,7 @@ pub(crate) fn migrate(conn: &mut Connection, schema: &str) -> Result<(), StoreEr
         log_schema(conn, &database)?;
         return Ok(());
     }
-    if matches!(version, 2..=6) {
+    if matches!(version, 2..=7) {
         validate_versioned(conn, &canonical, version)?;
         let recorded: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
@@ -288,6 +294,16 @@ fn validate_versioned(
                 "messages_recent_idx" | "messages_guild_recent_idx" | "messages_channel_recent_idx"
             ))
             || (version < 5 && name == "account_discovery_checkpoints")
+            || (version < 8
+                && matches!(
+                    name.as_str(),
+                    "gateway_identifies"
+                        | "gateway_identifies_at"
+                        | "gateway_sessions"
+                        | "gateway_channel_activity"
+                        | "gateway_holds"
+                        | "gateway_read_states"
+                ))
             || (version == 2 && V3_OBJECTS.contains(&name.as_str()))
             || (version < 4
                 && matches!(
@@ -360,6 +376,9 @@ fn backup(conn: &Connection, database: &str) -> Result<PathBuf, StoreError> {
         options.mode(0o600);
     }
     let file = options.open(&partial)?;
+    // Removes the partial copy on every early return; after the rename it
+    // is gone already.
+    let _partial = RemoveOnDrop(&partial);
     conn.execute("VACUUM main INTO ?1", [partial.to_string_lossy().as_ref()])?;
     file.sync_all()?;
     let snapshot =
@@ -377,6 +396,49 @@ fn backup(conn: &Connection, database: &str) -> Result<PathBuf, StoreError> {
         std::fs::File::open(parent)?.sync_all()?;
     }
     Ok(path)
+}
+
+/// Removes a file when dropped, unless it is gone already.
+struct RemoveOnDrop<'a>(&'a Path);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+/// Remove the `.partial` backups of `database` that a migration left
+/// behind: older than [`STALE_PARTIAL`], so none still being written.
+fn remove_stale_partials(database: &Path) {
+    let Ok(database) = std::fs::canonicalize(database) else {
+        return;
+    };
+    let (Some(dir), Some(name)) = (
+        database.parent(),
+        database.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!("{name}.backup-v3-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !(file_name.starts_with(&prefix) && file_name.ends_with(".sqlite3.partial")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= STALE_PARTIAL));
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            tracing::warn!(file = %entry.path().display(), "removed a partial backup an earlier migration left");
+        }
+    }
 }
 
 fn log_schema(conn: &Connection, database: &str) -> Result<(), StoreError> {
@@ -407,6 +469,66 @@ mod tests {
 
     const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, content TEXT NOT NULL, message_json TEXT, fetched_at TEXT); CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY, last_message_id TEXT); CREATE INDEX IF NOT EXISTS messages_channel_idx ON messages(channel_id, CAST(id AS INTEGER)); CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, content, tokenize='trigram');";
 
+    fn partials(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_no_partial_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); BEGIN;").unwrap();
+        assert!(
+            backup(&conn, path.to_str().unwrap()).is_err(),
+            "VACUUM INTO fails inside a transaction"
+        );
+        assert!(partials(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn stale_partial_backups_are_removed_on_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let mut conn = Connection::open(&path).unwrap();
+        let stale = dir
+            .path()
+            .join("cache.sqlite3.backup-v3-1-2.sqlite3.partial");
+        let fresh = dir
+            .path()
+            .join("cache.sqlite3.backup-v3-3-4.sqlite3.partial");
+        let unrelated = dir
+            .path()
+            .join("other.sqlite3.backup-v3-1-2.sqlite3.partial");
+        for file in [&stale, &fresh, &unrelated] {
+            std::fs::write(file, b"partial").unwrap();
+        }
+        let old = SystemTime::now() - STALE_PARTIAL - Duration::from_secs(60);
+        for file in [&stale, &unrelated] {
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        migrate(&mut conn, SCHEMA).unwrap();
+        let mut left = partials(dir.path());
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "cache.sqlite3.backup-v3-3-4.sqlite3.partial",
+                "other.sqlite3.backup-v3-1-2.sqlite3.partial"
+            ],
+            "only this database's stale partial goes"
+        );
+    }
+
     #[test]
     fn version_three_mixed_timestamp_does_not_become_body_success() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -426,7 +548,7 @@ mod tests {
         migrate(&mut conn, &schema).unwrap();
         let row: (String, String, bool) = conn.query_row("SELECT last_fetched_at,last_synced_message_id,metadata_fetched_at IS NULL AND body_fetch_attempted_at IS NULL AND body_last_success_at IS NULL FROM channel_sync", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(row, ("2026-01-01".into(), "10".into(), true));
-        assert_eq!(schema_version(&conn).unwrap(), 7);
+        assert_eq!(schema_version(&conn).unwrap(), VERSION);
     }
 
     #[test]
@@ -472,11 +594,11 @@ mod tests {
         assert_eq!(b["blocked"], serde_json::json!(["thread_parent:5"]));
         assert_eq!(state("c"), "not json");
         assert_eq!(state("d"), rows[3].2);
-        assert_eq!(schema_version(&conn).unwrap(), 7);
+        assert_eq!(schema_version(&conn).unwrap(), VERSION);
         let backup: Option<String> = conn
             .query_row(
-                "SELECT backup_path FROM schema_migrations WHERE version=7",
-                [],
+                "SELECT backup_path FROM schema_migrations WHERE version=?1",
+                [VERSION],
                 |row| row.get(0),
             )
             .unwrap();

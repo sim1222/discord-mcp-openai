@@ -7,8 +7,42 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_AGE_SECONDS: i64 = 300;
 
-pub(crate) fn render_read_states(snapshot: &AccountObservation, channel_ids: &[String]) -> Value {
-    render_read_states_at(snapshot, channel_ids, Utc::now())
+/// Render `snapshot` for `channel_ids`; `source` names where the values come from.
+pub(crate) fn render_read_states(
+    snapshot: &AccountObservation,
+    channel_ids: &[String],
+    source: &str,
+) -> Value {
+    let mut response = render_read_states_at(snapshot, channel_ids, Utc::now());
+    response["source"] = json!(source);
+    response["counts"]["source"] = json!(source);
+    if let Some(rows) = response["read_state"].as_array_mut() {
+        for row in rows {
+            row["source"] = json!(source);
+        }
+    }
+    response
+}
+
+/// Add to each rendered row of `mentions` the mentioning messages a session
+/// observed since Discord last stated the row: a lower bound of how much
+/// Discord's count may have grown.
+pub(crate) fn mark_mentions_observed(
+    response: &mut Value,
+    mentions: &std::collections::BTreeMap<String, u32>,
+) {
+    let Some(rows) = response["read_state"].as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        if let Some(count) = row["channel_id"].as_str().and_then(|id| mentions.get(id)) {
+            row["mentions_observed_since_observation"] = json!({
+                "count": count,
+                "basis": "message_create_events_since_observation",
+                "is_lower_bound": true,
+            });
+        }
+    }
 }
 
 fn fresh(at: &str, as_of: DateTime<Utc>) -> bool {

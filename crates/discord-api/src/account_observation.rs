@@ -1,17 +1,21 @@
 //! Account read-state observations from Discord's user Gateway.
 
 use crate::{
-    client_profile::ClientProfile, credential::CredentialRejection, types::Channel, Token,
+    client_profile::ClientProfile,
+    credential::CredentialRejection,
+    gateway_protocol::{self, GatewayOperation, HeartbeatDialect, IdentifyPresence},
+    types::Channel,
+    Token,
 };
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use serde_json::Value;
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tracing::{debug, warn};
 
 /// An observed Discord channel read position and notification count.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadStateObservation {
     pub channel_id: String,
     pub last_read_message_id: Option<String>,
@@ -54,7 +58,9 @@ pub(crate) trait GatewayCredential: Send + Sync {
     fn identify_token(&self) -> Result<(u64, Token), CredentialRejection>;
     /// READY arrived for the session identified with `generation`;
     /// `replacement` is its `auth_token`, when Discord issued a usable one.
-    fn on_ready(&self, generation: u64, replacement: Option<Token>);
+    /// Returns the generation the connection holds now: the replacement's
+    /// when it was adopted, so a later close judges the token in use.
+    fn on_ready(&self, generation: u64, replacement: Option<Token>) -> u64;
     /// The Gateway closed the session identified with `generation`. Returns
     /// the rejection in force when this close rejected the credential.
     fn on_close(&self, generation: u64, close_code: u16) -> Option<CredentialRejection>;
@@ -103,17 +109,18 @@ pub(crate) const MAX_CLOSE_REASON_CHARS: usize = 100;
 /// What READY says about the credential. Kept out of [`AccountObservation`]
 /// so the replacement token is never serialized or stored.
 #[derive(Debug)]
-struct ReadyCredential {
+pub(crate) struct ReadyCredential {
     /// READY `auth_token`, when it is a usable token.
-    replacement: Option<Token>,
+    pub(crate) replacement: Option<Token>,
     /// Whether READY carried a non-null `auth_token`, usable or not.
-    auth_token_present: bool,
-    /// Whether READY carried a non-null `required_action`.
-    required_action: bool,
+    pub(crate) auth_token_present: bool,
+    /// Whether READY carried a non-null `required_action`; `None` when its
+    /// data was not an object, so nothing can be said.
+    pub(crate) required_action: Option<bool>,
 }
 
 impl ReadyCredential {
-    fn from_ready(value: &Value) -> Self {
+    pub(crate) fn from_ready(value: &Value) -> Self {
         let present = |field: &str| value.get(field).is_some_and(|v| !v.is_null());
         Self {
             replacement: value
@@ -121,20 +128,61 @@ impl ReadyCredential {
                 .and_then(Value::as_str)
                 .and_then(|raw| Token::new(raw).ok()),
             auth_token_present: present("auth_token"),
-            required_action: present("required_action"),
+            required_action: value.is_object().then(|| present("required_action")),
         }
     }
 }
 
-fn snowflake(value: &Value) -> Option<String> {
+pub(crate) fn snowflake(value: &Value) -> Option<String> {
     value
         .as_str()
         .filter(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
         .map(str::to_owned)
 }
 
+/// The channels and threads a guild object of READY or `GUILD_CREATE`
+/// lists, with their guild set. Unreadable entries and lists are recorded in
+/// `errors`.
+pub(crate) fn guild_channels(guild: &Value, id: &str, errors: &mut Vec<String>) -> Vec<Channel> {
+    let mut channels = Vec::new();
+    let channel_list = if guild["data_mode"] == "partial" {
+        &guild["partial_updates"]["channels"]
+    } else {
+        &guild["channels"]
+    };
+    for (field, required) in [(channel_list, true), (&guild["threads"], false)] {
+        if let Some(list) = field.as_array() {
+            for c in list {
+                if let Ok(mut channel) = serde_json::from_value::<Channel>(c.clone()) {
+                    channel.guild_id = Some(id.to_owned());
+                    channels.push(channel);
+                } else {
+                    errors.push("channel_parse_failed".into());
+                }
+            }
+        } else if required || !field.is_null() {
+            errors.push("channel_list_unavailable".into());
+        }
+    }
+    channels
+}
+
 impl AccountObservation {
     pub(crate) fn from_ready(value: &Value, at: &str) -> Result<Self, ObservationError> {
+        Ok(Self::from_ready_listing(value, at)?.0)
+    }
+
+    /// The observation READY gives, and the ids of the guilds whose channel
+    /// lists did not all parse.
+    ///
+    /// Only a READY without a valid user id or a read-state entry list
+    /// fails. A read-state entry with an invalid id is skipped, and every
+    /// entry of an id listed twice is dropped; either makes the read states
+    /// partial.
+    pub(crate) fn from_ready_listing(
+        value: &Value,
+        at: &str,
+    ) -> Result<(Self, HashSet<String>), ObservationError> {
         let account_user_id =
             snowflake(&value["user"]["id"]).ok_or(ObservationError::InvalidPayload)?;
         let state = value
@@ -148,9 +196,10 @@ impl AccountObservation {
                 .map(str::to_owned)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
         });
-        let partial = state["partial"].as_bool().unwrap_or(true);
+        let mut partial = state["partial"].as_bool().unwrap_or(true);
         let mut read_states = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
+        let mut duplicated = HashSet::new();
         for entry in entries {
             if entry
                 .get("read_state_type")
@@ -160,9 +209,13 @@ impl AccountObservation {
             {
                 continue;
             }
-            let channel_id = snowflake(&entry["id"]).ok_or(ObservationError::InvalidPayload)?;
+            let Some(channel_id) = snowflake(&entry["id"]) else {
+                partial = true;
+                continue;
+            };
             if !seen.insert(channel_id.clone()) {
-                return Err(ObservationError::InvalidPayload);
+                duplicated.insert(channel_id);
+                continue;
             }
             let count = entry.get("mention_count").and_then(Value::as_u64);
             let last_read_message_id = snowflake(&entry["last_message_id"]);
@@ -181,8 +234,13 @@ impl AccountObservation {
                 reason: count.is_none().then(|| "mention_count_not_observed".into()),
             });
         }
+        if !duplicated.is_empty() {
+            partial = true;
+            read_states.retain(|state| !duplicated.contains(&state.channel_id));
+        }
         let mut channels = Vec::new();
         let mut inventory_errors = Vec::new();
+        let mut incomplete_guilds = HashSet::new();
         if let Some(private) = value["private_channels"].as_array() {
             for c in private {
                 if let Ok(channel) = serde_json::from_value::<Channel>(c.clone()) {
@@ -204,30 +262,16 @@ impl AccountObservation {
                     inventory_errors.push("guild_id_missing".into());
                     continue;
                 };
-                let channel_list = if guild["data_mode"] == "partial" {
-                    &guild["partial_updates"]["channels"]
-                } else {
-                    &guild["channels"]
-                };
-                for (field, required) in [(channel_list, true), (&guild["threads"], false)] {
-                    if let Some(list) = field.as_array() {
-                        for c in list {
-                            if let Ok(mut channel) = serde_json::from_value::<Channel>(c.clone()) {
-                                channel.guild_id = Some(id.clone());
-                                channels.push(channel);
-                            } else {
-                                inventory_errors.push("channel_parse_failed".into());
-                            }
-                        }
-                    } else if required || !field.is_null() {
-                        inventory_errors.push("channel_list_unavailable".into());
-                    }
+                let listed = inventory_errors.len();
+                channels.extend(guild_channels(guild, &id, &mut inventory_errors));
+                if inventory_errors.len() > listed {
+                    incomplete_guilds.insert(id);
                 }
             }
         } else {
             inventory_errors.push("guild_list_unavailable".into());
         }
-        Ok(Self {
+        let observation = Self {
             account_user_id,
             observed_at: at.into(),
             version,
@@ -236,35 +280,8 @@ impl AccountObservation {
             channels,
             inventory_complete: false,
             inventory_errors,
-        })
-    }
-}
-
-// No generic opcode or arbitrary data operation exists at the send boundary.
-enum GatewayReadOperation<'a> {
-    Identify {
-        token: &'a Token,
-        profile: &'a ClientProfile,
-    },
-    Heartbeat(Option<u64>),
-}
-
-impl GatewayReadOperation<'_> {
-    fn payload(&self) -> Value {
-        match self {
-            Self::Heartbeat(seq) => json!({"op":1,"d":seq}),
-            Self::Identify { token, profile } => {
-                let mut d = json!({
-                    "token":token.expose(),"capabilities":profile.capabilities(),
-                    "properties":profile.identify_properties(),
-                    "compress":false,"client_state":{"guild_versions":{}}
-                });
-                if let Some(presence) = profile.identify_presence() {
-                    d["presence"] = presence;
-                }
-                json!({"op":2,"d":d})
-            }
-        }
+        };
+        Ok((observation, incomplete_guilds))
     }
 }
 
@@ -289,7 +306,16 @@ pub(crate) async fn observe(
         let mut response = response;
         let connection = tokio::select! {
             _ = response.closed() => return,
-            result = tokio::time::timeout_at(deadline, tokio_tungstenite::connect_async(request)) => result,
+            result = tokio::time::timeout_at(
+                deadline,
+                tokio_tungstenite::connect_async_with_config(
+                    request,
+                    Some(crate::gateway_session::websocket_config(
+                        crate::gateway_session::MAX_MESSAGE_BYTES,
+                    )),
+                    false,
+                ),
+            ) => result,
         };
         match connection {
             Ok(Ok((socket, _))) => {
@@ -321,21 +347,8 @@ pub(crate) async fn observe(
 fn gateway_request(
     profile: &ClientProfile,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ObservationError> {
-    use tokio_tungstenite::tungstenite::{
-        client::IntoClientRequest,
-        http::{HeaderName, HeaderValue},
-    };
-    let mut request = profile
-        .gateway_url()
-        .into_client_request()
-        .map_err(|_| ObservationError::Transport)?;
-    for (name, value) in profile.gateway_handshake_headers() {
-        let value = HeaderValue::from_str(&value).map_err(|_| ObservationError::Transport)?;
-        request
-            .headers_mut()
-            .insert(HeaderName::from_static(name), value);
-    }
-    Ok(request)
+    crate::gateway_protocol::gateway_request(profile.gateway_url(), profile)
+        .ok_or(ObservationError::Transport)
 }
 
 /// Keep the HTTP status of a refused upgrade; other connect failures are transport.
@@ -431,41 +444,17 @@ async fn observe_socket<S>(
         }
         Err(SessionError::Abandoned) => {}
     }
-    let cleanup = tokio::time::timeout(cleanup_timeout, close_observation(&mut socket)).await;
+    let cleanup = tokio::time::timeout(
+        cleanup_timeout,
+        crate::gateway_protocol::close_socket(&mut socket, 1000),
+    )
+    .await;
     let outcome = match cleanup {
         Ok(Ok(())) => "completed",
-        Ok(Err(())) => "transport_failed",
+        Ok(Err(_)) => "transport_failed",
         Err(_) => "timed_out",
     };
     debug!(operation = "gateway_observation_cleanup", outcome);
-}
-
-async fn close_observation<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Result<(), ()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
-    let close = socket
-        .close(Some(CloseFrame {
-            code: CloseCode::Normal,
-            reason: "".into(),
-        }))
-        .await;
-    // Receiving a peer close queues its reply; flush it even if a new close is rejected.
-    socket.flush().await.map_err(|_| ())?;
-    close.map_err(|_| ())?;
-    while let Some(frame) = socket.next().await {
-        match frame {
-            Ok(Frame::Close(_)) => {
-                socket.flush().await.map_err(|_| ())?;
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed) => return Ok(()),
-            Err(_) => return Err(()),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -502,6 +491,8 @@ where
 #[cfg(test)]
 pub(crate) mod test_gateway {
     use super::*;
+    use futures::SinkExt;
+    use serde_json::json;
 
     /// The answer a session sends its caller.
     pub(crate) type Answer =
@@ -638,7 +629,11 @@ where
             frame = socket.next() => frame,
             _ = tokio::time::sleep_until(heartbeat_at), if heartbeat.is_some() => {
                 if heartbeat_pending { return Err(ObservationError::HeartbeatTimeout.into()); }
-                socket.send(Frame::Text(GatewayReadOperation::Heartbeat(seq).payload().to_string().into())).await.map_err(|_| ObservationError::Transport)?;
+                let beat = GatewayOperation::Heartbeat {
+                    seq,
+                    dialect: HeartbeatDialect::of(profile),
+                };
+                gateway_protocol::send(socket, &beat, profile).await.map_err(|_| ObservationError::Transport)?;
                 heartbeat_pending=true;
                 heartbeat = Some(tokio::time::Instant::now()+heartbeat_interval);
                 continue;
@@ -670,28 +665,22 @@ where
                 let (generation, token) = credential.identify_token().map_err(|rejection| {
                     ObservationError::CredentialRejected(Box::new(rejection))
                 })?;
-                socket
-                    .send(Frame::Text(
-                        GatewayReadOperation::Identify {
-                            token: &token,
-                            profile,
-                        }
-                        .payload()
-                        .to_string()
-                        .into(),
-                    ))
+                let identify = GatewayOperation::Identify {
+                    token: &token,
+                    profile,
+                    presence: IdentifyPresence::Profile,
+                };
+                gateway_protocol::send(socket, &identify, profile)
                     .await
                     .map_err(|_| ObservationError::Transport)?;
                 identified = Some(generation);
             }
             Some(1) => {
-                socket
-                    .send(Frame::Text(
-                        GatewayReadOperation::Heartbeat(seq)
-                            .payload()
-                            .to_string()
-                            .into(),
-                    ))
+                let beat = GatewayOperation::Heartbeat {
+                    seq,
+                    dialect: HeartbeatDialect::of(profile),
+                };
+                gateway_protocol::send(socket, &beat, profile)
                     .await
                     .map_err(|_| ObservationError::Transport)?;
                 heartbeat_pending = true;
@@ -707,7 +696,7 @@ where
                 warn!(
                     auth_token_present = ready.auth_token_present,
                     auth_token_rejected = ready.auth_token_present && ready.replacement.is_none(),
-                    required_action_present = ready.required_action,
+                    required_action_present = ?ready.required_action,
                     "gateway READY received"
                 );
                 credential.on_ready(generation, ready.replacement);
@@ -747,6 +736,7 @@ fn settle_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::SinkExt;
     use serde_json::json;
 
     #[test]
@@ -786,6 +776,44 @@ mod tests {
         assert!(!s.inventory_complete);
     }
 
+    #[test]
+    fn bad_or_duplicated_read_state_entries_are_dropped_and_make_it_partial() {
+        let ready = |entries: Value| {
+            AccountObservation::from_ready(
+                &json!({"user":{"id":"7"},"read_state":{"partial":false,"entries":entries},
+                    "guilds":[],"private_channels":[]}),
+                "now",
+            )
+        };
+        let clean = ready(json!([{"id":"200","mention_count":1}])).unwrap();
+        assert!(!clean.partial);
+        let tolerated = ready(json!([
+            {"id":"200","mention_count":1},
+            {"id":"300","mention_count":2},
+            {"id":"300","mention_count":0},
+            {"id":"not-a-snowflake","mention_count":5},
+            {"mention_count":5}
+        ]))
+        .unwrap();
+        assert!(tolerated.partial);
+        let ids: Vec<&str> = tolerated
+            .read_states
+            .iter()
+            .map(|state| state.channel_id.as_str())
+            .collect();
+        assert_eq!(ids, ["200"], "neither copy of a duplicated id is trusted");
+        for structural in [
+            json!({"user":{"id":"7"},"read_state":{"entries":{}}}),
+            json!({"user":{"id":"7"}}),
+            json!({"user":{},"read_state":{"entries":[]}}),
+        ] {
+            assert!(
+                AccountObservation::from_ready(&structural, "now").is_err(),
+                "{structural}"
+            );
+        }
+    }
+
     fn browser_profile() -> ClientProfile {
         ClientProfile::Browser(
             crate::client_profile::BrowserFingerprint::new(
@@ -799,61 +827,32 @@ mod tests {
         )
     }
 
-    /// Exhaustive on purpose: a new outbound operation must be added here.
-    fn opcode(operation: &GatewayReadOperation<'_>) -> u64 {
-        match operation {
-            GatewayReadOperation::Identify { .. } => 2,
-            GatewayReadOperation::Heartbeat(_) => 1,
-        }
-    }
-
     #[test]
-    fn outbound_operations_cannot_express_ack_or_presence_updates() {
+    fn one_shot_identify_keeps_the_profile_presence() {
         let token = crate::Token::new("secret-value").unwrap();
         let away = json!({"status":"unknown","since":0,"activities":[],"afk":true});
-        for (profile, identify_presence) in [
+        for (profile, expected) in [
             (ClientProfile::Reader, None),
             (browser_profile(), Some(&away)),
         ] {
-            for operation in [
-                GatewayReadOperation::Heartbeat(None),
-                GatewayReadOperation::Identify {
-                    token: &token,
-                    profile: &profile,
-                },
-            ] {
-                let payload = operation.payload();
-                assert_eq!(payload["op"], opcode(&operation));
-                assert!(payload["d"].get("intents").is_none());
-                let expected_presence = match operation {
-                    GatewayReadOperation::Identify { .. } => identify_presence,
-                    GatewayReadOperation::Heartbeat(_) => None,
-                };
-                assert_eq!(payload["d"].get("presence"), expected_presence);
+            let payload = GatewayOperation::Identify {
+                token: &token,
+                profile: &profile,
+                presence: IdentifyPresence::Profile,
             }
+            .payload();
+            assert_eq!(payload["d"].get("presence"), expected);
         }
-    }
-
-    #[test]
-    fn reader_identify_is_pinned_byte_for_byte() {
-        let token = crate::Token::new("secret-value").unwrap();
-        let identify = GatewayReadOperation::Identify {
-            token: &token,
-            profile: &ClientProfile::Reader,
-        };
-        assert_eq!(
-            identify.payload().to_string(),
-            r#"{"d":{"capabilities":1734653,"client_state":{"guild_versions":{}},"compress":false,"properties":{"browser":"Discord Reader","device":"Discord Reader","os":"linux"},"token":"secret-value"},"op":2}"#
-        );
     }
 
     #[test]
     fn browser_identify_declares_away_presence_and_profile_properties() {
         let token = crate::Token::new("secret-value").unwrap();
         let profile = browser_profile();
-        let payload = GatewayReadOperation::Identify {
+        let payload = GatewayOperation::Identify {
             token: &token,
             profile: &profile,
+            presence: IdentifyPresence::Profile,
         }
         .payload();
         assert_eq!(
@@ -985,6 +984,49 @@ mod tests {
             profile.identify_presence().unwrap()
         );
         assert_eq!(identify["d"]["properties"], profile.identify_properties());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_browser_one_shot_sends_only_identify_and_qos_heartbeats() {
+        let (client, mut server) = test_gateway::connection().await;
+        let credential = Arc::new(crate::credential::Credential::new(
+            Token::new("test-token").unwrap(),
+            crate::TokenKind::User,
+        ));
+        let (answer, session) = test_gateway::spawn_session_as(
+            client,
+            credential,
+            browser_profile(),
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+        );
+        let mut ops = vec![test_gateway::hello_answer(&mut server, 1_000)
+            .await
+            .unwrap()];
+        let next_op = async |server: &mut test_gateway::Socket| loop {
+            match server.next().await.unwrap().unwrap() {
+                Frame::Text(text) => return serde_json::from_str::<Value>(&text).unwrap(),
+                _ => continue,
+            }
+        };
+        ops.push(next_op(&mut server).await);
+        server
+            .send(Frame::Text(json!({"op":11}).to_string().into()))
+            .await
+            .unwrap();
+        server
+            .send(Frame::Text(json!({"op":1,"d":null}).to_string().into()))
+            .await
+            .unwrap();
+        ops.push(next_op(&mut server).await);
+        test_gateway::ready(&mut server, None).await;
+        answer.await.unwrap().unwrap();
+        session.await.unwrap();
+        let opcodes: Vec<u64> = ops.iter().map(|op| op["op"].as_u64().unwrap()).collect();
+        assert_eq!(opcodes, [2, 40, 40]);
+        for beat in &ops[1..] {
+            assert_eq!(beat["d"]["qos"]["ver"], 32, "{beat}");
+        }
     }
 
     #[test]
@@ -1442,12 +1484,18 @@ mod tests {
         let facts = |ready: Value| ReadyCredential::from_ready(&ready);
         let plain = facts(json!({"auth_token":null,"required_action":null}));
         assert!(plain.replacement.is_none() && !plain.auth_token_present);
-        assert!(!plain.required_action);
+        assert_eq!(plain.required_action, Some(false));
         let absent = facts(json!({}));
-        assert!(!absent.auth_token_present && !absent.required_action);
+        assert!(!absent.auth_token_present);
+        assert_eq!(absent.required_action, Some(false));
         let unusable = facts(json!({"auth_token":"  ","required_action":"X"}));
         assert!(unusable.auth_token_present && unusable.replacement.is_none());
-        assert!(unusable.required_action);
+        assert_eq!(unusable.required_action, Some(true));
+        assert_eq!(
+            facts(json!("not an object")).required_action,
+            None,
+            "no object, nothing known"
+        );
         let numeric = facts(json!({"auth_token":42}));
         assert!(numeric.auth_token_present && numeric.replacement.is_none());
     }

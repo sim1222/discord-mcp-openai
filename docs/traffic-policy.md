@@ -33,7 +33,7 @@ becomes fresh. Keep the interval well above the cycle time.
   `inventory_refresh_interval_secs`.
 - `get_capabilities` reports both as
   `traffic_policy: {thread_discovery, inventory_refresh_interval_seconds}`
-  (tool contract revision 11).
+  (since tool contract revision 11).
 - `main.rs` builds the `TrafficPolicy` and hands it to
   `DaemonApi::with_traffic_policy`. The API builds each account-sync job's
   options under it (`rpc::account_sync_options(params, policy)`), so a job
@@ -77,8 +77,10 @@ becomes fresh. Keep the interval well above the cycle time.
 - Thread targets already in the ledger stay targets. The message round can
   still read them.
 - New thread targets still arrive without the crawl:
-  - **Gateway READY** (when `DISCORD_GATEWAY_OBSERVATION=enabled`) lists the
-    active threads it sees.
+  - **Gateway READY** (when `DISCORD_GATEWAY_OBSERVATION` is `on_demand` or
+    `persistent`) lists the active threads it sees. The persistent session
+    also enrolls threads it learns of from `THREAD_CREATE` and
+    `THREAD_LIST_SYNC`.
   - **Starter messages.** A saved history page whose message started a
     thread carries the thread object. Saving the page caches the thread and
     enrolls it beside its parent (`started_threads.rs`, since `3b395f9`).
@@ -248,9 +250,13 @@ Discord is younger than the interval.
   `cache_reason: "within_inventory_refresh_interval"` and
   `refresh_interval_seconds`.
 - **Activity:** a DM's `last_message_id` is raised to a newer one in the
-  `channels` table, never lowered. With the Gateway enabled, READY keeps that
-  table current. With `DISCORD_GATEWAY_OBSERVATION=disabled`, only the
+  `channels` table, never lowered. With the Gateway on, READY keeps that
+  table current; the persistent session keeps it current with every message
+  event. With `DISCORD_GATEWAY_OBSERVATION=disabled`, only the
   inventory refresh, live DM reads and message rounds update it.
+- **Persistent session:** while the session is live, `list_dms` answers from
+  it and sends nothing; a new DM appears with its first event. See
+  [persistent-gateway.md](persistent-gateway.md) §6.3.
 - **New DM channels:** a Gateway READY observation made after the list was
   retained that holds a DM or group DM the list lacks sends `list_dms` to
   Discord. An observation made before the list proves nothing (the DM may
@@ -421,7 +427,7 @@ has about 146 guilds, 136 of them included.
 | Message round | 0 (`budget_timeout`) to 50 | ≤ 10 |
 | `list_dms` ×2 | 2 | 0 while the DM list is fresh; 1 per interval |
 | `GET /users/@me` | 0–1, plus 1 per `get_me` call | 1 per process |
-| Gateway sessions (`get_read_state` ×2) | 2 | 2; 0 with `DISCORD_GATEWAY_OBSERVATION=disabled` |
+| Gateway sessions (`get_read_state` ×2) | 2 | 2; 0 with `DISCORD_GATEWAY_OBSERVATION=disabled` or `persistent` |
 | **REST per run** | **about 300 to about 1,050** | **≤ 10 typical; ≤ about 43 in the few rounds that refresh inventory** |
 
 At a 30-minute cadence the daily total comes to these figures:
@@ -430,6 +436,12 @@ At a 30-minute cadence the daily total comes to these figures:
 - **Before:** about 14,400–48,000 REST requests.
 - **Gateway:** unchanged. The Gateway switch is separate
   (`DISCORD_GATEWAY_OBSERVATION`).
+- **With `DISCORD_GATEWAY_OBSERVATION=persistent`** and the session live all
+  day, inventory, `list_dms`, the own `get_member` and `/users/@me` cost
+  nothing, so the total is about **480 REST requests**, all of them message
+  rounds. The Gateway side is one IDENTIFY per process (at most 6 a day) and a
+  heartbeat every ~41 s. See [persistent-gateway.md](persistent-gateway.md)
+  §6.8.
 
 [^estimate]: The estimate covers only the scheduled pattern on its default
     budgets. It leaves out:

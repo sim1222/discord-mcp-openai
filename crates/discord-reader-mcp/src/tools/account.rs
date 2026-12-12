@@ -97,6 +97,11 @@ impl DiscordReaderTools {
     /// stale, the current discord_mention_count is null (unknown, never zero; observed_mention_sum
     /// then covers zero rows), and last_observed holds the last value seen at fetched_at.
     /// Retrying with refresh=true does not help; check get_capabilities.gateway_observation.
+    /// In persistent mode the background session answers (source discord_gateway_session) and
+    /// refresh opens nothing. A row the session saw change since Discord stated it (a DM message
+    /// or a mention) has a null count with reason mention_count_changed_since_observation and
+    /// mentions_observed_since_observation {count, basis, is_lower_bound}; when the session is
+    /// not live, refresh_skipped: {"reason":"gateway_session_not_live","session_state":...}.
     #[tool(name = "get_read_state")]
     pub async fn get_read_state(
         &self,

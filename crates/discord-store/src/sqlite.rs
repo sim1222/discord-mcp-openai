@@ -9,6 +9,8 @@ mod access;
 pub mod account;
 #[path = "cached_reads.rs"]
 pub mod cached_reads;
+#[path = "gateway_records.rs"]
+pub mod gateway_records;
 #[path = "inbox_candidates.rs"]
 pub mod inbox_candidates;
 #[path = "member.rs"]
@@ -19,6 +21,8 @@ pub mod observations;
 pub mod outbox;
 #[path = "recent.rs"]
 pub mod recent;
+#[path = "session_channels.rs"]
+mod session_channels;
 #[path = "snapshots.rs"]
 pub mod snapshots;
 #[path = "started_threads.rs"]
@@ -491,6 +495,36 @@ CREATE TABLE IF NOT EXISTS account_discovery_checkpoints (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(account_user_id,scope_key)
 );
+CREATE TABLE IF NOT EXISTS gateway_identifies (
+    identified_at TEXT NOT NULL,
+    stable INTEGER NOT NULL DEFAULT 0,
+    ready INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS gateway_holds (
+    hold TEXT PRIMARY KEY,
+    token_fingerprint TEXT,
+    recorded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_read_states (
+    account_user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    row_json TEXT NOT NULL,
+    PRIMARY KEY(account_user_id,channel_id)
+);
+CREATE INDEX IF NOT EXISTS gateway_identifies_at ON gateway_identifies(identified_at);
+CREATE TABLE IF NOT EXISTS gateway_sessions (
+    account_user_id TEXT PRIMARY KEY,
+    record_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_channel_activity (
+    account_user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    last_message_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(account_user_id,channel_id)
+);
 CREATE TABLE IF NOT EXISTS account_exclusions (
     account_user_id TEXT NOT NULL,
     id_kind TEXT NOT NULL,
@@ -619,6 +653,12 @@ impl Store {
     #[cfg(feature = "test-support")]
     pub fn lease_reader_for_test(&self) -> Result<impl Sized + '_, StoreError> {
         self.reader()
+    }
+
+    /// Test support: run `sql` on the writer connection, e.g. to make writes fail.
+    #[cfg(feature = "test-support")]
+    pub fn execute_batch_for_test(&self, sql: &str) -> Result<(), StoreError> {
+        Ok(self.writer()?.execute_batch(sql)?)
     }
 
     /// A read connection only if one is idle right now, else `CACHE_BUSY`.
@@ -1228,6 +1268,8 @@ impl Store {
             FROM account_observations a, json_each(
                 CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{{}}' END,'$.read_states') entry
             WHERE a.account_user_id=?3 AND ?1 IS NULL AND ?2 IS NULL
+            UNION SELECT channel_id FROM gateway_read_states
+            WHERE account_user_id=?3 AND ?1 IS NULL AND ?2 IS NULL
         ), targets AS (
             SELECT channel_id FROM ledger
             UNION SELECT channel_id FROM gateway WHERE typeof(channel_id)='text' AND length(channel_id)>0
@@ -2422,7 +2464,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            7
+            8
         );
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
@@ -2454,7 +2496,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, backup_path TEXT); INSERT INTO schema_migrations VALUES(2,'2026-01-01',NULL); PRAGMA user_version=2; INSERT INTO coverage VALUES('200','1','9');").unwrap();
         drop(conn);
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(store.coverage("200").unwrap()[0].to_id, "9");
         let conn = store.conn.lock().unwrap();
         for table in [
@@ -2465,6 +2507,52 @@ mod tests {
         ] {
             assert!(conn.prepare(&format!("SELECT * FROM {table}")).is_ok());
         }
+    }
+
+    #[test]
+    fn v7_upgrade_adds_gateway_tables_keeps_discovery_blocks_and_backs_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v7.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "DROP TABLE gateway_identifies; DROP TABLE gateway_sessions; DROP TABLE gateway_channel_activity;
+             DROP TABLE gateway_holds; DROP TABLE gateway_read_states;
+             CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, backup_path TEXT);
+             INSERT INTO schema_migrations VALUES(7,'2026-01-01',NULL); PRAGMA user_version=7;
+             INSERT INTO account_discovery_checkpoints VALUES('me','a','{\"blocked\":[\"guild_inventory\"]}','2026-01-01');",
+        )
+        .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), 8);
+        }
+        let store = Store::open(&path).unwrap();
+        let now = chrono::Utc::now();
+        store
+            .admit_gateway_identify("fp", now, now, |_| None::<()>)
+            .unwrap();
+        store
+            .record_gateway_hold(gateway_records::GatewayHold::RequiredAction, None, now)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state_json FROM account_discovery_checkpoints WHERE scope_key='a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(state.contains("guild_inventory"), "v7 blocks stay");
+        let backup: Option<String> = conn
+            .query_row(
+                "SELECT backup_path FROM schema_migrations WHERE version=8",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(backup.is_some(), "the upgrade backs up first");
     }
 
     #[test]

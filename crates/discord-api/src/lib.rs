@@ -18,12 +18,16 @@
 //!   drives the REST `User-Agent` and headers, the Gateway handshake and
 //!   IDENTIFY. The crate never reads the environment to choose it.
 
+pub mod account_events;
 pub mod account_observation;
+pub mod account_state;
 pub mod client;
 pub mod client_profile;
 pub mod credential;
 pub mod endpoints;
 pub mod error;
+pub(crate) mod gateway_protocol;
+pub mod gateway_session;
 pub mod rate_limit;
 pub mod types;
 

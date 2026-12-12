@@ -14,11 +14,16 @@
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::Context;
+use discord_api::gateway_session::SessionConfig;
 use discord_api::{
     BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, Token,
     TokenKind,
 };
-use discord_reader_daemon::{rpc, DaemonApi, GatewayObservation, ThreadDiscovery, TrafficPolicy};
+use discord_reader_daemon::{
+    recorded_live_at, required_action_on_record, rpc, token_fingerprint, DaemonApi, GatewayMode,
+    GatewayObservation, LiveAccount, StoreSessionLedger, ThreadDiscovery, TrafficPolicy,
+    WriterHandle,
+};
 use discord_store::Store;
 use tracing::{info, warn, Level};
 use tracing_subscriber::{
@@ -89,7 +94,9 @@ fn usage() -> String {
            {CLIENT_TIMEZONE_ENV}       browser: IANA time zone (default: {DEFAULT_CLIENT_TIMEZONE})\n\
          \n\
          Gateway:\n\
-           {GATEWAY_OBSERVATION_ENV}   enabled (default) or disabled (never open a Gateway session)\n\
+           {GATEWAY_OBSERVATION_ENV}   on_demand (default; also `enabled`): get_read_state(refresh=true)\n\
+                                       opens one short session; disabled: never open a session;\n\
+                                       persistent: one long-lived session per process (user token only)\n\
          \n\
          Traffic:\n\
            {THREAD_DISCOVERY_ENV}      off (default) or on (account sync crawls thread parents)\n\
@@ -314,17 +321,25 @@ fn client_profile(
     }
 }
 
-/// Whether the daemon may open a Discord Gateway session. Unset or empty
-/// means enabled; any value other than `enabled` or `disabled` fails startup.
-fn gateway_observation(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<GatewayObservation> {
+/// How the daemon may use the Discord Gateway. Unset or empty means
+/// `on_demand`, and `enabled` is its alias; `persistent` needs a user token.
+/// Any other value fails startup naming the variable.
+fn gateway_observation(
+    env: impl Fn(&str) -> Option<String>,
+    token_kind: TokenKind,
+) -> anyhow::Result<GatewayMode> {
     let setting = env(GATEWAY_OBSERVATION_ENV)
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
     match setting.as_deref() {
-        None | Some("enabled") => Ok(GatewayObservation::Enabled),
-        Some("disabled") => Ok(GatewayObservation::Disabled),
+        None | Some("on_demand") | Some("enabled") => Ok(GatewayMode::OnDemand),
+        Some("disabled") => Ok(GatewayMode::Disabled),
+        Some("persistent") if token_kind == TokenKind::User => Ok(GatewayMode::Persistent),
+        Some("persistent") => anyhow::bail!(
+            "{GATEWAY_OBSERVATION_ENV}=persistent requires DISCORD_TOKEN_KIND=user"
+        ),
         Some(other) => anyhow::bail!(
-            "{GATEWAY_OBSERVATION_ENV} must be `enabled` or `disabled`, got {other:?}"
+            "{GATEWAY_OBSERVATION_ENV} must be `on_demand`, `disabled` or `persistent`, got {other:?}"
         ),
     }
 }
@@ -383,7 +398,7 @@ struct RuntimeConfig {
     client_profile: ClientProfile,
     credential_source: &'static str,
     max_concurrent_requests: usize,
-    gateway_observation: GatewayObservation,
+    gateway_observation: GatewayMode,
     traffic: TrafficPolicy,
     server: rpc::ServerConfig,
 }
@@ -482,6 +497,8 @@ async fn main() -> ExitCode {
 async fn run(options: Options) -> anyhow::Result<()> {
     let (raw_token, credential_source) = load_credential()?;
     let token = Token::new(raw_token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // A rejection on record holds this token; another token clears the hold.
+    let fingerprint = token_fingerprint(&token);
     let token_kind = match std::env::var("DISCORD_TOKEN_KIND")
         .unwrap_or_else(|_| "user".to_string())
         .to_ascii_lowercase()
@@ -500,7 +517,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(4usize)
             .max(1),
-        gateway_observation: gateway_observation(|name| std::env::var(name).ok())?,
+        gateway_observation: gateway_observation(|name| std::env::var(name).ok(), token_kind)?,
         traffic: traffic_policy(|name| std::env::var(name).ok())?,
         server: rpc::ServerConfig {
             rpc_deadline: rpc_deadline(std::env::var(RPC_DEADLINE_ENV).ok().as_deref()),
@@ -531,10 +548,37 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind {}", options.socket.display()))?;
     store.interrupt_account_jobs(&discord_store::sqlite::now_iso())?;
     store.interrupt_account_inventories(&discord_store::sqlite::now_iso())?;
-    let api = Arc::new(
-        DaemonApi::new(client, Arc::new(store), config.gateway_observation)
-            .with_traffic_policy(config.traffic),
-    );
+    let store = Arc::new(store);
+    let gateway = GatewayObservation::new(config.gateway_observation);
+    let ledger = Arc::new(StoreSessionLedger::new(Arc::clone(&store), fingerprint));
+    let action_on_record = required_action_on_record(&store);
+    if action_on_record {
+        warn!("Discord required an action of the account when a session last said; background rounds stay paused");
+    }
+    let session = gateway
+        .start_session(client.as_ref(), ledger, SessionConfig::default())
+        .transpose()
+        .context("failed to start the persistent gateway session")?;
+    let mut api = DaemonApi::new(Arc::clone(&client), Arc::clone(&store), gateway)
+        .with_traffic_policy(config.traffic)
+        .with_required_action_on_record(action_on_record);
+    let mut writer = None;
+    if let Some(session) = &session {
+        let recorded = store
+            .latest_gateway_session_record()
+            .ok()
+            .flatten()
+            .and_then(|(user, record)| Some((user, recorded_live_at(&record)?)));
+        let live = Arc::new(LiveAccount::new(
+            Arc::new(session.monitor()),
+            config.traffic.inventory_refresh_interval,
+            recorded,
+        ));
+        writer = Some(WriterHandle::start(&live, Arc::clone(&store)));
+        api = api.with_live_account(live);
+        info!("persistent gateway session started");
+    }
+    let api = Arc::new(api);
     info!(socket = %options.socket.display(), "read-only rpc listening");
 
     let mut server = tokio::spawn(rpc::serve(listener, api, config.server));
@@ -555,6 +599,13 @@ async fn run(options: Options) -> anyhow::Result<()> {
             Err(error)
         }
     };
+    // The session closes first, so the writer's final drain sees its last state.
+    if let Some(session) = session {
+        session.shutdown().await;
+    }
+    if let Some(writer) = writer {
+        writer.shutdown().await;
+    }
     let _ = tokio::fs::remove_file(&options.socket).await;
     outcome
 }
@@ -766,7 +817,7 @@ mod tests {
                     client_profile: ClientProfile::Reader,
                     credential_source,
                     max_concurrent_requests: 4,
-                    gateway_observation: GatewayObservation::Enabled,
+                    gateway_observation: GatewayMode::OnDemand,
                     traffic: TrafficPolicy::default(),
                     server: rpc::ServerConfig::default(),
                 },
@@ -953,7 +1004,7 @@ mod tests {
                     client_profile: profile,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
-                    gateway_observation: GatewayObservation::Enabled,
+                    gateway_observation: GatewayMode::OnDemand,
                     traffic: TrafficPolicy::default(),
                     server: rpc::ServerConfig::default(),
                 },
@@ -975,30 +1026,37 @@ mod tests {
     }
 
     #[test]
-    fn gateway_observation_defaults_to_enabled() {
+    fn gateway_observation_defaults_to_on_demand() {
         for pairs in [
             &[][..],
             &[("DISCORD_GATEWAY_OBSERVATION", "")],
             &[("DISCORD_GATEWAY_OBSERVATION", "  ")],
         ] {
             assert_eq!(
-                gateway_observation(env(pairs)).unwrap(),
-                GatewayObservation::Enabled,
+                gateway_observation(env(pairs), TokenKind::User).unwrap(),
+                GatewayMode::OnDemand,
                 "{pairs:?}"
             );
         }
     }
 
     #[test]
-    fn gateway_observation_accepts_both_values_ignoring_case_and_spaces() {
+    fn gateway_observation_accepts_every_mode_ignoring_case_and_spaces() {
         for (value, expected) in [
-            ("enabled", GatewayObservation::Enabled),
-            (" ENABLED ", GatewayObservation::Enabled),
-            ("disabled", GatewayObservation::Disabled),
-            ("Disabled", GatewayObservation::Disabled),
+            ("on_demand", GatewayMode::OnDemand),
+            ("enabled", GatewayMode::OnDemand),
+            (" ENABLED ", GatewayMode::OnDemand),
+            ("disabled", GatewayMode::Disabled),
+            ("Disabled", GatewayMode::Disabled),
+            ("persistent", GatewayMode::Persistent),
+            (" Persistent ", GatewayMode::Persistent),
         ] {
             assert_eq!(
-                gateway_observation(env(&[("DISCORD_GATEWAY_OBSERVATION", value)])).unwrap(),
+                gateway_observation(
+                    env(&[("DISCORD_GATEWAY_OBSERVATION", value)]),
+                    TokenKind::User
+                )
+                .unwrap(),
                 expected,
                 "{value:?}"
             );
@@ -1006,11 +1064,33 @@ mod tests {
     }
 
     #[test]
+    fn persistent_requires_a_user_token() {
+        let error = gateway_observation(
+            env(&[("DISCORD_GATEWAY_OBSERVATION", "persistent")]),
+            TokenKind::Bot,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("DISCORD_TOKEN_KIND"), "{error}");
+        assert!(error.contains("DISCORD_GATEWAY_OBSERVATION"), "{error}");
+        for value in ["on_demand", "disabled"] {
+            assert!(gateway_observation(
+                env(&[("DISCORD_GATEWAY_OBSERVATION", value)]),
+                TokenKind::Bot
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
     fn invalid_gateway_observation_fails_naming_the_variable() {
-        for value in ["off", "false", "0", "enable", "disabled-please"] {
-            let error = gateway_observation(env(&[("DISCORD_GATEWAY_OBSERVATION", value)]))
-                .unwrap_err()
-                .to_string();
+        for value in ["off", "false", "0", "enable", "disabled-please", "persist"] {
+            let error = gateway_observation(
+                env(&[("DISCORD_GATEWAY_OBSERVATION", value)]),
+                TokenKind::User,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("DISCORD_GATEWAY_OBSERVATION"), "{error}");
             assert!(error.contains(value), "{error}");
         }
@@ -1018,7 +1098,11 @@ mod tests {
 
     #[test]
     fn startup_logs_name_the_gateway_observation_setting() {
-        for setting in [GatewayObservation::Enabled, GatewayObservation::Disabled] {
+        for setting in [
+            GatewayMode::OnDemand,
+            GatewayMode::Disabled,
+            GatewayMode::Persistent,
+        ] {
             let logs = CapturedLogs::capture(|| {
                 log_startup(
                     &parse_args_from(std::iter::empty()).unwrap(),
@@ -1133,7 +1217,7 @@ mod tests {
                     client_profile: ClientProfile::Reader,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
-                    gateway_observation: GatewayObservation::Enabled,
+                    gateway_observation: GatewayMode::OnDemand,
                     traffic: TrafficPolicy {
                         thread_discovery: ThreadDiscovery::On,
                         inventory_refresh_interval: Duration::from_secs(3600),

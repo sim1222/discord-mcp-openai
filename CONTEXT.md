@@ -93,11 +93,40 @@ credential, which can rotate. Its Gateway `capabilities` bitfield is not a
 _Avoid_: fingerprint (only the browser profile has one), user-agent mode
 
 **Gateway observation switch**:
-The operator's setting that decides whether the daemon may open a Discord
-Gateway session at all. When it is off, a requested refresh is skipped, not
-failed: the answer comes from the retained observation and says it was not
-refreshed.
-_Avoid_: gateway mode, kill flag
+The operator's setting that decides whether and how the daemon may open
+Discord Gateway sessions: `on_demand` (one short session per requested
+refresh), `disabled` (none) or `persistent` (one **persistent session**).
+When no session may be opened, a requested refresh is skipped, not failed:
+the answer comes from the retained observation and says it was not refreshed.
+_Avoid_: kill flag
+
+**Persistent session**:
+The one long-lived Gateway session of a process in `persistent` mode. It
+behaves like a web client left open and away: it only listens, resumes after
+a drop, and folds what it hears into the cache. It never causes a REST
+request.
+_Avoid_: listener, bot connection, subscription (it subscribes to no guild)
+
+**Live**:
+The **persistent session** is ready, has heard from Discord within two
+heartbeat intervals plus a margin, and its cache writer works (it has not
+panicked, and its recent writes did not all fail). Only a live
+session answers for Discord; otherwise the daemon falls back as if there were
+no session and says so.
+_Avoid_: connected (a connected session may be stale), online (a presence)
+
+**Session-backed**:
+An answer, or a skipped refresh, that relies on a **persistent session** of
+the same account having been **live**: now, or within one **inventory refresh
+interval** (also in an earlier process, from its persisted record).
+_Avoid_: cached (a cached answer may come from REST)
+
+**Known gone**:
+A target the live **persistent session** proves no longer readable: its guild
+was left, or its channel or thread was deleted, or it is absent from a guild
+whose channels were all listed. Absence alone proves nothing anywhere else.
+Known-gone targets are skipped, never deleted.
+_Avoid_: stale target, dead channel
 
 **Traffic policy**:
 The operator's limits on the Discord traffic the daemon starts by itself:
@@ -117,8 +146,9 @@ _Avoid_: crawl (that is the thread-search crawl), scan
 
 **Unseen activity**:
 A target already read whose known last message is newer than both what is
-held and what a page reaching the newest message already looked for. In the
-priority lane it takes turns with active DMs.
+held and what a page reaching the newest message already looked for; or a
+never-read target where the **persistent session** saw a message newer than
+any such page. In the priority lane it takes turns with active DMs.
 _Avoid_: unread (that is the account's read state)
 
 **Inventory**:

@@ -208,6 +208,8 @@ pub(crate) struct ListRequest {
     pub refresh: Option<RefreshReport>,
     /// Absolute end of the request; the first page is returned before it.
     pub deadline: Instant,
+    /// Read states of a live session; `None` reads the retained observation.
+    pub session_read_states: Option<AccountObservation>,
 }
 
 /// Snapshot query identity; resuming requires the same account and query.
@@ -833,10 +835,14 @@ fn render_hits(
     store: &Store,
     request_limit: &AccessLimit,
     me: &str,
+    session_read_states: Option<&AccountObservation>,
     hits: &[Hit],
     until: Instant,
 ) -> Result<RenderedHits, ScanError> {
-    let observation = within_phase(request_limit, || Ok(store.load_account_observation(me)?))?;
+    let observation = match session_read_states {
+        Some(session) => Some(Some(session.clone())),
+        None => within_phase(request_limit, || Ok(store.load_account_observation(me)?))?,
+    };
     let mut enriching = observation.is_some();
     let observation = observation.flatten();
     let read_states: HashMap<&str, &ReadStateObservation> = observation
@@ -1072,6 +1078,7 @@ fn observe(
         &phase(store, schedule.enrichment),
         request_limit,
         &request.account_user_id,
+        request.session_read_states.as_ref(),
         &tally.hits,
         schedule.enrichment,
     )?;
@@ -1296,6 +1303,7 @@ mod tests {
             channel_guild_confirmed: false,
             refresh: None,
             deadline: Instant::now() + Duration::from_secs(60),
+            session_read_states: None,
         }
     }
 

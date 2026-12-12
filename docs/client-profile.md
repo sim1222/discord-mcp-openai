@@ -36,8 +36,10 @@ environment.
   `X-Super-Properties`.
 - `get_capabilities` reports `client_profile`, and under `client_afk` the
   presence that IDENTIFY declares as `identify_presence` (`null` for
-  `reader`). `client_afk.presence_updates_sent` stays `false` for both
-  profiles: it reports presence updates (op 3), and no profile sends one.
+  `reader`; with `DISCORD_GATEWAY_OBSERVATION=persistent`, the away presence
+  below for both profiles). `client_afk.presence_updates_sent` stays `false`
+  for both profiles: it reports presence updates (op 3), and no profile sends
+  one.
 
 Set the locale and the time zone to match the browser you log in with. The
 operator capture step in §6 of the evidence document shows how to read the
@@ -64,7 +66,9 @@ Chrome: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 | Extra handshake headers | none | `User-Agent` (the same string), `Origin: https://discord.com`, `Pragma: no-cache`, `Cache-Control: no-cache`, `Accept-Language` (as on REST), `Accept-Encoding: gzip, deflate, br, zstd` |
 | IDENTIFY `properties` | `{"os":"linux","browser":"Discord Reader","device":"Discord Reader"}` | the super properties plus `is_fast_connect: false` and `gateway_connect_reasons: "AppSkeleton"` |
 | IDENTIFY `capabilities` | `1734653` | `1734653` (see below) |
-| IDENTIFY `presence` | absent | `{"status":"unknown","since":0,"activities":[],"afk":true}` |
+| IDENTIFY `presence` (short observation) | absent | `{"status":"unknown","since":0,"activities":[],"afk":true}` |
+| IDENTIFY `presence` (persistent session) | `{"status":"idle","since":<IDENTIFY time, ms>,"activities":[],"afk":true}` | the same |
+| Heartbeat | op 1, `d` = last sequence | op 40, `{"seq":<last sequence>,"qos":{"active":false,"ver":32,"reasons":[]}}` |
 | IDENTIFY `compress`, `client_state` | `false`, `{"guild_versions":{}}` | the same |
 
 The `reader` profile is byte-for-byte what the daemon sent before profiles
@@ -157,9 +161,16 @@ daemon's choice, not a copy of the web client (see the residual mismatches).
   whether to dispatch mobile push notifications [S]; that this keeps them
   flowing while the daemon is connected is inferred [I] (evidence §5.2).
 
-The `reader` profile sends no presence. No profile ever sends a presence
-update (op 3) or any operation other than Identify and Heartbeat. Tests enforce
-this with an exhaustive match over the outbound operations.
+The `reader` profile sends no presence in a short observation. The persistent
+session ([persistent-gateway.md](persistent-gateway.md) §3.3) identifies with
+the away presence under both profiles: `idle` since the IDENTIFY, with
+`afk: true`, as a web client that went idle reports itself. That `idle`
+overrides a saved `dnd` or `invisible` status is inferred [I].
+
+No profile ever sends a presence update (op 3) or any operation other than
+Identify, Heartbeat and, in the persistent session, Resume (op 6). Tests
+enforce this with an exhaustive match over the outbound operations: `reader`
+may send ops 1, 2 and 6; `browser` ops 2, 6 and 40.
 
 ### Capabilities
 
@@ -250,19 +261,31 @@ rest are deliberate omissions or not yet implemented.
     tungstenite writes every header name in lower case and in its own order;
     Chrome's casing and order differ.
 - **Gateway behaviour.**
-  - The daemon heartbeats with op 1; the web client uses op 40 (QoS heartbeat).
+  - The `reader` profile heartbeats with op 1. The `browser` profile uses
+    op 40 (QoS heartbeat) like the web client; `active: false` and the empty
+    `reasons` are inferred for an unfocused tab, and `ver: 32` is the
+    captured value.
   - IDENTIFY carries no `qos_token` and no `installation_id`.
   - IDENTIFY keys are serialized in alphabetical order. They always were in
-    the reader profile. Only the REST header keeps the web client's key order.
+    the reader profile. Heartbeats (op 1, op 40) and RESUME (op 6) keep the
+    web client's key order: `op` first, then `d` with its keys in the web
+    client's insertion order (`seq`, then `qos` with `active`, `ver`,
+    `reasons`; `token`, `session_id`, `seq`). So does the REST header.
     Follow-up: build the browser IDENTIFY from a typed struct, as
     `X-Super-Properties` already is, to keep the web client's key order
     (`token`, `capabilities`, `properties`, `presence`, `compress`,
     `client_state`).
-  - Each `get_read_state` refresh makes one short IDENTIFY, READY and
-    close-1000 cycle; with `DISCORD_GATEWAY_OBSERVATION=disabled` it makes
-    none. The web client keeps one long session and resumes it.
+  - In `on_demand` mode each `get_read_state` refresh makes one short
+    IDENTIFY, READY and close-1000 cycle; with `disabled` it makes none. The
+    web client keeps one long session and resumes it, as the `persistent`
+    mode does. The persistent session still differs: it sends no op 37 guild
+    subscriptions, no op 4 voice state and no op 3 presence updates, so it
+    never looks at a channel (see [persistent-gateway.md](persistent-gateway.md)
+    §4 and §12).
 - **Presence.** The IDENTIFY presence is the daemon's choice, not the web
-  client's. The web client's IDENTIFY carries the user's status and
+  client's. The persistent session's `idle`/`afk: true` presence is the one
+  an idle web client sends in op 3; the daemon declares it once, in IDENTIFY,
+  and never updates it. The web client's IDENTIFY carries the user's status and
   `afk: false` (evidence §2.6); which status it sends on a fresh page's first
   connect could not be determined. A browser reaches `afk: true` only after
   its idle timeout (evidence §5.2), so a session that is away from its first

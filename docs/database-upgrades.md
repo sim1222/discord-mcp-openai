@@ -10,23 +10,26 @@ log its canonical path, `PRAGMA user_version`, and migration history (version,
 timestamp, backup path). The daemon does not bind its RPC socket until opening,
 migrating, and validating the database succeeds.
 
-Version 7 accepts a fresh database, the original unversioned schema, and the
+Version 8 accepts a fresh database, the original unversioned schema, and the
 previous unversioned v2 schema. Version 1 is also accepted when its shape is
 compatible. Higher versions and incompatible schemas fail startup. Each open
 checks required column types, nullability, defaults, primary keys, declared
-indexes, and the FTS definition against a fresh canonical schema. Version 7
+indexes, and the FTS definition against a fresh canonical schema. Version 8
 must also have its migration history entry; drift is not silently repaired.
 
 Before changing a populated database, SQLite `VACUUM INTO` creates a consistent
 snapshot, including committed WAL data. The snapshot is written to a unique
 file beside the actual database, with mode 0600 on Unix and a `.partial` suffix.
 Only a successfully checked and synced snapshot becomes a completed backup.
-Insufficient space, permissions, or backup failure stops startup. Backups are
-retained for manual recovery and are never overwritten.
+Insufficient space, permissions, or backup failure stops startup, and the
+`.partial` file is removed. A `.partial` left by a process that died while
+writing it (`<database>.backup-v3-*.sqlite3.partial`, older than 15 minutes)
+is removed at the next start. Completed backups are retained for manual
+recovery and are never overwritten.
 
 Migration runs in an IMMEDIATE transaction, rechecks the version under its
 write lock, adds the three nullable legacy columns, creates the other current tables
-and indexes, validates the complete schema, and records version 7 and its
+and indexes, validates the complete schema, and records version 8 and its
 backup path atomically. Missing FTS is rebuilt from retained message content;
 existing compatible FTS is preserved. Validation failure rolls back the schema
 and history. Reopening a migrated database does not migrate again or create a
@@ -542,3 +545,42 @@ The status a target had before it was blocked was not kept, so this sets the
 default `unfetched`; its cursors are unchanged. Targets blocked by a 404, a
 `not_found` or `bot_only` code, or a resource-scoped 403 stay blocked. The
 statement is not part of the automated test suite.
+
+## Version 8 persistent Gateway state
+
+Version 8 adds five tables for the persistent Gateway session
+([persistent-gateway.md](persistent-gateway.md)). It changes no existing table
+and no existing row.
+
+| Table | Holds | Written by |
+|---|---|---|
+| `gateway_identifies(identified_at, ready, stable)` | one row per IDENTIFY admitted (removed again if op 2 was certainly not sent); `ready` once its READY parsed; `stable` once the session lasted long enough to count as healthy | the session, before every IDENTIFY; the rolling 24-hour cap (6) and the two-without-READY rule are counted from it |
+| `gateway_holds(hold, token_fingerprint, recorded_at)` | `credential_rejected` (a 4004, with the token's 16-hex-digit SHA-256 prefix, never the token) and `required_action` (Discord requires an action of the account) | the session; read at every IDENTIFY admission and at startup. Clear by hand with `DELETE FROM gateway_holds WHERE hold='…'` while the daemon is stopped |
+| `gateway_read_states(account_user_id, channel_id, observed_at, row_json)` | the read-state rows that changed since the retained observation was saved, one per channel | the cache writer, at most once a minute; a newer observation deletes the rows it supersedes |
+| `gateway_sessions(account_user_id, record_json, updated_at)` | the last session record per account: `last_live_at`, state, `session_started_at`, `identifies_last_24h`, `required_action_present` | the cache writer, on state changes, every 10 minutes and at shutdown |
+| `gateway_channel_activity(account_user_id, channel_id, last_message_id, observed_at)` | the newest message id the session saw per channel, raise-only | the cache writer, from message events |
+
+- **Upgrading from version 7** runs the usual steps: the full `VACUUM INTO`
+  backup, then one transaction that creates the five tables and records
+  version 8. The version 7 discovery block repair does not run again;
+  thread-parent blocks and any other blocks stay as they are. A database older
+  than version 7 gets both changes in the same transaction.
+- **Backup cost.** The backup is a full copy of the database, written beside
+  it before the migration. For the production cache (about 30 GB) that means
+  about 30 GB of free space on the same file system and the time to write it,
+  during which the daemon does not answer. Check `df` before deploying.
+- **No rollback without the backup.** An older binary refuses a version 8
+  database (unsupported `user_version`). To roll back, restore the backup
+  taken by this upgrade; data cached since then is lost. Editing a version 8
+  database back to version 7 by hand (`PRAGMA user_version=7`) is not
+  supported. A version 7 binary would accept it, since it validates only its
+  own objects and the version 7 history row exists, but upgrading again
+  later fails: recording version 8 in `schema_migrations` a second time
+  violates its primary key. No such path is tested.
+- **The session lock.** In `persistent` mode the daemon holds an exclusive
+  transaction on a sidecar SQLite file, `<database>.gateway-session.lock`, so
+  that only one process per database runs a Gateway session. The file is
+  empty and may stay; the OS releases the lock when the process exits.
+- **The tables are written only in `persistent` mode** (`DISCORD_GATEWAY_OBSERVATION`).
+  In the other modes they stay empty, and the priority lane reads an empty
+  `gateway_channel_activity` as no session activity.

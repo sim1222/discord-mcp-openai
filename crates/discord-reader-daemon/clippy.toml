@@ -1,6 +1,8 @@
-# Only GatewayObservation::observe may open a Gateway session, so
-# DISCORD_GATEWAY_OBSERVATION=disabled holds for every caller. lib.rs and
-# main.rs deny this lint; the gate alone allows it.
+# Only GatewayObservation may open Gateway sessions, so
+# DISCORD_GATEWAY_OBSERVATION holds for every caller: `observe` opens the
+# short ones and `start_session` the persistent one. lib.rs and main.rs deny
+# this lint; the gate alone allows it.
 disallowed-methods = [
     { path = "discord_api::account_observation::AccountObserver::observe_account", reason = "go through GatewayObservation::observe (DISCORD_GATEWAY_OBSERVATION)" },
+    { path = "discord_api::gateway_session::GatewaySessionStarter::start_gateway_session", reason = "go through GatewayObservation::start_session (DISCORD_GATEWAY_OBSERVATION)" },
 ]

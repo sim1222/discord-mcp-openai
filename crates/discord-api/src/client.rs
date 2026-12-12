@@ -185,6 +185,8 @@ pub struct DiscordClient {
     rate: RateLimiter,
     metrics: ClientMetrics,
     profile: ClientProfile,
+    /// Set once the persistent Gateway session started: a client runs one.
+    gateway_session_started: std::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for DiscordClient {
@@ -238,6 +240,7 @@ impl DiscordClient {
             rate: RateLimiter::new(max_concurrent_requests),
             metrics: ClientMetrics::default(),
             profile,
+            gateway_session_started: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -690,6 +693,44 @@ impl AccountObserver for DiscordClient {
         }
         let credential: Arc<dyn GatewayCredential> = Arc::clone(&self.credential) as _;
         crate::account_observation::observe(credential, &self.profile).await
+    }
+}
+
+impl crate::gateway_session::GatewaySessionStarter for DiscordClient {
+    /// The session takes its token through the credential right before each
+    /// IDENTIFY or RESUME, so a rejected credential never goes on the wire.
+    fn start_gateway_session(
+        &self,
+        ledger: Arc<dyn crate::gateway_session::SessionLedger>,
+        config: crate::gateway_session::SessionConfig,
+    ) -> Result<crate::gateway_session::SessionHandle, crate::gateway_session::SessionStartError>
+    {
+        use crate::gateway_session::{self as session, SessionStartError};
+        if self.credential.kind() != TokenKind::User {
+            return Err(SessionStartError::Unsupported);
+        }
+        if self.credential.rejection().is_some() {
+            return Err(SessionStartError::CredentialRejected);
+        }
+        if self
+            .gateway_session_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(SessionStartError::AlreadyStarted);
+        }
+        Ok(session::spawn(
+            Arc::clone(&self.credential) as _,
+            self.profile.clone(),
+            ledger,
+            config,
+            session::Seams {
+                connector: session::TungsteniteConnector {
+                    profile: self.profile.clone(),
+                },
+                jitter: Box::new(session::RandomJitter),
+                clock: Arc::new(session::SystemClock),
+            },
+        ))
     }
 }
 
@@ -1644,6 +1685,76 @@ mod tests {
             let error = mock.client.observe_account().await.unwrap_err();
             assert!(matches!(error, ObservationError::CredentialRejected(_)));
             assert!(started.elapsed() < Duration::from_millis(100));
+        }
+
+        /// Holds every IDENTIFY, so a started session never connects.
+        struct HoldingLedger;
+
+        impl crate::gateway_session::SessionLedger for HoldingLedger {
+            fn admit_identify(
+                &self,
+                _since: chrono::DateTime<chrono::Utc>,
+                _at: chrono::DateTime<chrono::Utc>,
+                _policy: &mut dyn FnMut(
+                    &[crate::gateway_session::LoggedIdentify],
+                )
+                    -> Option<crate::gateway_session::Deferral>,
+            ) -> Result<crate::gateway_session::Admission, crate::gateway_session::LedgerError>
+            {
+                Ok(crate::gateway_session::Admission::Held("test_hold"))
+            }
+            fn release_identify(
+                &self,
+                _at: chrono::DateTime<chrono::Utc>,
+            ) -> Result<(), crate::gateway_session::LedgerError> {
+                Ok(())
+            }
+            fn mark_ready(
+                &self,
+                _at: chrono::DateTime<chrono::Utc>,
+            ) -> Result<(), crate::gateway_session::LedgerError> {
+                Ok(())
+            }
+            fn mark_stable(
+                &self,
+                _at: chrono::DateTime<chrono::Utc>,
+            ) -> Result<(), crate::gateway_session::LedgerError> {
+                Ok(())
+            }
+            fn record_rejection(
+                &self,
+                _at: chrono::DateTime<chrono::Utc>,
+            ) -> Result<(), crate::gateway_session::LedgerError> {
+                Ok(())
+            }
+            fn record_required_action(
+                &self,
+                _present: bool,
+                _at: chrono::DateTime<chrono::Utc>,
+            ) -> Result<(), crate::gateway_session::LedgerError> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_client_starts_one_persistent_session_only() {
+            use crate::gateway_session::{
+                GatewaySessionStarter, SessionConfig, SessionStartError, SessionState,
+            };
+            let mock = MockDiscord::start(|_| unauthorized()).await;
+            let first = mock
+                .client
+                .start_gateway_session(Arc::new(HoldingLedger), SessionConfig::default())
+                .unwrap();
+            let second = mock
+                .client
+                .start_gateway_session(Arc::new(HoldingLedger), SessionConfig::default());
+            assert!(matches!(second, Err(SessionStartError::AlreadyStarted)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let status = first.monitor().status();
+            assert_eq!(status.state, SessionState::Held);
+            assert_eq!(status.state_reason.as_deref(), Some("test_hold"));
+            first.shutdown().await;
         }
     }
 }

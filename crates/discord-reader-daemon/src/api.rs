@@ -24,7 +24,8 @@ use crate::cache_write::{CacheWrite, CacheWriteTally};
 use crate::cached_reads::{
     self, live_read, Fallback, LiveRead, PageWindow, ReplyTargets, LIVE_READ_DEADLINE,
 };
-use crate::gateway_observation::GatewayObservation;
+use crate::gateway_observation::{GatewayMode, GatewayObservation};
+use crate::live_account::LiveAccount;
 use crate::live_page::LivePage;
 use crate::message_lookup::{parse_message, DiscordMessageLookup, LookupError, MessageLookup};
 use crate::rpc::{
@@ -60,6 +61,11 @@ pub struct DaemonApi {
     observation_lock: tokio::sync::Mutex<()>,
     /// The operator's switch; every account observation goes through it.
     gateway_observation: GatewayObservation,
+    /// The persistent session, in `persistent` mode.
+    live_account: Option<Arc<LiveAccount>>,
+    /// Discord required an action of the account when a session last said,
+    /// in this process or an earlier one.
+    required_action_on_record: bool,
 }
 
 impl std::fmt::Debug for DaemonApi {
@@ -352,7 +358,86 @@ impl DaemonApi {
             account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             observation_lock: tokio::sync::Mutex::new(()),
             gateway_observation,
+            live_account: None,
+            required_action_on_record: false,
         }
+    }
+
+    /// Answer from the persistent session's account state where it can.
+    pub fn with_live_account(mut self, live_account: Arc<LiveAccount>) -> Self {
+        self.live_account = Some(live_account);
+        self
+    }
+
+    /// Whether a required action was on record at startup; see
+    /// [`StoreSessionLedger`](crate::StoreSessionLedger).
+    pub fn with_required_action_on_record(mut self, on_record: bool) -> Self {
+        self.required_action_on_record = on_record;
+        self
+    }
+
+    /// Background rounds pause while Discord requires an action of the
+    /// account: as the live session knows it, else as on record.
+    fn required_action_pauses(&self) -> bool {
+        self.live_account
+            .as_ref()
+            .and_then(|live| live.required_action_present())
+            .unwrap_or(self.required_action_on_record)
+    }
+
+    /// The `gateway_session` status object of `ping` and `get_capabilities`.
+    fn gateway_session_report(&self) -> Value {
+        let mut report = match &self.live_account {
+            Some(live) => live.status_report(Utc::now()),
+            None => json!({"mode": self.gateway_observation.name(), "state": null}),
+        };
+        report["required_action_on_record"] = json!(self.required_action_on_record);
+        report["background_paused_by_required_action"] = json!(self.required_action_pauses());
+        report
+    }
+
+    fn persistent(&self) -> bool {
+        self.gateway_observation.mode() == GatewayMode::Persistent
+    }
+
+    /// The coverage reason about active threads: unobserved without a live
+    /// session, narrower while a persistent session is live.
+    fn active_thread_reason(&self) -> Option<&'static str> {
+        match self.gateway_observation.mode() {
+            GatewayMode::OnDemand => None,
+            GatewayMode::Disabled => Some("active_threads_unobserved"),
+            GatewayMode::Persistent => Some(
+                if self
+                    .live_account
+                    .as_ref()
+                    .is_some_and(|live| live.live(Utc::now()))
+                {
+                    "active_threads_without_guild_subscription"
+                } else {
+                    "active_threads_unobserved"
+                },
+            ),
+        }
+    }
+
+    /// `list_dms` from the live session; unknown participant names are null.
+    fn session_dms(&self) -> Option<Value> {
+        let (channels, as_of) = self.live_account.as_ref()?.dms(Utc::now())?;
+        let dms: Vec<Value> = channels
+            .iter()
+            .map(|channel| {
+                let mut view = json!(DmView::from(channel));
+                view["participants"] = channel
+                    .recipients
+                    .iter()
+                    .map(|user| json!({"id": user.id, "name": user.global_name.clone().or_else(|| user.username.clone())}))
+                    .collect();
+                view
+            })
+            .collect();
+        Some(
+            json!({"dms": dms, "source": "gateway_session", "as_of": as_of, "participants_known": true, "session_backed": true}),
+        )
     }
 
     /// Apply `policy` to the traffic this API starts by itself.
@@ -488,20 +573,38 @@ impl DaemonApi {
     /// from one `GET /users/@me`, so a process sends it once; a failed
     /// lookup memoizes nothing.
     async fn identity(&self) -> Result<(String, Value), RpcError> {
+        // A live session's user is current: USER_UPDATE reaches it.
+        if let Some(user) = self.live_account.as_ref().and_then(|live| live.user()) {
+            return Ok(self.remember_identity(&user));
+        }
         let _fetching = self.identity_fetch.lock().await;
         let id = self.me_id.lock().expect("me_id lock").clone();
         let me = self.me.lock().expect("me lock").clone();
         if let (Some(id), Some(me)) = (id, me) {
             return Ok((id, me));
         }
-        let value = self
-            .client
-            .execute_for(&DiscordRequest::GetCurrentUser)
-            .await
-            .map_err(|api| rpc_error_from_api(api, None))?;
-        let user: User = serde_json::from_value(value)
-            .map_err(|e| RpcError::internal(format!("unexpected user payload: {e}")))?;
+        let session_user = match &self.live_account {
+            Some(live) => live.wait_for_user().await,
+            None => None,
+        };
+        let user = match session_user {
+            Some(user) => user,
+            None => {
+                let value = self
+                    .client
+                    .execute_for(&DiscordRequest::GetCurrentUser)
+                    .await
+                    .map_err(|api| rpc_error_from_api(api, None))?;
+                serde_json::from_value::<User>(value)
+                    .map_err(|e| RpcError::internal(format!("unexpected user payload: {e}")))?
+            }
+        };
         self.cache_user(&user).await;
+        Ok(self.remember_identity(&user))
+    }
+
+    /// Memoize `user` as the account and return its id and `me` view.
+    fn remember_identity(&self, user: &User) -> (String, Value) {
         let me = json!({
             "id": user.id,
             "username": user.username,
@@ -512,7 +615,7 @@ impl DaemonApi {
         });
         *self.me.lock().expect("me lock") = Some(me.clone());
         *self.me_id.lock().expect("me_id lock") = Some(user.id.clone());
-        Ok((user.id, me))
+        (user.id.clone(), me)
     }
 
     /// Resolve reply previews of a `route` response: cache first, then live
@@ -921,6 +1024,14 @@ impl DaemonApi {
         } else {
             None
         };
+        let session_read_states = if self.persistent() {
+            self.live_account
+                .as_ref()
+                .and_then(|live| live.read_states(Utc::now()))
+                .map(|(view, _, _)| view.observation)
+        } else {
+            None
+        };
         let request = crate::inbox_scan::ListRequest {
             account_user_id: me_id,
             filter: params.clone(),
@@ -928,6 +1039,7 @@ impl DaemonApi {
             channel_guild_confirmed,
             refresh,
             deadline,
+            session_read_states,
         };
         let scan = budget.scan;
         cache_task::run(&self.store, remaining(), move |store| {
@@ -1237,7 +1349,7 @@ impl ReaderApi for DaemonApi {
         // health check for the RPC socket. A rejected credential is reported
         // but does not fail it.
         Ok(
-            json!({"ok": true,"build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"source_revision_source":"build_argument"},"credential":self.client.credential_status()}),
+            json!({"ok": true,"build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"source_revision_source":"build_argument"},"credential":self.client.credential_status(),"gateway_session":self.gateway_session_report()}),
         )
     }
 
@@ -1598,14 +1710,13 @@ impl ReaderApi for DaemonApi {
                         "member_count": channel.member_count,
             }));
         }
-        let unobserved = self.gateway_observation == GatewayObservation::Disabled;
         let reasons: Vec<&str> = [
             (page.search_window_exhausted, "search_window_exhausted"),
             (omits_active, "active_threads_not_listed"),
-            (unobserved, "active_threads_unobserved"),
         ]
         .into_iter()
         .filter_map(|(applies, reason)| applies.then_some(reason))
+        .chain(self.active_thread_reason())
         .collect();
         Ok(json!({
             "threads": entries,
@@ -1620,6 +1731,9 @@ impl ReaderApi for DaemonApi {
     }
 
     async fn list_dms(&self) -> Result<Value, RpcError> {
+        if let Some(session) = self.session_dms() {
+            return Ok(session);
+        }
         if let Some(cached) = self.fresh_cached_dms().await {
             return Ok(cached);
         }
@@ -1752,19 +1866,49 @@ impl ReaderApi for DaemonApi {
             &user,
         )?;
         let _guard = self.observation_lock.lock().await;
+        // In persistent mode the session answers; no short session is ever opened.
+        let session = if self.persistent() {
+            self.live_account
+                .as_ref()
+                .and_then(|live| live.read_states(Utc::now()))
+        } else {
+            None
+        };
         let fresh = if params.refresh {
             self.gateway_observation.observe(self.client.as_ref()).await
         } else {
             None
         };
-        let refresh_skipped = params.refresh && fresh.is_none();
-        if refresh_skipped {
+        let refresh_skipped = if self.persistent() {
+            let state = match &session {
+                Some((_, true, _)) => None,
+                Some((_, false, state)) => Some(json!(state)),
+                None => Some(self.gateway_session_report()["state"].clone()),
+            };
+            state.map(|state| json!({"reason": "gateway_session_not_live", "session_state": state}))
+        } else {
+            (params.refresh && fresh.is_none())
+                .then(|| json!({"reason": "gateway_observation_disabled"}))
+        };
+        if refresh_skipped.is_some() && !self.persistent() {
             tracing::info!(
                 "get_read_state refresh skipped: gateway observation is disabled; \
                  answering from the retained observation"
             );
         }
-        let snapshot = if let Some(observation) = fresh {
+        let source = if session.is_some() {
+            "discord_gateway_session"
+        } else {
+            "discord_gateway_ready"
+        };
+        let mut mentions_observed = std::collections::BTreeMap::new();
+        let snapshot = if let Some((view, _, _)) = session {
+            if view.observation.account_user_id != user {
+                return Err(RpcError::internal("Gateway account identity mismatch"));
+            }
+            mentions_observed = view.mentions_observed;
+            view.observation
+        } else if let Some(observation) = fresh {
             let observation = observation.map_err(observation_error)?;
             if observation.account_user_id != user {
                 return Err(RpcError::internal("Gateway account identity mismatch"));
@@ -1839,7 +1983,8 @@ impl ReaderApi for DaemonApi {
                 None
             };
             let mut response =
-                crate::read_state::render_read_states(&snapshot, &targets.channel_ids);
+                crate::read_state::render_read_states(&snapshot, &targets.channel_ids, source);
+            crate::read_state::mark_mentions_observed(&mut response, &mentions_observed);
             response["channels_total_known"] = json!(targets.total);
             response["target_basis"] = json!(targets.target_basis);
             response["has_more"] = json!(has_more);
@@ -1875,8 +2020,8 @@ impl ReaderApi for DaemonApi {
         })
         .await?;
         // Marks only this answer: a snapshot keeps no marker for its later pages.
-        if refresh_skipped {
-            response["refresh_skipped"] = json!({"reason": "gateway_observation_disabled"});
+        if let Some(skipped) = refresh_skipped {
+            response["refresh_skipped"] = skipped;
         }
         Ok(response)
     }
@@ -1917,7 +2062,7 @@ impl ReaderApi for DaemonApi {
     async fn get_account_coverage_page(&self, params: StatusParams) -> Result<Value, RpcError> {
         let user = self.me_user_id().await?;
         let query = crate::status_query::StatusQuery::new(params, "get_account_coverage", &user)?;
-        let unobserved = self.gateway_observation == GatewayObservation::Disabled;
+        let active_thread_reason = self.active_thread_reason();
         let stale_after = self.traffic.inventory_refresh_interval;
         self.on_cache(cache_task::QUERY_BUDGET, move |store| {
             let mut report = if query.details {
@@ -1943,9 +2088,11 @@ impl ReaderApi for DaemonApi {
             if let Some(after) = report["next_cursor"].as_str().map(str::to_owned) {
                 report["next_cursor"] = json!(query.next_cursor(&after));
             }
-            // Without Gateway observation, active threads come only from starter messages.
-            if let (true, Some(reasons)) = (unobserved, report["reasons"].as_array_mut()) {
-                reasons.push(json!("active_threads_unobserved"));
+            // Without a live session, active threads come only from starter messages.
+            if let (Some(reason), Some(reasons)) =
+                (active_thread_reason, report["reasons"].as_array_mut())
+            {
+                reasons.push(json!(reason));
             }
             Ok(json!({"coverage":report}))
         })
@@ -1957,6 +2104,12 @@ impl ReaderApi for DaemonApi {
         if params.dry_run != Some(true) {
             crate::credential::ensure_accepted(&self.client, "start_account_sync")
                 .map_err(|api| rpc_error_from_api(api, None))?;
+            if self.required_action_pauses() {
+                return Err(RpcError::structured(
+                    -32005,
+                    json!({"error":{"code":"gateway_required_action","error_source":"discord","operation":"start_account_sync","retryable":false,"http_status":null,"discord_code":null,"message":"Discord requires an action of the account; background rounds are paused until it is resolved"}}),
+                ));
+            }
         }
         if params.dry_run == Some(true) {
             let cached_user = self.me_id.lock().expect("me_id lock").clone();
@@ -2019,6 +2172,11 @@ impl ReaderApi for DaemonApi {
                 Ok(options)
             })
             .await?;
+        let mut options = options;
+        if let Some(live) = &self.live_account {
+            options.session_inventory = live.inventory_skip(&user, Utc::now());
+            options.known_gone = live.known_gone(Utc::now());
+        }
         let job = self.account_jobs.start(&id);
         let cache = crate::job_cache::JobCache::new(Arc::clone(&self.store));
         let (client, channels) = (Arc::clone(&self.client), Arc::clone(&self.channels));
@@ -2098,24 +2256,61 @@ impl ReaderApi for DaemonApi {
             .await?;
         let refresh_interval_seconds = self.traffic.inventory_refresh_interval.as_secs();
         let sync_defaults = crate::account_sync::AccountSyncOptions::default();
+        let persistent = self.persistent();
+        let read_state_source = if persistent {
+            "discord_gateway_session"
+        } else {
+            "discord_gateway_ready"
+        };
+        let events = if persistent {
+            json!({"supported":"partial","mode":"persistent_session","continuous_subscription":false,"continuous_session":true,"reason":"guild_subscriptions_not_sent"})
+        } else {
+            json!({"supported":"partial","mode":"on_demand_ready_snapshot","continuous_subscription":false,"continuous_session":false,"reason":"continuous_event_subscription_not_implemented"})
+        };
+        let client_afk = if persistent {
+            let mut presence = discord_api::client_profile::away_presence(0);
+            presence["since"] = json!("identify_time");
+            json!({"supported":false,"enabled":false,"reason":"identify_presence_only","presence_updates_sent":false,"identify_presence":presence,"mobile_push_recovery_verified":false,"mobile_call_recovery_verified":false})
+        } else {
+            json!({"supported":false,"enabled":false,"reason":"insufficient_session_state","presence_updates_sent":false,"identify_presence":identify_presence,"mobile_push_recovery_verified":false,"mobile_call_recovery_verified":false})
+        };
+        let mut list_dms =
+            json!({"supported": true, "cache_within_seconds": refresh_interval_seconds});
+        if persistent {
+            list_dms["session_backed"] = json!(true);
+        }
+        let mut limitations = vec![
+            "read-only: only GET requests are issued; no write operations exist",
+            "GetGuildActiveThreads is bot-only (20002) for user accounts; list_threads uses per-channel/thread-search endpoints",
+            "search_server_side searches one channel (no global search), as the web client does",
+            "list_threads lists archived threads only; active threads are not listed",
+            "a live message page holds at most 50 messages",
+            "get_member only returns the current user's membership",
+            "no background crawling; data is fetched on demand and cached in SQLite",
+            "inventory (guilds, channels, DMs) is read from Discord at most once per traffic_policy.inventory_refresh_interval_seconds by start_account_sync and list_dms; list_guilds and list_channels always read live",
+        ];
+        if persistent {
+            limitations.push("in persistent mode one Gateway session runs in the background and only updates the local cache");
+        }
         Ok(json!({
             "auth": if user_auth {"user"} else {"bot"},
             "client_profile": profile.name(),
             "gateway_observation": self.gateway_observation.name(),
+            "gateway_session": self.gateway_session_report(),
             "traffic_policy": {"thread_discovery": self.traffic.thread_discovery.name(), "inventory_refresh_interval_seconds": refresh_interval_seconds},
             "build":{"version":env!("CARGO_PKG_VERSION"),"source_revision":option_env!("DISCORD_READER_BUILD_SHA").filter(|value|*value!="unknown"),"schema_version":schema_version},
             "authenticated_user_id":user,
             "identity_error":identity_error,
             "credential":self.client.credential_status(),
-            "read_state":{"supported":user_auth,"source":"discord_gateway_ready","discord_mention_count_supported":user_auth,"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":if user_auth{Value::Null}else{json!("user_authentication_required")}},
-            "events":{"supported":"partial","mode":"on_demand_ready_snapshot","continuous_subscription":false,"reason":"continuous_event_subscription_not_implemented"},
-            "client_afk":{"supported":false,"enabled":false,"reason":"insufficient_session_state","presence_updates_sent":false,"identify_presence":identify_presence,"mobile_push_recovery_verified":false,"mobile_call_recovery_verified":false},
+            "read_state":{"supported":user_auth,"source":read_state_source,"discord_mention_count_supported":user_auth,"guild_badge_supported":false,"guild_badge_reason":"browser_aggregation_not_reproduced","reason":if user_auth{Value::Null}else{json!("user_authentication_required")}},
+            "events":events,
+            "client_afk":client_afk,
             "message_change_detection":{"continuous_coverage":false,"observed_before_deletion_guaranteed":false,"edits":"explicit_refetch_only","deletions":"explicit_evidence_only","reason":"changes_between_observations_and_pre_observation_deletion_not_guaranteed"},
             "methods": {
                 "ping": {"supported": true},
                 "get_me": {"supported": true, "discord_requests": "once_per_process"},
                 "get_capabilities": {"supported": true},
-                "get_read_state":{"supported":user_auth,"source":"discord_gateway_ready","missing_counts":null,"gateway_observation":self.gateway_observation.name()},
+                "get_read_state":{"supported":user_auth,"source":read_state_source,"missing_counts":null,"gateway_observation":self.gateway_observation.name()},
                 "get_account_coverage":{"supported":true,"complete":false,"default":"summary","details_page_limit_max":100},
                 "start_account_sync":{"supported":true,"mode":"bounded_fair_round","automatic_background":false,
                     "defaults":{"max_targets":sync_defaults.max_targets,"max_discovery_http_requests":sync_defaults.max_discovery_http_requests,"max_duration_seconds":sync_defaults.max_duration_seconds,"refresh_inventory":true},
@@ -2131,7 +2326,7 @@ impl ReaderApi for DaemonApi {
                 "notification_outbox":{"supported":true,"delivery":"local_bookkeeping_only","external_send":false},
                 "list_guilds": {"supported": true},
                 "list_channels": {"supported": true},
-                "list_dms": {"supported": true, "cache_within_seconds": refresh_interval_seconds},
+                "list_dms": list_dms,
                 "recent_messages": {"supported": true},
                 "messages_before": {"supported": true},
                 "messages_after": {"supported": true, "continuation_argument":"after_message_id", "continuation_field":"next_after_message_id", "boundary":"exclusive", "page_bounds":["covered_from","covered_to"]},
@@ -2156,17 +2351,8 @@ impl ReaderApi for DaemonApi {
                 "get_message_events": {"supported": true, "on_demand_only": true},
                 "get_attachment": {"supported": true}
             },
-            "tool_contract_revision":11,
-            "limitations": [
-                "read-only: only GET requests are issued; no write operations exist",
-                "GetGuildActiveThreads is bot-only (20002) for user accounts; list_threads uses per-channel/thread-search endpoints",
-                "search_server_side searches one channel (no global search), as the web client does",
-                "list_threads lists archived threads only; active threads are not listed",
-                "a live message page holds at most 50 messages",
-                "get_member only returns the current user's membership",
-                "no background crawling; data is fetched on demand and cached in SQLite",
-                "inventory (guilds, channels, DMs) is read from Discord at most once per traffic_policy.inventory_refresh_interval_seconds by start_account_sync and list_dms; list_guilds and list_channels always read live"
-            ]
+            "tool_contract_revision":12,
+            "limitations": limitations
         }))
     }
 
@@ -2519,6 +2705,13 @@ impl ReaderApi for DaemonApi {
                 }));
             }
         }
+        if let Some(member) = self
+            .live_account
+            .as_ref()
+            .and_then(|live| live.own_member(&params.guild_id, Utc::now()))
+        {
+            return Ok(json!({"member": member, "source": "gateway_session"}));
+        }
         let (account, guild) = (me_id.clone(), params.guild_id.clone());
         let observation =
             cache_task::run(&self.store, cache_task::INTERACTIVE_BUDGET, move |store| {
@@ -2698,6 +2891,8 @@ mod fallback_tests;
 mod gateway_switch_tests;
 #[cfg(test)]
 mod inbox_deadline_tests;
+#[cfg(test)]
+mod persistent_session_tests;
 #[cfg(test)]
 mod request_shape_tests;
 
@@ -2976,10 +3171,11 @@ pub(crate) mod tests {
                     .get_sync_progress(SyncProgressParams { job_id: id.clone() })
                     .await
                     .unwrap();
-                if matches!(
+                let terminal = matches!(
                     progress["progress"]["status"].as_str(),
                     Some("finished" | "partial" | "failed")
-                ) {
+                );
+                if terminal && progress["progress"].get("skipped_known_gone").is_some() {
                     break progress;
                 }
                 tokio::task::yield_now().await;
@@ -3262,7 +3458,11 @@ pub(crate) mod tests {
         )]))
         .await;
         let (base, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base.client, store, crate::GatewayObservation::Enabled);
+        let api = DaemonApi::new(
+            base.client,
+            store,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+        );
         *api.me_id.lock().unwrap() = Some("7".into());
         let error = api
             .get_member(MemberParams {
@@ -3345,7 +3545,11 @@ pub(crate) mod tests {
             )]))
             .await;
             let (base, _) = api_for(&mock.base);
-            let api = DaemonApi::new(base.client, store, crate::GatewayObservation::Enabled);
+            let api = DaemonApi::new(
+                base.client,
+                store,
+                crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+            );
             *api.me_id.lock().unwrap() = Some("7".into());
             let error = api
                 .get_member(MemberParams {
@@ -3529,7 +3733,7 @@ pub(crate) mod tests {
         let api = DaemonApi::new(
             base_api.client,
             Arc::clone(&store),
-            crate::GatewayObservation::Enabled,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
         );
         let started = api
             .start_sync(SyncStartParams {
@@ -3951,7 +4155,11 @@ pub(crate) mod tests {
             2,
         )
         .unwrap();
-        DaemonApi::new(Arc::new(client), store, crate::GatewayObservation::Enabled)
+        DaemonApi::new(
+            Arc::new(client),
+            store,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+        )
     }
 
     #[tokio::test]
@@ -3977,7 +4185,7 @@ pub(crate) mod tests {
         let api = DaemonApi::new(
             base_api.client,
             Arc::clone(&store),
-            crate::GatewayObservation::Enabled,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
         );
         *api.me_id.lock().unwrap() = Some("7".into());
         let filter = InboxFilter {
@@ -4008,7 +4216,7 @@ pub(crate) mod tests {
         assert_eq!(all_channels["checked"]["messages_requiring_refetch"], 1);
         assert_eq!(status["cached_messages"], 1);
         assert_eq!(status["channels_tracked"], 1);
-        assert_eq!(status["schema_version"], 7);
+        assert_eq!(status["schema_version"], 8);
         assert_eq!(status["messages_requiring_refetch"], 1);
         assert!(api
             .list_changed_channels(ChangedChannelsParams {
@@ -4618,7 +4826,7 @@ pub(crate) mod tests {
         let restarted = DaemonApi::new(
             Arc::clone(&api.client),
             Arc::clone(&store),
-            crate::GatewayObservation::Enabled,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
         );
         let resumed = restarted
             .get_sync_progress(SyncProgressParams { job_id: id })
@@ -4686,7 +4894,7 @@ pub(crate) mod tests {
         let (api, _) = api_for(&mock.base);
         *api.me_id.lock().unwrap() = Some("7".into());
         let value = api.get_capabilities().await.unwrap();
-        assert_eq!(value["tool_contract_revision"], 11);
+        assert_eq!(value["tool_contract_revision"], 12);
         assert_eq!(
             value["methods"]["messages_after"]["continuation_argument"],
             "after_message_id"
@@ -4734,7 +4942,11 @@ pub(crate) mod tests {
         .unwrap()
         .with_client_profile(discord_api::ClientProfile::Browser(fingerprint))
         .unwrap();
-        let browser = DaemonApi::new(Arc::new(client), store, crate::GatewayObservation::Enabled);
+        let browser = DaemonApi::new(
+            Arc::new(client),
+            store,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+        );
         *browser.me_id.lock().unwrap() = Some("7".into());
         let value = browser.get_capabilities().await.unwrap();
         assert_eq!(value["client_profile"], "browser");
@@ -5088,7 +5300,11 @@ pub(crate) mod tests {
             .unwrap();
         let mock = spawn_mock(VecDeque::from([(200, r#"[{"id":"11","channel_id":"200","author":{"id":"7"},"content":"new","timestamp":"2026-10-07T08:31:00Z"}]"#.into())])).await;
         let (base_api, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base_api.client, store, crate::GatewayObservation::Enabled);
+        let api = DaemonApi::new(
+            base_api.client,
+            store,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+        );
         let response = crate::rpc::dispatch(
             &api,
             crate::rpc::RpcRequest {
@@ -5121,7 +5337,11 @@ pub(crate) mod tests {
             .unwrap();
         let mock = spawn_mock(VecDeque::new()).await;
         let (base_api, _) = api_for(&mock.base);
-        let api = DaemonApi::new(base_api.client, store, crate::GatewayObservation::Enabled);
+        let api = DaemonApi::new(
+            base_api.client,
+            store,
+            crate::GatewayObservation::new(crate::GatewayMode::OnDemand),
+        );
         let response = crate::rpc::dispatch(
             &api,
             crate::rpc::RpcRequest {

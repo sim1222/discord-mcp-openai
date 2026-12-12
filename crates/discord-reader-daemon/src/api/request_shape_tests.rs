@@ -360,16 +360,16 @@ fn names_unobserved_active_threads(reasons: &Value) -> bool {
 
 #[tokio::test]
 async fn unobserved_active_threads_are_named_in_thread_and_account_coverage() {
-    for (gateway, unobserved) in [
-        (GatewayObservation::Enabled, false),
-        (GatewayObservation::Disabled, true),
+    for (mode, unobserved) in [
+        (crate::GatewayMode::OnDemand, false),
+        (crate::GatewayMode::Disabled, true),
     ] {
         let mock = spawn_mock(VecDeque::from([
             (200, r#"{"id":"200","guild_id":"42","type":0}"#.into()),
             (200, r#"{"threads":[],"has_more":false}"#.into()),
         ]))
         .await;
-        let api = api_observing(&mock.base, gateway);
+        let api = api_observing(&mock.base, GatewayObservation::new(mode));
         let threads = api
             .list_threads(ThreadsParams {
                 channel_id: Some("200".into()),
@@ -381,7 +381,7 @@ async fn unobserved_active_threads_are_named_in_thread_and_account_coverage() {
         assert_eq!(
             names_unobserved_active_threads(&threads["coverage"]["reasons"]),
             unobserved,
-            "{gateway:?}"
+            "{mode:?}"
         );
         for include_details in [false, true] {
             let coverage = api
@@ -394,7 +394,7 @@ async fn unobserved_active_threads_are_named_in_thread_and_account_coverage() {
             assert_eq!(
                 names_unobserved_active_threads(&coverage["coverage"]["reasons"]),
                 unobserved,
-                "{gateway:?} details {include_details}"
+                "{mode:?} details {include_details}"
             );
         }
     }

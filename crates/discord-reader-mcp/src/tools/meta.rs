@@ -24,7 +24,9 @@ impl DiscordReaderTools {
     /// Returns JSON: `{"auth": "user"|"bot", "credential": {"status":
     /// "ok"|"rejected", "at", "via", "rotated", "rotated_at"},
     /// "authenticated_user_id", "identity_error", "client_profile":
-    /// "reader"|"browser", "gateway_observation": "enabled"|"disabled",
+    /// "reader"|"browser", "gateway_observation":
+    /// "on_demand"|"disabled"|"persistent", "gateway_session": {"mode",
+    /// "state", "live", "as_of", "required_action_present", ...},
     /// "client_afk": {"identify_presence": null|{...},
     /// "presence_updates_sent": false, ...}, "methods": {"<tool>":
     /// {"supported": bool|"partial", "notes": ...}}, "limitations": [...]}`.
@@ -38,9 +40,13 @@ impl DiscordReaderTools {
     /// `identity_error`. Any other identity failure is returned as an error
     /// that carries `credential` beside it.
     /// `gateway_observation` is the operator's DISCORD_GATEWAY_OBSERVATION
-    /// switch: when `"disabled"`, `get_read_state` never opens a Gateway
-    /// session and answers refresh requests from retained observations with
-    /// `refresh_skipped`.
+    /// mode (revision 12 reports `on_demand` where it reported `enabled`):
+    /// when `"disabled"`, `get_read_state` never opens a Gateway session and
+    /// answers refresh requests from retained observations with
+    /// `refresh_skipped`. When `"persistent"`, one background session keeps
+    /// the local cache current and `gateway_session` reports its state;
+    /// `gateway_session.required_action_present: true` pauses
+    /// `start_account_sync`.
     /// `traffic_policy` is the operator's limit on traffic the daemon starts
     /// by itself: `thread_discovery` ("off" or "on", DISCORD_THREAD_DISCOVERY)
     /// and `inventory_refresh_interval_seconds`
