@@ -423,10 +423,14 @@ async fn save_mentions(
             .or_default()
             .push(message);
     }
-    // Channels with the newest mention first take the lookups.
+    // Channels with a message addressed to the account take the lookups
+    // first, then the others; each group newest mention first.
     let mut by_channel: Vec<(&str, Vec<&Message>)> = by_channel.into_iter().collect();
     by_channel.sort_by_key(|(_, messages)| {
-        std::cmp::Reverse(messages.iter().map(|m| snowflake(&m.id)).max())
+        (
+            !messages.iter().any(|m| addresses_account(m, user)),
+            std::cmp::Reverse(messages.iter().map(|m| snowflake(&m.id)).max()),
+        )
     });
     let owner = user.to_owned();
     let (excluded_guilds, excluded_channels) = cache

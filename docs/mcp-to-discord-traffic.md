@@ -425,7 +425,8 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   account lead"). Role, `@everyone` and `@here` mentions are read as
   ordinary unseen activity.
 - Unknown channels, typically threads, are looked up and enrolled, at most
-  5 a poll. A thread the cache holds with its parent but the ledger lacks is
+  5 a poll: channels with a direct mention or a reply to the account first,
+  then the others, each by newest mention. A thread the cache holds with its parent but the ledger lacks is
   enrolled without a lookup; a cached thread without its parent is only
   raised, never looked up. An uncached channel an exclusion, gap or block
   already withholds is not looked up either; one whose scope is merely
@@ -881,7 +882,11 @@ busy guild's announcements could fill the priority lane.
     is a field);
   - `pages_without_a_mentions_field_log_one_warning_per_poll_with_counts_only`:
     3 pages, 2 without the field, log one `WARN` with the counts and no id
-    or content; a page with an empty field logs nothing.
+    or content; a page with an empty field logs nothing;
+  - `a_mention_addressed_to_the_account_takes_a_lookup_before_newer_everyone_mentions`:
+    with one lookup left, an unknown thread with a direct mention is looked
+    up and leads, and a newer `@everyone`-only thread waits for the next
+    poll.
 
 ## 8. Gaps left, and why
 

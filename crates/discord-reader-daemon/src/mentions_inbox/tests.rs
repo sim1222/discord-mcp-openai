@@ -1050,6 +1050,43 @@ async fn lookups_beyond_the_cap_wait_for_the_next_poll() {
 }
 
 #[tokio::test]
+async fn a_mention_addressed_to_the_account_takes_a_lookup_before_newer_everyone_mentions() {
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    // Two unknown threads: 301 with only an @everyone, newer; 302 with a
+    // direct mention.
+    let inbox = FakeInbox::with_pages(vec![vec![
+        message(905, "301", json!({"mention_everyone": true})),
+        message(904, "302", json!({"mentions": [{"id": ME}]})),
+    ]]);
+    for thread in ["301", "302"] {
+        inbox.channels.lock().unwrap().insert(
+            thread.into(),
+            Ok(serde_json::from_value(
+                json!({"id":thread,"type":11,"guild_id":"100","parent_id":"200"}),
+            )
+            .unwrap()),
+        );
+    }
+    let one_lookup = MentionsInboxPolicy {
+        max_channel_lookups: 1,
+        ..policy()
+    };
+    let report = poll(&inbox, &cache, ME, &one_lookup).await.unwrap();
+    assert_eq!(
+        *inbox.looked_up.lock().unwrap(),
+        vec!["302".to_string()],
+        "the addressed mention's channel takes the only lookup"
+    );
+    assert_eq!(report["channels_enrolled"], 1);
+    assert_eq!(report["deferred"], 1);
+    assert!(held(&store, 904) && !held(&store, 905));
+    assert_eq!(unread_mentions(&store), Some(json!({"302": "904"})));
+    // The mark stays below the @everyone, so the next poll reads it again.
+    assert_eq!(state(&store)["newest_id"], "904");
+}
+
+#[tokio::test]
 async fn a_spent_budget_sends_nothing_and_keeps_the_interval() {
     let store = store_with_channel();
     let inbox = FakeInbox {

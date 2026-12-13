@@ -284,9 +284,12 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   record; not one an exclusion, gap or block on it or a known ancestor
   already withholds, since the save would withhold its mentions whatever
   the lookup returned.
-- At most 5 channels are looked up per poll. Channels with the newest
-  mentions go first. A lookup past the cap, or one the budget refuses, waits
-  for the next poll. The mark stays below the waiting mentions, so the next
+- At most 5 channels are looked up per poll. Channels with a message
+  addressed to the account (a direct mention or a reply to it) go first,
+  then the others; within each group, the newest mention first. So a newer
+  `@everyone` in another unknown thread cannot push a direct mention past
+  the cap. A lookup past the cap, or one the budget refuses, waits for the
+  next poll. The mark stays below the waiting mentions, so the next
   poll reads them again.
 - Mentions in excluded guilds and channels (`account_exclusions`) are never
   saved, nor are mentions in channels the execution policy withholds. Both
