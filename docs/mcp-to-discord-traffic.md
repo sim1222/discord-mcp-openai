@@ -490,14 +490,21 @@ matter. Specified in [traffic-policy.md](traffic-policy.md), "Fair lane,
 now".
 
 - **The rule.** The fair lane leaves out **unfollowed threads**: public and
-  announcement threads (types 11 and 10) that no round attempted, no reader
-  saved a page of, and the account's Gateway observations show neither an
-  acknowledged read state nor own thread membership for. Every other target
-  keeps its place: channels of every kind, DMs, group DMs, private threads
-  (type 12), and threads read before.
+  announcement threads (types 11 and 10) that no round attempted and the
+  account's Gateway observations show neither an acknowledged read state nor
+  own thread membership for. Every other target keeps its place: channels of
+  every kind, DMs, group DMs, private threads (type 12), and threads a round
+  attempted.
+- **A saved page alone does not count.** The first version (`c6bbab9`,
+  `331b87b`) also kept a thread of which any reader had saved a page. On
+  production that kept 29,503 public and 21 announcement threads, almost all
+  from the bulk thread crawl of the token #2 era (23,681 pages saved on
+  2026-11-26 and 4,535 on 2026-11-27, about 28,700 in November; a few
+  hundred in December). They say nothing about the owner following those
+  threads, and they would have tripled the fair lane (about 43,300 targets).
 - **Only the ranking changes.** No target is deleted and nothing is written.
-  The ranking query decides each round, so a later READY or a saved page
-  brings a thread back.
+  The ranking query decides each round, so a later READY or a round's
+  attempt brings a thread back.
 - **What still reads them.**
   - A mention: the inbox poll (§7.4) raises the thread's activity and
     enrolls an unknown one; the priority lane reads it in the same round, as
@@ -512,7 +519,9 @@ now".
     small guild can spend its spare turns on that guild's unfollowed threads
     the same way.
   - `read_thread`, `list_threads`, `start_sync` with `channel_ids`, and the
-    live message tools are untouched. A page they save makes the thread read.
+    live message tools are untouched. A page they save does not put the
+    thread in the fair lane; a later mention still brings it back through
+    the priority lane.
 - **Report.** The round's progress adds `candidate_targets_outside_fair_lane`
   (revision 13, not yet deployed).
 - **Cost.** No request. About 0.1 s more per ranking at 140,000 targets.
@@ -544,14 +553,23 @@ now".
 - **Unverified [I].** Whether READY carries read states for archived threads
   is not established (browser-api-evidence.md, "Not verified"), and no
   production READY was read for this change.
-- **Production is unknown.** Whether the 17:38 UTC READY on 2026-12-12 was
-  saved, and how many threads it covers, could not be checked from here.
-  Nothing asks Discord for membership: no `thread-members/@me`, no per-thread
-  GET. A read-only count on the production database:
+- **Production, 2026-12-13.** The coordinator ran the query below
+  read-only on the production database (2 s). Nothing asks Discord for
+  membership: no `thread-members/@me`, no per-thread GET.
+
+  | Type | Never attempted | `read_state_acked` | `read_state_without_ack` | `joined` | `page_saved` |
+  |---|---|---|---|---|---|
+  | 10 (announcement thread) | 2,095 | 0 | 0 | 0 | 21 |
+  | 11 (public thread) | 123,572 | 16 | 0 | 14 | 29,503 |
+
+  READY evidence keeps between 16 and 30 public threads (the query counts
+  the two signs apart; their overlap is not known) and no announcement
+  thread. `page_saved` keeps none (above).
 
   ```sql
-  -- Never-attempted public and announcement threads, by what keeps them in
-  -- the fair lane. read_state_without_ack is shown but does not keep one.
+  -- Never-attempted public and announcement threads, by sign. Only
+  -- read_state_acked and joined keep one in the fair lane;
+  -- read_state_without_ack and page_saved are shown for comparison.
   WITH rs(id, acked) AS (
     SELECT json_extract(e.value,'$.channel_id'),
            json_extract(e.value,'$.last_read_message_id') IS NOT NULL
@@ -575,8 +593,9 @@ now".
   ```
 
   `SELECT account_user_id, observed_at FROM account_observations` shows
-  which READY that is. The first round after the deploy reports the result
-  as `candidate_targets_outside_fair_lane`.
+  which READY the signs come from. The first round after the deploy reports
+  how many due candidates the fair lane left out as
+  `candidate_targets_outside_fair_lane`.
 
 **How late a new message reaches the cache, before and after.**
 
@@ -584,16 +603,15 @@ now".
   `start_account_sync` about every 6 hours (23:37 and 05:40 UTC on
   2026-12-12/13), not every 30 minutes as §5 assumed. Both are shown.
 - **The arithmetic.** The default `max_targets=10` gives the fair lane about
-  5 targets a round: 240 a day at 30 minutes, 20 a day at 6 hours. Counts
-  are production's on 2026-12-12. "After" assumes that no never-attempted
-  thread has READY evidence or a saved page; each one that has adds one
-  target to the fair lane:
+  5 targets a round: 240 a day at 30 minutes, 20 a day at 6 hours. Target
+  counts are production's on 2026-12-12; the READY signs are from the query
+  above (16–30 threads):
 
 | | Before | After |
 |---|---|---|
-| Targets in the fair lane | 139,439 | 13,772 (12,291 channels, DMs and private threads; 1,481 threads read before) |
-| Never attempted among them | 137,692 | 12,025 |
-| Left out | 0 | 125,667 public and announcement threads |
+| Targets in the fair lane | 139,439 | 13,788–13,802: 12,291 channels, DMs and private threads; 1,481 threads a round attempted; 16–30 threads READY shows followed |
+| Never attempted among them | 137,692 | 12,041–12,055 |
+| Left out | 0 | 125,637–125,651 public and announcement threads |
 
 | Where the new message is | What reads it | 30-minute schedule | 6-hour schedule |
 |---|---|---|---|
@@ -602,16 +620,18 @@ now".
 | A quieter DM | The next DM list (≤ 24 h) raises its activity; then the priority lane | ≤ about 24.5 h (unchanged) | ≤ about 30 h (unchanged) |
 | A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
 | A guild channel never read | Fair lane, behind the never-attempted backlog | was ≤ 574 days (1.6 years), now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
-| A thread read before | Fair lane, behind the backlog, then by oldest attempt; nothing raises a thread's activity without the Gateway | was about 581 days, now about **57 days** | was about 19 years, now about **690 days** |
-| A thread never read that READY shows followed | Fair lane, behind the never-attempted backlog | was ≤ 574 days, now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
-| A thread nobody follows (never read, no READY sign), including a new one found by its starter message | A mention, an explicit tool call, or a free priority turn | was ≤ 574 days, now **only when mentioned or asked for** | was ≤ 19 years, now **only when mentioned or asked for** |
+| A thread a round attempted | Fair lane, behind the backlog, then by oldest attempt; nothing raises a thread's activity without the Gateway | was about 581 days, now about **57 days** | was about 19 years, now about **690 days** |
+| A thread no round attempted that READY shows followed (16–30 on production) | Fair lane, behind the never-attempted backlog | was ≤ 574 days, now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
+| A thread nobody follows (no round attempt, no READY sign), including one only crawled or read on request, and a new one found by its starter message | A mention, an explicit tool call, or a free priority turn | was ≤ 574 days, now **only when mentioned or asked for** | was ≤ 19 years, now **only when mentioned or asked for** |
 | A forum or media post | Invisible until archived; with thread discovery off, after that too | never (unchanged) | never (unchanged) |
 
 - **On a 6-hour schedule the fair lane does not deliver.** About 600 days
   to read every channel once is not a freshness path. What reaches the
   cache in useful time is mentions (≤ 6 h), active DMs (≤ 2 days) and the
   explicit tools. Proposal 2 is still the cheapest gain: it removes 90 % of
-  the queue for no request.
+  the queue for no request. Keeping the crawled threads would have left
+  about 41,500 never-attempted targets: about 173 days on a 30-minute
+  schedule and 5.7 years on a 6-hour one.
 - **A larger round shortens it linearly.** `max_targets=25` (the ceiling)
   gives 12–13 fair turns a round. The never-read backlog then takes about 20
   days and a revisit about 23 on a 30-minute schedule, about 240 and 275 days
@@ -625,8 +645,10 @@ now".
   - `never_read_public_threads_nobody_follows_are_left_out_of_the_fair_lane`:
     types 11 and 10 out; 0, 2, 5, 13, 1, 3 and 12 in; the ledger and the
     candidates unchanged;
-  - `threads_read_before_keep_their_place_in_the_fair_lane`: a round's
-    attempt, a saved page, and a saved empty page;
+  - `a_rounds_attempt_keeps_a_thread_in_the_fair_lane_and_a_saved_page_alone_does_not`:
+    a round's attempt keeps one; a saved page and a saved empty page do not;
+    a mention then brings a thread read on request to the head of the
+    priority lane;
   - `threads_the_gateway_shows_the_account_follows_stay_in_the_fair_lane`:
     a READY read state, a read state saved since, a READY thread with the
     account's own member, each alone; a listed thread without a member, a

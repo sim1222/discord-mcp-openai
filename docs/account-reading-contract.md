@@ -663,12 +663,12 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
     the fair lane, which reads them first; unfollowed threads are not in it.
 - **Fair lane**: untouched targets first, then the oldest attempt sequence,
   without **unfollowed threads** (since revision 13). An unfollowed thread is a
-  public or announcement thread (type 11 or 10) that no round attempted, of
-  which no page was saved by any reader, and for which the account's retained
-  Gateway observations hold neither a read state with an ack position (the saved
-  READY or rows saved since) nor the account's own thread member (a thread READY
-  listed). Private
-  threads, channels, DMs and threads read before keep their place. Unfollowed
+  public or announcement thread (type 11 or 10) that no round attempted, and for
+  which the account's retained Gateway observations hold neither a read state
+  with an ack position (the saved READY or rows saved since) nor the account's
+  own thread member (a thread READY listed). A page saved by another reader
+  (`read_thread`, `start_sync`, a crawl) does not count. Private threads,
+  channels, DMs and threads a round attempted keep their place. Unfollowed
   threads stay in the ledger and in the priority lane, so they are read when
   they show unseen activity, when nothing ahead of them is left there, or when a
   round's scope names them; `read_thread`, `list_threads` and `start_sync` are

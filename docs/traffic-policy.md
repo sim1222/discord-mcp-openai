@@ -612,9 +612,6 @@ approved by the owner on 2026-12-13). An unfollowed thread is a public (type
 11) or announcement (type 10) thread with all of these:
 
 - no round ever attempted it (`account_targets.last_attempt_at` is null);
-- no page of it was ever saved: `channel_sync.body_last_success_at` is null
-  and no message is held. Rounds, `read_thread`, `start_sync` and the live
-  message tools all save pages, an empty one included;
 - no sign in the account's Gateway observations that it follows the thread:
   - no read state with an ack position for it, neither in the saved READY
     observation (`account_observations.observation_json`, `$.read_states`)
@@ -626,21 +623,27 @@ approved by the owner on 2026-12-13). An unfollowed thread is a public (type
 
 Everything else keeps its place: text, voice, announcement and stage
 channels, DMs, group DMs, private threads (type 12, where membership is
-implied), and every thread read before.
+implied), and every thread a round attempted.
+
+A page saved by another reader (`read_thread`, `start_sync`, the live
+message tools, a bulk crawl) does not count by itself. On 2026-12-13
+production held such a page for 29,503 public and 21 announcement threads
+no round had attempted, almost all from the bulk thread crawl of
+2026-11-26/27, not from the owner following them. Keeping them would have
+tripled the fair lane.
 
 - **Why.** On 2026-12-12 production held 139,439 targets. 125,667 of them
   were public or announcement threads never attempted, so the fair lane's
   cycle, about 5 targets a round, was over a year. The owner reads mentions
   and channels that turn unread; threads they never joined and never opened
   are not worth a request. Without them the fair lane holds about 13,800
-  targets: 12,291 channels, DMs and private threads, 1,481 threads read
-  before, plus any never-attempted thread that a READY observation shows
-  followed or that `read_thread` or `start_sync` saved a page of (neither
-  count is known for production; mcp-to-discord-traffic.md §7.6 has the SQL).
+  targets: 12,291 channels, DMs and private threads, 1,481 threads a round
+  attempted, and the 16–30 public threads the saved READY shows followed
+  (production, 2026-12-13; mcp-to-discord-traffic.md §7.6 has the query).
   The delays before and after are in the same section.
 - **Nothing is deleted.** The ranking query decides each round. A later
-  READY that carries the thread's read state or membership, or a page saved
-  by any reader, puts the thread back in the fair lane without a write.
+  READY that carries the thread's read state or membership, or a round's
+  attempt, puts the thread back in the fair lane without a write.
 - **What still reads an unfollowed thread:**
   - The priority lane, when the thread shows unseen activity. The mentions
     inbox poll raises a mentioned thread's activity, and enrolls an unknown
@@ -656,8 +659,9 @@ implied), and every thread read before.
     leads. A round scoped to a small guild can spend its spare turns on the
     guild's unfollowed threads the same way.
   - The explicit tools: `read_thread`, `list_threads`, `start_sync` with
-    `channel_ids`, and the live message tools. A page they save makes the
-    thread read.
+    `channel_ids`, and the live message tools. A page they save does not
+    put the thread in the fair lane; a later mention brings it back through
+    the priority lane.
 - **No membership request.** Nothing asks Discord whether the account joined
   a thread: no `GET /channels/{id}/thread-members/@me`, no per-thread
   `GET /channels/{id}`. With the Gateway disabled, the only evidence is the

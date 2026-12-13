@@ -445,8 +445,8 @@ struct RankedTarget {
     target: AccountTarget,
     fair_rank: i64,
     standing: PriorityStanding,
-    /// A public or announcement thread never read, with no Gateway sign that
-    /// the account follows it; the fair lane leaves it out.
+    /// A public or announcement thread no round attempted, with no Gateway
+    /// sign that the account follows it; the fair lane leaves it out.
     unfollowed: bool,
 }
 
@@ -967,9 +967,10 @@ impl Store {
     ///     and wait for the fair lane.
     ///   - Targets attempted within the last 15 minutes yield to all others.
     /// * Fair lane: never-attempted targets first, then the oldest attempts. It
-    ///   leaves out unfollowed threads: public and announcement threads never
-    ///   attempted, with no page saved, and with neither an acknowledged read
-    ///   state nor an own thread member in the account's Gateway observations.
+    ///   leaves out unfollowed threads: public and announcement threads no
+    ///   round attempted, with neither an acknowledged read state nor an own
+    ///   thread member in the account's Gateway observations. A page saved on
+    ///   request or by a crawl does not count as following.
     ///   Only the priority lane holds them: they are drawn there when they show
     ///   unseen activity, or once nothing ahead of them in that lane is left.
     ///
@@ -1025,7 +1026,6 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "{WITHHELD_ACCOUNT_TARGETS}, {CHECKED_ACTIVITY}, {FOLLOWED_CHANNELS}, due AS (
                 SELECT t.*,COALESCE(c.last_message_id,s.last_message_id) AS known_id,
-                    s.body_last_success_at IS NOT NULL AS page_saved,
                     COALESCE(CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER),0) AS known,
                     MAX(COALESCE(CAST(t.increment_after AS INTEGER),0),COALESCE(CAST(s.last_synced_message_id AS INTEGER),0)) AS held,
                     COALESCE(k.through,0) AS checked_through,
@@ -1041,7 +1041,7 @@ impl Store {
                     kind IN (1,3) AS dm,
                     COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0) AS recent,
                     COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active,
-                    kind IN (10,11) AND last_attempt_at IS NULL AND NOT page_saved AND held=0
+                    kind IN (10,11) AND last_attempt_at IS NULL
                         AND channel_id NOT IN (SELECT channel_id FROM followed) AS unfollowed
                 FROM (SELECT *,CASE WHEN held>0 THEN held ELSE known END AS activity FROM due))
              SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id),known_id,
@@ -3059,7 +3059,7 @@ mod tests {
     }
 
     #[test]
-    fn threads_read_before_keep_their_place_in_the_fair_lane() {
+    fn a_rounds_attempt_keeps_a_thread_in_the_fair_lane_and_a_saved_page_alone_does_not() {
         let store = Store::open_in_memory().unwrap();
         let at = "2026-03-01T00:00:00Z";
         enroll(
@@ -3068,13 +3068,17 @@ mod tests {
             &[
                 listed("10", Some("42"), 0, Some("500")),
                 thread("20", 11, "10"),
-                thread("21", 11, "10"),
+                Channel {
+                    last_message_id: Some("600".into()),
+                    ..thread("21", 11, "10")
+                },
                 thread("22", 10, "10"),
                 thread("23", 11, "10"),
             ],
         );
         // 20 by an account round; 21 and 22 on request (`read_thread`,
-        // `start_sync`), which save a page, empty or not.
+        // `start_sync`), which save a page, empty or not. A bulk crawl saves
+        // pages too, so a saved page says nothing about following.
         store
             .record_account_attempt("me", "20", "2026-02-01T00:00:00Z")
             .unwrap();
@@ -3089,8 +3093,14 @@ mod tests {
         store
             .save_body_page("22", &[], None, "2026-02-01T00:00:00Z", false)
             .unwrap();
-        // Never attempted first, then the oldest attempt.
-        assert_eq!(fair_ids(&store, at), ["10", "21", "22", "20"]);
+        assert_eq!(fair_ids(&store, at), ["10", "20"]);
+        // A mention brings one read on request back through the priority lane.
+        assert_ne!(priority_ids(&store, at, DM_ACTIVE_WINDOW)[0], "21");
+        store
+            .raise_channel_activity("me", &[("21".into(), "950".into())], at)
+            .unwrap();
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW)[0], "21");
+        assert_eq!(fair_ids(&store, at), ["10", "20"]);
     }
 
     fn read_state(id: &str, at: &str) -> ReadStateObservation {
