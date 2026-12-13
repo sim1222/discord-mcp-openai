@@ -749,9 +749,9 @@ busy guild's announcements could fill the priority lane.
   lead, silently. So a page whose messages all lack the field (absent, not
   an empty array) logs one warning per poll, `mentions inbox pages without
   a mentions field`, with counts only. The first live poll shows whether
-  the route sends it. A read-only count over production
-  `messages.message_json` in the poll's covered id range would show the
-  same without waiting.
+  the route sends it. The stored messages cannot settle it beforehand:
+  `message_json` holds a `MessageView`, which drops an empty `mentions`
+  array, and a later channel page rewrites the row.
 
 **How late a new message reaches the cache, before and after.**
 
