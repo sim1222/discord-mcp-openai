@@ -546,7 +546,9 @@ first leaves its turns to the other. Everything else follows.
 
 A DM without unseen activity and without a held message from the last 7
 days gets no priority turn; it waits for the fair lane. When the priority
-lane has nothing left to offer, its turns draw from the fair lane.
+lane has nothing left to offer, its turns draw from the fair lane, and the
+other way round: the fair lane leaves unfollowed threads out (below), so a
+round whose scope holds only those draws them on the fair lane's turns too.
 
 - **Why DMs take turns.** With `DISCORD_GATEWAY_OBSERVATION=disabled`,
   nothing but the daily inventory refresh updates a DM's `last_message_id`; a
@@ -573,10 +575,12 @@ lane has nothing left to offer, its turns draw from the fair lane.
   so two DMs can follow each other there. A candidate the round rejects (for
   example a withheld one) is replaced by the next in the lane's order, which
   may also be a DM.
-- **Never-read targets** do not count as unseen. That includes threads found
-  in starter messages, many of them archived. They are left to the fair
-  lane's never-attempted-first order, so they cannot crowd DMs or active
-  channels out of the priority lane.
+- **Never-read targets** do not count as unseen, unless a Gateway event or
+  the mentions inbox poll raised their activity. They fall into "everything
+  else", so they cannot crowd DMs or active channels out of the priority
+  lane. Never-read channels are left to the fair lane's never-attempted-first
+  order; unfollowed threads, including threads found in starter messages, are
+  not in the fair lane at all (below).
 - **Phantom activity.** Discord's `last_message_id` may name a deleted
   message, which no page will ever return.
   - A page that reached the newest message records the target's known
@@ -598,8 +602,67 @@ lane has nothing left to offer, its turns draw from the fair lane.
     record, such a target led the lane every round with the same empty
     `after=` request.
 
-**Fair lane:** unchanged. Never-attempted targets come first, then the
-oldest attempt, so quiet targets are not starved.
+**Fair lane, before:** every due target. Never-attempted targets come
+first, then the oldest attempt, so quiet targets are not starved.
+
+**Fair lane, now:** the same order, without **unfollowed threads**
+(proposal 2 of [mcp-to-discord-traffic.md](mcp-to-discord-traffic.md) §5,
+approved by the owner on 2026-12-13). An unfollowed thread is a public (type
+11) or announcement (type 10) thread with all of these:
+
+- no round ever attempted it (`account_targets.last_attempt_at` is null);
+- no page of it was ever saved: `channel_sync.body_last_success_at` is null
+  and no message is held. Rounds, `read_thread`, `start_sync` and the live
+  message tools all save pages, an empty one included;
+- no sign in the account's Gateway observations that it follows the thread:
+  - no read state for it, neither in the saved READY observation
+    (`account_observations.observation_json`, `$.read_states`) nor in the
+    rows a persistent session saved since (`gateway_read_states`). A read
+    state means the account acknowledged the thread at some point;
+  - READY did not list it with the account's own thread `member`
+    (`$.channels[].member`).
+
+Everything else keeps its place: text, voice, announcement and stage
+channels, DMs, group DMs, private threads (type 12, where membership is
+implied), and every thread read before.
+
+- **Why.** On 2026-12-12 production held 139,439 targets. 125,667 of them
+  were public or announcement threads never attempted, so the fair lane's
+  cycle, about 5 targets a round, was over a year. The owner reads mentions
+  and channels that turn unread; threads they never joined and never opened
+  are not worth a request. Without them the fair lane holds about 13,800
+  targets: 12,291 channels, DMs and private threads, 1,481 threads read
+  before, plus any thread a READY observation shows followed. The delays
+  before and after are in mcp-to-discord-traffic.md §7.6.
+- **Nothing is deleted.** The ranking query decides each round. A later
+  READY that carries the thread's read state or membership, or a page saved
+  by any reader, puts the thread back in the fair lane without a write.
+- **What still reads an unfollowed thread:**
+  - The priority lane, when the thread shows unseen activity. The mentions
+    inbox poll raises a mentioned thread's activity, and enrolls an unknown
+    one, so the same round reads it. After that the thread has been
+    attempted and is in the fair lane.
+  - The priority lane's "everything else" group, newest known activity
+    first, once DMs and unseen activity leave a priority turn free. That
+    takes fewer active DMs plus unseen targets than priority turns. On
+    2026-12-12 production had 19 active DMs against 5 priority turns a
+    round, so it did not happen at the default `max_targets`.
+  - A round scoped by `channel_ids` (or any scope that leaves only such
+    threads): the fair lane lends its turns, so the named thread is read
+    whichever lane leads.
+  - The explicit tools: `read_thread`, `list_threads`, `start_sync` with
+    `channel_ids`, and the live message tools. A page they save makes the
+    thread read.
+- **No membership request.** Nothing asks Discord whether the account joined
+  a thread: no `GET /channels/{id}/thread-members/@me`, no per-thread
+  `GET /channels/{id}`. With the Gateway disabled, the only evidence is the
+  last READY observation saved, which does not change until the next READY.
+- **Report.** The round's progress carries `candidate_targets_outside_fair_lane`,
+  how many of `candidate_targets` the fair lane left out. The log line
+  `account sync round finished` carries it as `outside_fair_lane`.
+- **Cost.** No request. The ranking query builds the followed set once per
+  round: about 0.1 s more at 140,000 targets and 12,000 read states (1.3 s in
+  all, release build).
 
 **Default budgets:**
 

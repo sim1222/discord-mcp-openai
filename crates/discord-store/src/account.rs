@@ -339,6 +339,7 @@ pub struct AccountSchedule {
     priority: std::vec::IntoIter<usize>,
     fair: std::vec::IntoIter<usize>,
     priority_turn: bool,
+    outside_fair_lane: usize,
 }
 
 impl AccountSchedule {
@@ -349,6 +350,7 @@ impl AccountSchedule {
         priority_first: bool,
     ) -> Self {
         Self {
+            outside_fair_lane: targets.len().saturating_sub(fair.len()),
             slots: targets.into_iter().map(Some).collect(),
             priority: priority.into_iter(),
             fair: fair.into_iter(),
@@ -366,17 +368,25 @@ impl AccountSchedule {
         self.slots.is_empty()
     }
 
+    /// Number of candidates the fair lane leaves out: unfollowed threads,
+    /// which only the priority lane holds.
+    pub fn outside_fair_lane(&self) -> usize {
+        self.outside_fair_lane
+    }
+
     /// Next undrawn target from the lane whose turn it is; the turn stays put.
+    /// A lane with nothing left lends the turn to the other one.
     pub fn next_in_turn(&mut self) -> Option<AccountTarget> {
         let slots = &mut self.slots;
-        if self.priority_turn {
-            if let Some(target) = self.priority.find_map(|index| slots[index].take()) {
-                return Some(target);
-            }
-        }
-        // The fair lane orders every target; once the priority lane, which leaves
-        // some to the fair lane, has none left, its turns draw from the fair lane.
-        self.fair.find_map(|index| slots[index].take())
+        // Neither lane holds every target: the priority lane leaves quiet DMs to
+        // the fair lane, and the fair lane leaves unfollowed threads to it.
+        let (lane, other) = if self.priority_turn {
+            (&mut self.priority, &mut self.fair)
+        } else {
+            (&mut self.fair, &mut self.priority)
+        };
+        lane.find_map(|index| slots[index].take())
+            .or_else(|| other.find_map(|index| slots[index].take()))
     }
 
     /// Give the next draw to the other lane.
@@ -435,6 +445,9 @@ struct RankedTarget {
     target: AccountTarget,
     fair_rank: i64,
     standing: PriorityStanding,
+    /// A public or announcement thread never read, with no Gateway sign that
+    /// the account follows it; the fair lane leaves it out.
+    unfollowed: bool,
 }
 
 /// The priority lane over `ranked`, which is in priority order within each
@@ -481,6 +494,20 @@ const CHECKED_ACTIVITY: &str = "checked(channel_id,through) AS (
     SELECT j.key,CAST(j.value AS INTEGER) FROM account_discovery_checkpoints d,
         json_each(CASE WHEN json_valid(d.state_json) THEN d.state_json ELSE '{}' END,'$.checked') j
     WHERE d.account_user_id=?1 AND d.scope_key='activity-checked-v1')";
+
+/// `followed(channel_id)`: channels the account's Gateway observations show it
+/// follows: those with a read state (it acknowledged them at some point), in
+/// the saved READY observation or in the rows saved since, and threads READY
+/// listed with the account's own thread member; `?1` binds the account.
+const FOLLOWED_CHANNELS: &str = "followed(channel_id) AS (SELECT id FROM (
+        SELECT json_extract(e.value,'$.channel_id') AS id FROM account_observations a,
+            json_each(CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{}' END,'$.read_states') e
+        WHERE a.account_user_id=?1 AND e.type='object'
+        UNION SELECT json_extract(e.value,'$.id') FROM account_observations a,
+            json_each(CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{}' END,'$.channels') e
+        WHERE a.account_user_id=?1 AND e.type='object' AND json_type(e.value,'$.member')='object'
+        UNION SELECT channel_id FROM gateway_read_states WHERE account_user_id=?1)
+    WHERE typeof(id)='text')";
 
 const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
     SELECT t.channel_id,t.channel_id,COALESCE(t.guild_id,c.guild_id),COALESCE(t.parent_id,c.parent_id) FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id WHERE t.account_user_id=?1
@@ -927,21 +954,28 @@ impl Store {
     ///   - Unseen activity: a target already read whose known last message is
     ///     newer than both the newest message held and the activity a page
     ///     reaching the newest message looked for. A target never read counts as
-    ///     unseen only when a Gateway session event reported activity on it above
-    ///     the activity a page already looked for; other never-read targets are
-    ///     left to the fair lane's never-attempted-first order.
+    ///     unseen only when a Gateway session event (or the mentions inbox poll)
+    ///     reported activity on it above the activity a page already looked for;
+    ///     other never-read targets are left to the fair lane's
+    ///     never-attempted-first order.
     ///   - Direct messages: unseen ones lead, then those whose newest held message
     ///     (known last message, if none is held yet) is within `dm_active_window`
     ///     of `at`, by oldest attempt, because their known activity may not change
     ///     between inventory listings. Other direct messages get no priority turn
     ///     and wait for the fair lane.
     ///   - Targets attempted within the last 15 minutes yield to all others.
-    /// * Fair lane: never-attempted targets first, then the oldest attempts.
+    /// * Fair lane: never-attempted targets first, then the oldest attempts. It
+    ///   leaves out unfollowed threads: public and announcement threads never
+    ///   attempted, with no page saved, and with no read state or own thread
+    ///   member in the account's Gateway observations. Only the priority lane
+    ///   holds them: they are drawn there when they show unseen activity, or
+    ///   once nothing ahead of them in that lane is left.
     ///
     /// The leading lane flips with every recorded attempt, so even one-target rounds
-    /// alternate and priority cannot starve quiet targets. `include` is applied before
-    /// the lanes are built, so a caller's scope does not skew the alternation; it runs
-    /// without the store lock held. Blocked and withheld targets are never due.
+    /// alternate and priority cannot starve quiet targets. A lane with nothing left
+    /// lends its turns to the other. `include` is applied before the lanes are
+    /// built, so a caller's scope does not skew the alternation; it runs without the
+    /// store lock held. Blocked and withheld targets are never due.
     pub fn due_account_schedule(
         &self,
         user: &str,
@@ -955,7 +989,9 @@ impl Store {
             .filter(|item| include(&item.target))
             .collect();
         let priority = priority_order(&ranked);
-        let mut fair: Vec<usize> = (0..ranked.len()).collect();
+        let mut fair: Vec<usize> = (0..ranked.len())
+            .filter(|&index| !ranked[index].unfollowed)
+            .collect();
         fair.sort_by_key(|&index| ranked[index].fair_rank);
         let targets = ranked.into_iter().map(|item| item.target).collect();
         Ok(AccountSchedule::new(
@@ -985,8 +1021,9 @@ impl Store {
         // direct message's activity is its newest held message, or its known one if
         // none is held yet.
         let mut stmt = conn.prepare(&format!(
-            "{WITHHELD_ACCOUNT_TARGETS}, {CHECKED_ACTIVITY}, due AS (
+            "{WITHHELD_ACCOUNT_TARGETS}, {CHECKED_ACTIVITY}, {FOLLOWED_CHANNELS}, due AS (
                 SELECT t.*,COALESCE(c.last_message_id,s.last_message_id) AS known_id,
+                    s.body_last_success_at IS NOT NULL AS page_saved,
                     COALESCE(CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER),0) AS known,
                     MAX(COALESCE(CAST(t.increment_after AS INTEGER),0),COALESCE(CAST(s.last_synced_message_id AS INTEGER),0)) AS held,
                     COALESCE(k.through,0) AS checked_through,
@@ -1001,10 +1038,13 @@ impl Store {
              classified AS (SELECT *,(held>0 AND known>MAX(held,checked_through)) OR (held=0 AND observed>checked_through) AS unseen,
                     kind IN (1,3) AS dm,
                     COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0) AS recent,
-                    COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active
+                    COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active,
+                    kind IN (10,11) AND last_attempt_at IS NULL AND NOT page_saved AND held=0
+                        AND channel_id NOT IN (SELECT channel_id FROM followed) AS unfollowed
                 FROM (SELECT *,CASE WHEN held>0 THEN held ELSE known END AS activity FROM due))
              SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id),known_id,
-                CASE WHEN dm AND NOT (unseen OR active) THEN 4 WHEN recent THEN 3 WHEN dm THEN 0 WHEN unseen THEN 1 ELSE 2 END
+                CASE WHEN dm AND NOT (unseen OR active) THEN 4 WHEN recent THEN 3 WHEN dm THEN 0 WHEN unseen THEN 1 ELSE 2 END,
+                unfollowed
              FROM classified
              ORDER BY recent,NOT dm,unseen DESC,
                 CASE WHEN dm AND NOT unseen THEN last_attempt_at IS NOT NULL END,
@@ -1020,6 +1060,7 @@ impl Store {
                     target,
                     fair_rank: row.get(TARGET_COLUMN_COUNT)?,
                     standing: PriorityStanding::from_code(row.get(TARGET_COLUMN_COUNT + 2)?),
+                    unfollowed: row.get(TARGET_COLUMN_COUNT + 3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1207,7 +1248,8 @@ pub(crate) fn enroll_target(
 mod tests {
     use super::*;
     use crate::sqlite::Store;
-    use discord_api::types::Channel;
+    use discord_api::account_observation::{AccountObservation, ReadStateObservation};
+    use discord_api::types::{Channel, ThreadMember};
 
     fn channel(id: &str) -> Channel {
         serde_json::from_value(serde_json::json!({"id":id,"type":0,"guild_id":"42"})).unwrap()
@@ -2950,6 +2992,300 @@ mod tests {
         schedule.pass_turn();
         assert_eq!(schedule.next_in_turn().unwrap().channel_id, "40");
         assert!(schedule.next_in_turn().is_none());
+    }
+
+    /// The fair lane at `at`, in order.
+    fn fair_ids(store: &Store, at: &str) -> Vec<String> {
+        let schedule = store
+            .due_account_schedule("me", at, ANY_TIME, |_| true)
+            .unwrap();
+        schedule
+            .fair
+            .clone()
+            .map(|index| schedule.slots[index].as_ref().unwrap().channel_id.clone())
+            .collect()
+    }
+
+    fn thread(id: &str, kind: i32, parent: &str) -> Channel {
+        Channel {
+            parent_id: Some(parent.into()),
+            ..listed(id, Some("42"), kind, Some("900"))
+        }
+    }
+
+    fn enroll(store: &Store, at: &str, targets: &[Channel]) {
+        store.begin_account_inventory("me", "g", at).unwrap();
+        for channel in targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", targets, at)
+            .unwrap();
+    }
+
+    #[test]
+    fn never_read_public_threads_nobody_follows_are_left_out_of_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                listed("11", Some("42"), 2, None),
+                listed("12", Some("42"), 5, None),
+                listed("13", Some("42"), 13, None),
+                listed("14", None, 1, None),
+                listed("15", None, 3, None),
+                thread("20", 11, "10"),
+                thread("21", 10, "12"),
+                thread("22", 12, "10"),
+            ],
+        );
+        // Text, voice, announcement, stage, DM, group DM and the private thread.
+        assert_eq!(
+            fair_ids(&store, at),
+            ["10", "11", "12", "13", "14", "15", "22"]
+        );
+        // Out of the fair lane, not out of the ledger or the round's candidates.
+        assert_eq!(store.account_targets("me").unwrap().len(), 9);
+        let schedule = store
+            .due_account_schedule("me", at, ANY_TIME, |_| true)
+            .unwrap();
+        assert_eq!(schedule.len(), 9);
+        assert_eq!(schedule.outside_fair_lane(), 2);
+    }
+
+    #[test]
+    fn threads_read_before_keep_their_place_in_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+                thread("21", 11, "10"),
+                thread("22", 10, "10"),
+                thread("23", 11, "10"),
+            ],
+        );
+        // 20 by an account round; 21 and 22 on request (`read_thread`,
+        // `start_sync`), which save a page, empty or not.
+        store
+            .record_account_attempt("me", "20", "2026-02-01T00:00:00Z")
+            .unwrap();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "600", "channel_id": "21", "author": {"id": "8"},
+            "content": "x", "timestamp": "2026-02-01T00:00:00Z"
+        }))
+        .unwrap();
+        store
+            .save_body_page("21", &[message], None, "2026-02-01T00:00:00Z", false)
+            .unwrap();
+        store
+            .save_body_page("22", &[], None, "2026-02-01T00:00:00Z", false)
+            .unwrap();
+        // Never attempted first, then the oldest attempt.
+        assert_eq!(fair_ids(&store, at), ["10", "21", "22", "20"]);
+    }
+
+    fn read_state(id: &str, at: &str) -> ReadStateObservation {
+        ReadStateObservation {
+            channel_id: id.into(),
+            last_read_message_id: Some("1".into()),
+            discord_mention_count: Some(0),
+            observed_at: at.into(),
+            version: None,
+            availability: "available".into(),
+            reason: None,
+        }
+    }
+
+    fn ready(user: &str, at: &str, read: &[&str], channels: Vec<Channel>) -> AccountObservation {
+        AccountObservation {
+            account_user_id: user.into(),
+            observed_at: at.into(),
+            version: None,
+            partial: false,
+            read_states: read.iter().map(|id| read_state(id, at)).collect(),
+            channels,
+            inventory_complete: false,
+            inventory_errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn threads_the_gateway_shows_the_account_follows_stay_in_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+                thread("21", 11, "10"),
+                thread("22", 10, "10"),
+                thread("23", 11, "10"),
+                thread("24", 11, "10"),
+                thread("25", 11, "10"),
+            ],
+        );
+        let joined = Channel {
+            member: Some(ThreadMember {
+                user_id: Some("me".into()),
+                join_timestamp: Some("2026-01-01T00:00:00Z".into()),
+                ..ThreadMember::default()
+            }),
+            ..thread("22", 10, "10")
+        };
+        // 20: a READY read state. 22: READY lists it with the account's own
+        // thread member; 23 only as a thread READY lists.
+        store
+            .save_account_observation(&ready(
+                "me",
+                "2026-02-01T00:00:00Z",
+                &["20"],
+                vec![joined, thread("23", 11, "10")],
+            ))
+            .unwrap();
+        // 21: a read state saved since READY, beside it.
+        store
+            .save_read_state_rows(
+                "me",
+                &[read_state("21", "2026-02-02T00:00:00Z")],
+                "2026-02-02T00:00:00Z",
+            )
+            .unwrap();
+        // 24: another account's read state.
+        store
+            .save_account_observation(&ready("other", "2026-02-01T00:00:00Z", &["24"], vec![]))
+            .unwrap();
+        assert_eq!(fair_ids(&store, at), ["10", "20", "21", "22"]);
+    }
+
+    #[test]
+    fn an_unreadable_observation_shows_nothing_followed_and_stops_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+            ],
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_observations(account_user_id,observed_at,observation_json) VALUES('me',?1,'not json')",
+                [at],
+            )
+            .unwrap();
+        assert_eq!(fair_ids(&store, at), ["10"]);
+    }
+
+    #[test]
+    fn a_thread_found_in_a_starter_message_stays_out_of_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(&store, at, &[listed("100", Some("42"), 0, Some("600"))]);
+        let starter: Message = serde_json::from_value(serde_json::json!({
+            "id": "550", "channel_id": "100",
+            "author": {"id": "7", "username": "alice"},
+            "content": "starts a thread", "timestamp": "2026-01-01T00:00:00.000000+00:00",
+            "thread": {"id": "700", "type": 11, "parent_id": "100", "last_message_id": "990"},
+        }))
+        .unwrap();
+        store
+            .save_account_page(
+                "me",
+                "100",
+                &[starter],
+                &TargetCheckpoint {
+                    backfill_before: Some("550".into()),
+                    increment_after: Some("600".into()),
+                    checked_at: "2026-02-01T00:00:00Z".into(),
+                    next_check_at: None,
+                    history_status: "partial".into(),
+                    next_direction: "incremental".into(),
+                    page_interval: None,
+                    activity_checked_through: None,
+                },
+            )
+            .unwrap();
+        assert!(store
+            .account_targets("me")
+            .unwrap()
+            .iter()
+            .any(|target| target.channel_id == "700"));
+        assert!(store.get_message("550").unwrap().is_some());
+        assert_eq!(fair_ids(&store, at), ["100"]);
+        // The priority lane keeps it in its tail, after every other group.
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW), ["700", "100"]);
+    }
+
+    #[test]
+    fn an_unfollowed_thread_with_unseen_activity_is_drawn_in_the_next_round_at_either_parity() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        let mut targets = vec![thread("20", 11, "10")];
+        targets.extend((30..40).map(|id| listed(&id.to_string(), Some("42"), 0, Some("990"))));
+        enroll(&store, at, &targets);
+        // The mentions inbox poll raised it.
+        store
+            .raise_channel_activity("me", &[("20".into(), "950".into())], at)
+            .unwrap();
+        assert!(!fair_ids(&store, at).contains(&"20".to_owned()));
+        let first_two = |store: &Store| -> Vec<String> {
+            store
+                .due_account_schedule("me", at, ANY_TIME, |_| true)
+                .unwrap()
+                .take(2)
+                .map(|target| target.channel_id)
+                .collect()
+        };
+        assert_eq!(first_two(&store), ["20", "30"]);
+        store
+            .record_account_attempt("me", "39", "2026-02-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(first_two(&store), ["30", "20"]);
+    }
+
+    #[test]
+    fn a_lane_with_nothing_left_lends_its_turn_to_the_other() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+            ],
+        );
+        // A round scoped to the thread alone, as `channel_ids` asks.
+        let scoped = |store: &Store| -> Vec<String> {
+            store
+                .due_account_schedule("me", at, ANY_TIME, |target| target.channel_id == "20")
+                .unwrap()
+                .map(|target| target.channel_id)
+                .collect()
+        };
+        assert_eq!(scoped(&store), ["20"], "a priority turn");
+        store
+            .record_account_attempt("me", "10", "2026-02-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            scoped(&store),
+            ["20"],
+            "a fair turn the fair lane cannot use"
+        );
     }
 
     #[test]

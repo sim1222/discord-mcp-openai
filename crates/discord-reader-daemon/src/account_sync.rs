@@ -1010,6 +1010,7 @@ async fn run_round(
         .targets(&job.account_user_id, &at, &options.scope, ranking)
         .await?;
     let candidates = schedule.len();
+    let outside_fair_lane = schedule.outside_fair_lane();
     let mut body_budget = HttpAttemptBudget::new(options.max_body_http_requests);
     let mut selected = 0;
     let mut failures = Vec::new();
@@ -1239,6 +1240,7 @@ async fn run_round(
     }
     job.updated_at = now_iso();
     job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
+    job.progress["candidate_targets_outside_fair_lane"] = json!(outside_fair_lane);
     job.progress["withheld_count"] = json!(withheld_targets.len());
     job.progress["withheld_targets"] = json!(withheld_targets.iter().take(20).collect::<Vec<_>>());
     job.progress["withheld_omitted"] = json!(withheld_targets.len().saturating_sub(20));
@@ -1260,6 +1262,7 @@ async fn run_round(
         job_id = job.job_id.as_str(),
         status = job.status.as_str(),
         candidates,
+        outside_fair_lane,
         attempted,
         succeeded = saved,
         failed = failures.len(),
@@ -2888,6 +2891,82 @@ pub(crate) mod tests {
             run_round(&state, &source, job, &options).await.unwrap();
         }
         assert_eq!(*source.0.lock().unwrap(), vec!["10", "30", "10", "30"]);
+    }
+
+    /// A text channel and a public thread nobody follows, neither read yet.
+    fn text_channel_and_unfollowed_thread() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channels = [
+            Channel {
+                id: "10".into(),
+                guild_id: Some("40".into()),
+                kind: 0,
+                last_message_id: Some("900".into()),
+                ..Default::default()
+            },
+            Channel {
+                id: "20".into(),
+                guild_id: Some("40".into()),
+                parent_id: Some("10".into()),
+                kind: 11,
+                last_message_id: Some("800".into()),
+                ..Default::default()
+            },
+        ];
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01")
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn a_round_naming_an_unfollowed_thread_reads_it_whichever_lane_leads() {
+        for fair_leads in [false, true] {
+            let store = text_channel_and_unfollowed_thread();
+            if fair_leads {
+                store
+                    .record_account_attempt("9", "10", "2026-01-02T00:00:00Z")
+                    .unwrap();
+            }
+            let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+            let source = RecordingSource(Mutex::new(vec![]));
+            let options = AccountSyncOptions {
+                max_targets: 1,
+                page_size: 1,
+                refresh_inventory: false,
+                scope: AccountScope {
+                    channel_ids: Some(vec!["20".into()]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut job = job();
+            job.account_user_id = "9".into();
+            run_round(&state, &source, job, &options).await.unwrap();
+            assert_eq!(
+                *source.0.lock().unwrap(),
+                ["20"],
+                "fair leads: {fair_leads}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_round_reports_the_candidates_the_fair_lane_leaves_out() {
+        let store = text_channel_and_unfollowed_thread();
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+        let source = RecordingSource(Mutex::new(vec![]));
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let report = run_round(&state, &source, job, &pages_of(1)).await.unwrap();
+        assert_eq!(report.progress["candidate_targets"], 2);
+        assert_eq!(report.progress["candidate_targets_outside_fair_lane"], 1);
     }
 
     #[tokio::test]

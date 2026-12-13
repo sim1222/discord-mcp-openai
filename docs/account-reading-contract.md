@@ -19,7 +19,10 @@ results. `discord_guild_badge_count` remains null with
 `browser_aggregation_not_reproduced`.
 
 **Known targets receive initial pages and resumable history without activity-based
-starvation. Exhaustive account completion is not proven.** Discovery refreshes
+starvation, except unfollowed threads: account rounds read those only when they
+show unseen activity (such as a mention) or when a caller names them (see
+"Account inventory interruption and round ordering"). Exhaustive account
+completion is not proven.** Discovery refreshes
 all returned guilds, DMs/group DMs and their channels. Guild enumeration pages until
 a confirmed short terminal page and records exhaustion or a remaining cursor;
 parent thread search lists archived threads only (the web client's form), advances
@@ -644,7 +647,8 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
     whose newest held message (for a DM never read, its known `last_message_id`)
     is within the last 7 days, which take turns by oldest attempt, since without the Gateway their known activity changes only
     with the inventory. Other DMs get no priority turn: the fair lane reads them.
-    When the priority lane has no target left, its turns draw from the fair lane.
+    When the priority lane has no target left, its turns draw from the fair lane,
+    and the other way round.
   - Unseen activity means a target already read whose known `last_message_id`
     is newer than both the newest message held (the larger of the target's
     `increment_after` and the channel's `last_synced_message_id`) and the
@@ -652,9 +656,22 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
     covers a `last_message_id` naming a deleted message. It is kept per account
     under the key `activity-checked-v1` in `account_discovery_checkpoints`; no
     schema change. An unreadable record is treated as empty and rebuilt.
-  - Never-read targets, such as threads found in starter messages, are not
-    unseen; the fair lane reads them first.
-- **Fair lane**: untouched targets first, then the oldest attempt sequence.
+  - Never-read targets are not unseen, unless a Gateway session event or the
+    mentions inbox poll raised their activity. Never-read channels are left to
+    the fair lane, which reads them first; unfollowed threads are not in it.
+- **Fair lane**: untouched targets first, then the oldest attempt sequence,
+  without **unfollowed threads** (since revision 13). An unfollowed thread is a
+  public or announcement thread (type 11 or 10) that no round attempted, of
+  which no page was saved by any reader, and for which the account's retained
+  Gateway observations hold neither a read state (the saved READY or rows saved
+  since) nor the account's own thread member (a thread READY listed). Private
+  threads, channels, DMs and threads read before keep their place. Unfollowed
+  threads stay in the ledger and in the priority lane, so they are read when
+  they show unseen activity, when nothing ahead of them is left there, or when a
+  round's scope names them; `read_thread`, `list_threads` and `start_sync` are
+  unaffected. No request asks Discord about thread membership. The round's
+  progress reports how many candidates the fair lane left out as
+  `candidate_targets_outside_fair_lane`.
 
 A target taken by one lane is skipped by the other. The turn passes to the other lane
 only after a target is attempted: a candidate withheld at execution time (for example,
@@ -1177,6 +1194,10 @@ make revision 13:
   identical read made within 10 s from memory, with `source: "cache"`,
   `stale: false`, `cache_reason: "answered_within_window"` and
   `answered_ms_ago`. Only `stale: true` marks a fallback.
+- The fair lane of `start_account_sync` leaves out unfollowed threads (see
+  "Account inventory interruption and round ordering"), and the round's
+  progress adds `candidate_targets_outside_fair_lane`. Known targets are no
+  longer all promised a background read.
 
 ### Traffic policy switches
 

@@ -282,8 +282,9 @@ goal, ranked by value per request:
    lane's never-attempted-first order (they would still be read on request, or
    once a mention or starter message points at them) shrinks the fair
    lane's cycle from over a year to about 60 days for the remaining ~15,000
-   targets. Costs no request. **Not done**: it changes the ranking query and
-   the account contract.
+   targets. Costs no request. **Done on this branch (§7.6)**, approved by the
+   owner on 2026-12-13. About 60 days holds only on a 30-minute schedule; the
+   observed schedule is every ~6 h, where it is about two years.
 3. **The inbox's channel batch** [L]: at most 5 channel reads a batch, 1.5 s
    apart, `limit=50`, skipping channels whose last message is more than a week
    old. The web client picks the channels from its read states, which REST
@@ -312,7 +313,7 @@ goal, ranked by value per request:
 | G4 | Repeated identical reads each go to Discord; identical concurrent requests are all sent | **Medium** | Fixed: coalescing and a freshness window (§7.2) |
 | G5 | Reply previews multiply each read up to 6× | **Medium** | Bounded by the budget; left otherwise (§8) |
 | G6 | The Gateway hold reads like a rejected token (M1); a client may push the operator to rotate a healthy token | **Medium** (indirect) | Fixed (§7.3) |
-| G7 | New messages reach the cache hours to years late (§5); mentions in threads effectively never | Correctness | Mentions: fixed by the inbox poll (§7.4). Channel and thread activity: proposals only (§5) |
+| G7 | New messages reach the cache hours to years late (§5); mentions in threads effectively never | Correctness | Mentions: fixed by the inbox poll (§7.4). The fair lane leaves out threads nobody follows (§7.6). Other channel and thread activity: proposals only (§5) |
 | G8 | Read state reported as supported while never current (M2) | Correctness | Fixed in capabilities (§7.3) |
 | G9 | `get_message_raw` and `get_attachment` have no cached fallback (M5) | Correctness | Left (§8) |
 
@@ -321,7 +322,8 @@ goal, ranked by value per request:
 Commits after `01c65b8` (this audit), in order: `5d25b2e`, `59828af`,
 `9d94852`, `6522b2b`, `dd9acf7`, the freshness window (`b903b83`), then
 the mentions inbox poll with these two sections (`bebaeeb`) and its
-exclusion, scope and deadline fixes (the commit after it). Tool contract revision 13 carries the visible changes
+exclusion, scope and deadline fixes (the commit after it), then the fair
+lane without unfollowed threads (§7.6). Tool contract revision 13 carries the visible changes
 ([account-reading-contract.md](account-reading-contract.md), "Revision 13
 notes").
 
@@ -477,6 +479,151 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
     built with the budget (`the_daemons_discord_client_runs_under_the_request_budget`),
     `DISCORD_MENTIONS_INBOX` parsing.
 
+### 7.6 The fair lane leaves out threads nobody follows (G7, proposal 2)
+
+The owner decided on 2026-12-13: threads they have not joined and never
+read are not worth reading; mentions and channels that turn unread are what
+matter. Specified in [traffic-policy.md](traffic-policy.md), "Fair lane,
+now".
+
+- **The rule.** The fair lane leaves out **unfollowed threads**: public and
+  announcement threads (types 11 and 10) that no round attempted, no reader
+  saved a page of, and the account's Gateway observations show no read state
+  or own thread membership for. Every other target keeps its place: channels
+  of every kind, DMs, group DMs, private threads (type 12), and threads read
+  before.
+- **Only the ranking changes.** No target is deleted and nothing is written.
+  The ranking query decides each round, so a later READY or a saved page
+  brings a thread back.
+- **What still reads them.**
+  - A mention: the inbox poll (§7.4) raises the thread's activity and
+    enrolls an unknown one; the priority lane reads it in the same round, as
+    before.
+  - The priority lane's "everything else" group, once DMs and unseen
+    activity leave a turn free (they did not, on 2026-12-12: 19 active DMs
+    for 5 priority turns).
+  - A round scoped by `channel_ids`: a lane with nothing left now lends its
+    turns to the other lane, so the named thread is read whichever lane
+    leads. Without that, a fair turn would find the fair lane empty and end
+    the round.
+  - `read_thread`, `list_threads`, `start_sync` with `channel_ids`, and the
+    live message tools are untouched. A page they save makes the thread read.
+- **Report.** The round's progress adds `candidate_targets_outside_fair_lane`
+  (revision 13, not yet deployed).
+- **Cost.** No request. About 0.1 s more per ranking at 140,000 targets.
+
+**"Joined" evidence in the store.**
+
+- `gateway_read_states` (schema v8) is not where a READY's read states go. A
+  READY is saved whole in `account_observations.observation_json`:
+  - `$.read_states` holds READY's `read_state.entries` of type 0 (channel id,
+    ack position, mention count);
+  - `$.channels` holds READY's guild channels and `guilds[].threads`, each
+    with its thread `member` when READY sent one.
+
+  `gateway_read_states` holds only the rows a persistent session saved after
+  its READY, and a newer full save deletes them.
+- Two signs are used, from both tables:
+  - a read state for the thread: the account acknowledged it at least once
+    ("has read");
+  - READY listing the thread with the account's own `member`: the web client
+    counts a thread as joined when `ThreadMemberStore.joinTimestamp` is set
+    (module 863005, [browser-api-evidence.md](browser-api-evidence.md),
+    "Exact active joined thread evidence").
+- Not usable:
+  - `channels`: no membership column, and `persist_channel` drops `member`;
+  - `account_targets`: it does not record where a thread came from;
+  - `gateway_channel_activity`: it records activity, not membership. It is
+    already what makes a mentioned thread unseen.
+- **Unverified [I].** Whether READY carries read states for archived threads
+  is not established (browser-api-evidence.md, "Not verified"), and no
+  production READY was read for this change.
+- **Production is unknown.** Whether the 17:38 UTC READY on 2026-12-12 was
+  saved, and how many threads it covers, could not be checked from here.
+  Nothing asks Discord for membership: no `thread-members/@me`, no per-thread
+  GET. A read-only count on the production database:
+
+  ```sql
+  WITH followed(id) AS (
+    SELECT json_extract(e.value,'$.channel_id') FROM account_observations a,
+      json_each(a.observation_json,'$.read_states') e
+    UNION SELECT json_extract(e.value,'$.id') FROM account_observations a,
+      json_each(a.observation_json,'$.channels') e
+      WHERE json_type(e.value,'$.member')='object'
+    UNION SELECT channel_id FROM gateway_read_states)
+  SELECT t.kind, COUNT(*) FROM account_targets t
+  WHERE t.kind IN (10,11) AND t.last_attempt_at IS NULL
+    AND t.channel_id IN (SELECT id FROM followed)
+  GROUP BY t.kind;
+  ```
+
+  `SELECT account_user_id, observed_at FROM account_observations` shows
+  which READY that is. The first round after the deploy reports the result
+  as `candidate_targets_outside_fair_lane`.
+
+**How late a new message reaches the cache, before and after.**
+
+- **The schedule.** The MCP clients were observed to call one
+  `start_account_sync` about every 6 hours (23:37 and 05:40 UTC on
+  2026-12-12/13), not every 30 minutes as §5 assumed. Both are shown.
+- **The arithmetic.** The default `max_targets=10` gives the fair lane about
+  5 targets a round: 240 a day at 30 minutes, 20 a day at 6 hours. Counts
+  are production's on 2026-12-12, with no READY evidence assumed:
+
+| | Before | After |
+|---|---|---|
+| Targets in the fair lane | 139,439 | 13,772 (12,291 channels, DMs and private threads; 1,481 threads read before) |
+| Never attempted among them | 137,692 | 12,025 |
+| Left out | 0 | 125,667 public and announcement threads |
+
+| Where the new message is | What reads it | 30-minute schedule | 6-hour schedule |
+|---|---|---|---|
+| A mention of the account anywhere | The inbox poll before the round, then the priority lane in the same round | next round, ≤ 30 min (unchanged) | next round, ≤ 6 h (unchanged) |
+| A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM | 3–3.5 h (unchanged) | 36–42 h (unchanged) |
+| A quieter DM | The next DM list (≤ 24 h) raises its activity; then the priority lane | ≤ about 24.5 h (unchanged) | ≤ about 30 h (unchanged) |
+| A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
+| A guild channel never read | Fair lane, behind the never-attempted backlog | was ≤ 574 days (1.6 years), now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
+| A thread read before | Fair lane, behind the backlog, then by oldest attempt; nothing raises a thread's activity without the Gateway | was about 581 days, now about **57 days** | was about 19 years, now about **690 days** |
+| A thread never read that READY shows followed | Fair lane, behind the never-attempted backlog | was ≤ 574 days, now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
+| A thread nobody follows (never read, no READY sign), including a new one found by its starter message | A mention, an explicit tool call, or a free priority turn | was ≤ 574 days, now **only when mentioned or asked for** | was ≤ 19 years, now **only when mentioned or asked for** |
+| A forum or media post | Invisible until archived; with thread discovery off, after that too | never (unchanged) | never (unchanged) |
+
+- **On a 6-hour schedule the fair lane does not deliver.** About 600 days
+  to read every channel once is not a freshness path. What reaches the
+  cache in useful time is mentions (≤ 6 h), active DMs (≤ 2 days) and the
+  explicit tools. Proposal 2 is still the cheapest gain: it removes 90 % of
+  the queue for no request.
+- **A larger round shortens it linearly.** `max_targets=25` (the ceiling)
+  gives 12–13 fair turns a round. The never-read backlog then takes about 20
+  days and a revisit about 23 on a 30-minute schedule, about 240 and 275 days
+  on a 6-hour one. It costs up to 15 more page requests a round.
+- The starter message of a new thread is on its parent's page, so it is
+  cached whenever the parent is read. Only the thread's later messages wait.
+
+**Tests added.**
+
+- `discord-store` (`account.rs`):
+  - `never_read_public_threads_nobody_follows_are_left_out_of_the_fair_lane`:
+    types 11 and 10 out; 0, 2, 5, 13, 1, 3 and 12 in; the ledger and the
+    candidates unchanged;
+  - `threads_read_before_keep_their_place_in_the_fair_lane`: a round's
+    attempt, a saved page, and a saved empty page;
+  - `threads_the_gateway_shows_the_account_follows_stay_in_the_fair_lane`:
+    a READY read state, a read state saved since, a READY thread with the
+    account's own member, each alone; a listed thread without a member and
+    another account's read state do not count;
+  - `an_unreadable_observation_shows_nothing_followed_and_stops_nothing`;
+  - `a_thread_found_in_a_starter_message_stays_out_of_the_fair_lane`: the
+    ledger row and the starter message kept, the priority lane's tail;
+  - `an_unfollowed_thread_with_unseen_activity_is_drawn_in_the_next_round_at_either_parity`;
+  - `a_lane_with_nothing_left_lends_its_turn_to_the_other`.
+- `discord-reader-daemon`:
+  - `a_round_naming_an_unfollowed_thread_reads_it_whichever_lane_leads`;
+  - `the_round_reports_the_candidates_the_fair_lane_leaves_out`;
+  - `a_mention_in_a_thread_nobody_follows_is_read_in_the_same_round`: the
+    poll enrolls the unknown thread, and a 2-target round among 20 never-read
+    targets reads it.
+
 ## 8. Gaps left, and why
 
 | Gap | State | Why it is left |
@@ -484,7 +631,7 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
 | G2: `start_sync` and `start_account_sync` can still be restarted back to back | Bounded by the daemon-wide budget: about 330 requests in the first hour, 180 an hour sustained. Tool calls keep a floor of 3 tokens, not a share of the refill | The budget already makes a restart loop cost what one long job costs. Spacing between jobs would add a second rule without lowering the bound |
 | G3: `list_guilds`, `get_message_events`, `list_channels` and a stale `get_member` still send Tier A/B requests on every call | Rate-bounded only | Caching them is a contract change: `list_guilds` and `list_channels` are live reads by contract. The natural next step is the `list_dms` treatment, an answer from the cache within the inventory interval |
 | G5: reply previews add up to 5 lookups a read | Each lookup goes through the budget; the 10 s freshness window repeats none | Previews are a documented feature. Cache-only previews, or a smaller cap, change answers |
-| G7 for channels and threads: new messages that mention nobody still reach the cache hours to years late | Unchanged; proposals 2–6 in §5 | Proposal 2, narrowing the fair lane to what the owner reads, costs no request. It changes the ranking and the account contract, so it needs the owner's decision. Proposals 4–6 are not web-like or are blocked on stage 2 |
+| G7 for channels and threads: new messages that mention nobody still reach the cache days to years late | Proposal 2 done (§7.6): about 50 days for a channel never read and 57 for a revisit on a 30-minute schedule, about 600 and 690 days on the observed 6-hour one. Threads nobody follows are read only when mentioned or asked for. Proposals 4–6 left | Nothing left in REST is both web-like and cheap: proposals 4–6 are not web-like or are blocked on stage 2. On a 6-hour schedule the fair lane is too slow to matter; mentions (§7.4) and the explicit tools carry the freshness. A faster schedule or a larger `max_targets` (ceiling 25) shortens it linearly, at a cost in requests |
 | G9 / M5: `get_message_raw` and `get_attachment` have no cached fallback | Unchanged | It needs a decision on what a cached raw answer may claim; not traffic |
 | M3: activity-based answers lag by up to a day, and the lag is not stated | Unchanged; for mentions, the inbox poll closes it | Stating the lag needs a per-channel "last checked" in `list_changed_channels`, a contract change |
 | Freshness window covers three page reads only | `get_message`, `message_context`, `read_thread` and `list_threads` still send each call, through the budget and coalescing | These have cursors or compound answers whose repetition the audit did not measure. The page reads were the loop pattern in §2 |

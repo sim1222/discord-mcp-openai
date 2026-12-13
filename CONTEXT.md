@@ -151,6 +151,13 @@ never-read target where the **persistent session** saw a message newer than
 any such page. In the priority lane it takes turns with active DMs.
 _Avoid_: unread (that is the account's read state)
 
+**Unfollowed thread**:
+A public or announcement thread no reader has read, for which the account's
+retained Gateway observations hold neither a read state nor the account's
+own thread membership. The fair lane leaves it out; it stays a target, and is
+read when it shows **unseen activity** (such as a mention) or on request.
+_Avoid_: unjoined thread (membership is not asked for, only inferred), ignored thread
+
 **Inventory**:
 What the account can see, as read from Discord's listings: its guilds, each
 guild's channels, and its DM channels. It says where messages may be, not what
