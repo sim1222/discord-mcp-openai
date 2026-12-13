@@ -21,9 +21,19 @@ fn page(newest: u64, count: u64, channel: &str) -> Vec<Message> {
         .collect()
 }
 
+/// Messages that each carry a `mentions` field.
+impl From<Vec<Message>> for InboxPage {
+    fn from(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            without_mentions_field: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FakeInbox {
-    pages: Mutex<VecDeque<Result<Vec<Message>, MentionsPageError>>>,
+    pages: Mutex<VecDeque<Result<InboxPage, MentionsPageError>>>,
     asked: Mutex<Vec<(Option<String>, std::time::Instant)>>,
     channels: Mutex<HashMap<String, Result<Channel, ChannelLookupError>>>,
     looked_up: Mutex<Vec<String>>,
@@ -35,7 +45,25 @@ struct FakeInbox {
 impl FakeInbox {
     fn with_pages(pages: Vec<Vec<Message>>) -> Self {
         Self {
-            pages: Mutex::new(pages.into_iter().map(Ok).collect()),
+            pages: Mutex::new(
+                pages
+                    .into_iter()
+                    .map(|page| Ok(InboxPage::from(page)))
+                    .collect(),
+            ),
+            ..Self::default()
+        }
+    }
+
+    /// Pages as Discord would send them, parsed as the poll parses them.
+    fn with_raw_pages(pages: Vec<Value>) -> Self {
+        Self {
+            pages: Mutex::new(
+                pages
+                    .into_iter()
+                    .map(|page| Ok(InboxPage::parse(page).unwrap()))
+                    .collect(),
+            ),
             ..Self::default()
         }
     }
@@ -52,7 +80,7 @@ impl FakeInbox {
 
 #[async_trait::async_trait]
 impl MentionsSource for FakeInbox {
-    async fn page(&self, before: Option<&str>) -> Result<Vec<Message>, MentionsPageError> {
+    async fn page(&self, before: Option<&str>) -> Result<InboxPage, MentionsPageError> {
         self.asked
             .lock()
             .unwrap()
@@ -64,7 +92,7 @@ impl MentionsSource for FakeInbox {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Ok(Vec::new()))
+            .unwrap_or_else(|| Ok(InboxPage::from(Vec::new())))
     }
 
     async fn channel(&self, channel_id: &str) -> Result<Channel, ChannelLookupError> {
@@ -90,18 +118,57 @@ fn policy() -> MentionsInboxPolicy {
 
 /// A store that knows guild 100's text channel 200 as a target of `ME`.
 fn store_with_channel() -> Arc<Store> {
+    store_with_channels(&["200"])
+}
+
+/// A store that knows guild 100's text channels `ids` as targets of `ME`.
+fn store_with_channels(ids: &[&str]) -> Arc<Store> {
     let store = Arc::new(Store::open_in_memory().unwrap());
     store
         .begin_account_inventory(ME, "g", "2026-12-01")
         .unwrap();
-    let channel: Channel =
-        serde_json::from_value(json!({"id":"200","type":0,"guild_id":"100"})).unwrap();
-    // As discovery does: the channel row, then the target.
-    store.upsert_channel(&channel).unwrap();
+    let channels: Vec<Channel> = ids
+        .iter()
+        .map(|id| serde_json::from_value(json!({"id":id,"type":0,"guild_id":"100"})).unwrap())
+        .collect();
+    // As discovery does: the channel rows, then the targets.
+    for channel in &channels {
+        store.upsert_channel(channel).unwrap();
+    }
     store
-        .observe_account_targets(ME, "g", &[channel], "2026-12-01")
+        .observe_account_targets(ME, "g", &channels, "2026-12-01")
         .unwrap();
     store
+}
+
+/// A message by user 8 in `channel` of guild 100 that mentions nobody,
+/// with `fields` set over it.
+fn message(id: u64, channel: &str, fields: Value) -> Message {
+    let mut value = json!({
+        "id": id.to_string(), "channel_id": channel, "guild_id": "100",
+        "author": {"id": "8", "username": "bob"}, "content": "hi",
+        "timestamp": "2026-12-13T00:00:00.000000+00:00", "mentions": [],
+    });
+    let fields = fields.as_object().unwrap().clone();
+    value.as_object_mut().unwrap().extend(fields);
+    serde_json::from_value(value).unwrap()
+}
+
+/// A message by `author` in `channel`, as a reply's embedded target.
+fn by(author: &str, id: u64, channel: &str) -> Value {
+    json!({
+        "id": id.to_string(), "channel_id": channel,
+        "author": {"id": author, "username": "someone"}, "content": "earlier",
+        "timestamp": "2026-12-12T00:00:00.000000+00:00",
+    })
+}
+
+/// The account's unread mentions, channel to message id.
+fn unread_mentions(store: &Store) -> Option<Value> {
+    store
+        .account_discovery_checkpoint(ME, "mentioned-v1")
+        .unwrap()
+        .map(|state| state["mentioned"].clone())
 }
 
 fn state(store: &Store) -> Value {
@@ -589,15 +656,213 @@ async fn an_uncached_channel_an_exclusion_already_withholds_is_not_looked_up() {
     assert!(!held(&store, 900));
 }
 
+#[tokio::test]
+async fn only_a_mention_of_the_account_or_a_reply_to_it_takes_the_lead() {
+    let channels = ["201", "202", "203", "204", "205", "206", "207"];
+    let store = store_with_channels(&channels);
+    let inbox = FakeInbox::with_pages(vec![vec![
+        message(501, "201", json!({"mentions": [{"id": ME}]})),
+        message(502, "202", json!({"mention_roles": ["55"]})),
+        message(
+            503,
+            "203",
+            json!({"mention_everyone": true, "content": "@everyone"}),
+        ),
+        message(
+            504,
+            "204",
+            json!({"mention_everyone": true, "content": "@here"}),
+        ),
+        message(
+            505,
+            "205",
+            json!({"type": 19, "message_reference": {"message_id": "90", "channel_id": "205"},
+                   "referenced_message": by(ME, 90, "205")}),
+        ),
+        message(
+            506,
+            "206",
+            json!({"message_reference": {"type": 1, "message_id": "91", "channel_id": "999"},
+                   "referenced_message": by(ME, 91, "999")}),
+        ),
+        message(
+            507,
+            "207",
+            json!({"type": 19, "mention_everyone": true,
+                   "message_reference": {"message_id": "92", "channel_id": "207"},
+                   "referenced_message": by("8", 92, "207")}),
+        ),
+    ]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert_eq!(
+        unread_mentions(&store),
+        Some(json!({"201": "501", "205": "505"})),
+        "a direct mention and a reply to the account; not a role, @everyone, @here, a forward or a reply to another"
+    );
+    // Every mention is saved and raises its channel's activity, which
+    // `channels_marked` counts.
+    assert_eq!(report["stored"], 7);
+    assert_eq!(report["channels_marked"], 7);
+    let targets = due(&store);
+    for (offset, channel) in channels.iter().enumerate() {
+        assert!(held(&store, 501 + offset as u64));
+        assert_eq!(
+            target(&targets, channel).unwrap().known_activity_id,
+            Some((501 + offset).to_string())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_direct_mention_leads_by_its_own_id_under_a_newer_everyone() {
+    let mentions = || {
+        vec![
+            message(500, "200", json!({"mentions": [{"id": ME}]})),
+            message(600, "200", json!({"mention_everyone": true})),
+        ]
+    };
+    let store = store_with_channel();
+    poll(
+        &FakeInbox::with_pages(vec![mentions()]),
+        &JobCache::new(Arc::clone(&store)),
+        ME,
+        &policy(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unread_mentions(&store), Some(json!({"200": "500"})));
+    let activity = |store: &Store| {
+        target(&due(store), "200")
+            .unwrap()
+            .known_activity_id
+            .clone()
+    };
+    assert_eq!(activity(&store).as_deref(), Some("600"));
+
+    // The cache already holds the direct mention: the newer @everyone
+    // raises the activity but gives no lead.
+    let store = store_with_channel();
+    store.insert_messages(&mentions()[..1]).unwrap();
+    poll(
+        &FakeInbox::with_pages(vec![mentions()]),
+        &JobCache::new(Arc::clone(&store)),
+        ME,
+        &policy(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unread_mentions(&store), None);
+    assert_eq!(activity(&store).as_deref(), Some("600"));
+}
+
+/// Mentions `newest`, `newest - 1`, ... in channel 200, `count` of them,
+/// as Discord would send them, each with a `mentions` field only when
+/// `with_mentions_field`.
+fn raw_page(newest: u64, count: u64, with_mentions_field: bool) -> Value {
+    (0..count)
+        .map(|offset| {
+            let mut message =
+                serde_json::to_value(mention(newest - offset, "200", Some("100"))).unwrap();
+            let fields = message.as_object_mut().unwrap();
+            fields.insert("content".into(), json!("private words"));
+            if !with_mentions_field {
+                fields.remove("mentions");
+            }
+            message
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_counts_its_messages_without_a_mentions_field() {
+    let page = |raw: Value| InboxPage::parse(raw).unwrap().without_mentions_field;
+    assert_eq!(page(raw_page(500, 3, false)), 3);
+    assert_eq!(page(raw_page(500, 3, true)), 0);
+    let mut empty = raw_page(500, 3, true);
+    for message in empty.as_array_mut().unwrap() {
+        message["mentions"] = json!([]);
+    }
+    assert_eq!(page(empty), 0, "an empty array is a field");
+    let mut mixed = raw_page(500, 2, true);
+    mixed
+        .as_array_mut()
+        .unwrap()
+        .extend(raw_page(400, 1, false).as_array().unwrap().clone());
+    assert_eq!(page(mixed), 1);
+    assert!(InboxPage::parse(json!({"message": "not a list"})).is_none());
+}
+
+#[tokio::test]
+async fn pages_without_a_mentions_field_log_one_warning_per_poll_with_counts_only() {
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    poll(
+        &FakeInbox::with_pages(vec![page(100, 25, "200")]),
+        &cache,
+        ME,
+        &policy(),
+    )
+    .await
+    .unwrap();
+    rewind_attempt(&store);
+    let logs = crate::account_sync::tests::LogCapture::start();
+    let inbox = FakeInbox::with_raw_pages(vec![
+        raw_page(987_654_150, 25, false),
+        raw_page(987_654_125, 25, false),
+        raw_page(100, 25, true),
+    ]);
+    let report = poll(&inbox, &cache, ME, &policy()).await.unwrap();
+    assert_eq!(report["pages"], 3);
+    let text = logs.text();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("without a mentions field"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    for field in [
+        "pages=3",
+        "pages_without_mentions_field=2",
+        "messages_without_mentions_field=50",
+    ] {
+        assert!(warnings[0].contains(field), "{field}: {}", warnings[0]);
+    }
+    assert!(warnings[0].contains("WARN"), "{}", warnings[0]);
+    assert!(
+        !text.contains("private words") && !text.contains("987654"),
+        "{text}"
+    );
+    assert_eq!(
+        unread_mentions(&store),
+        Some(json!({"200": "100"})),
+        "without the field, no new mention leads"
+    );
+
+    // A page whose messages carry the field, even an empty one, logs nothing.
+    rewind_attempt(&store);
+    let logs = crate::account_sync::tests::LogCapture::start();
+    let mut empty_field = raw_page(987_654_175, 1, true);
+    empty_field[0]["mentions"] = json!([]);
+    poll(
+        &FakeInbox::with_raw_pages(vec![empty_field]),
+        &cache,
+        ME,
+        &policy(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !logs.text().contains("without a mentions field"),
+        "{}",
+        logs.text()
+    );
+}
+
 #[test]
 fn a_mention_the_cache_already_holds_is_not_marked_again() {
     let store = store_with_channel();
-    let unread = |store: &Store| {
-        store
-            .account_discovery_checkpoint(ME, "mentioned-v1")
-            .unwrap()
-            .map(|state| state["mentioned"].clone())
-    };
+    let unread = unread_mentions;
     let page = [mention(900, "200", Some("100"))];
     save_channel_mentions(&store, ME, "200", &page, "900").unwrap();
     assert_eq!(unread(&store), Some(json!({"200": "900"})));
@@ -782,6 +1047,43 @@ async fn lookups_beyond_the_cap_wait_for_the_next_poll() {
     assert!(!held(&store, 902) && !held(&store, 901));
     // The mark stays below the deferred mentions, so the next poll reads them again.
     assert_eq!(state(&store)["newest_id"], "900");
+}
+
+#[tokio::test]
+async fn a_mention_addressed_to_the_account_takes_a_lookup_before_newer_everyone_mentions() {
+    let store = store_with_channel();
+    let cache = JobCache::new(Arc::clone(&store));
+    // Two unknown threads: 301 with only an @everyone, newer; 302 with a
+    // direct mention.
+    let inbox = FakeInbox::with_pages(vec![vec![
+        message(905, "301", json!({"mention_everyone": true})),
+        message(904, "302", json!({"mentions": [{"id": ME}]})),
+    ]]);
+    for thread in ["301", "302"] {
+        inbox.channels.lock().unwrap().insert(
+            thread.into(),
+            Ok(serde_json::from_value(
+                json!({"id":thread,"type":11,"guild_id":"100","parent_id":"200"}),
+            )
+            .unwrap()),
+        );
+    }
+    let one_lookup = MentionsInboxPolicy {
+        max_channel_lookups: 1,
+        ..policy()
+    };
+    let report = poll(&inbox, &cache, ME, &one_lookup).await.unwrap();
+    assert_eq!(
+        *inbox.looked_up.lock().unwrap(),
+        vec!["302".to_string()],
+        "the addressed mention's channel takes the only lookup"
+    );
+    assert_eq!(report["channels_enrolled"], 1);
+    assert_eq!(report["deferred"], 1);
+    assert!(held(&store, 904) && !held(&store, 905));
+    assert_eq!(unread_mentions(&store), Some(json!({"302": "904"})));
+    // The mark stays below the @everyone, so the next poll reads it again.
+    assert_eq!(state(&store)["newest_id"], "904");
 }
 
 #[tokio::test]

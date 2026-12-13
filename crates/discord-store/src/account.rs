@@ -328,23 +328,39 @@ fn settle_checked_activity(
     Ok(())
 }
 
-/// Due account targets drawn alternately from a priority lane and a fair lane.
+/// Due account targets: unread mentions first, then drawn alternately from a
+/// priority lane and a fair lane.
 ///
-/// Iterating alternates lanes on every item. A caller that may reject candidates
-/// uses [`AccountSchedule::next_in_turn`] and passes the turn only after accepting
-/// one, so a rejected candidate is replaced from the same lane.
+/// Each accepted draw counts as a turn of its lane, a mention as the priority
+/// lane's. The next turn goes to the lane that has had fewer, the leading lane
+/// on a tie, so the fair lane takes back the turns the mentions used before the
+/// lanes alternate again. A caller that may reject candidates uses
+/// [`AccountSchedule::next_in_turn`] and passes the turn only after accepting
+/// one, so a rejected candidate is replaced from the same lane (a mention by
+/// the next mention).
 #[derive(Debug)]
 pub struct AccountSchedule {
     slots: Vec<Option<AccountTarget>>,
+    mentioned: std::vec::IntoIter<usize>,
     priority: std::vec::IntoIter<usize>,
     fair: std::vec::IntoIter<usize>,
+    priority_leads: bool,
     priority_turn: bool,
+    turns: LaneTurns,
     outside_fair_lane: usize,
+}
+
+/// Draws accepted for each lane so far.
+#[derive(Debug, Default)]
+struct LaneTurns {
+    priority: usize,
+    fair: usize,
 }
 
 impl AccountSchedule {
     fn new(
         targets: Vec<AccountTarget>,
+        mentioned: Vec<usize>,
         priority: Vec<usize>,
         fair: Vec<usize>,
         priority_first: bool,
@@ -352,9 +368,12 @@ impl AccountSchedule {
         Self {
             outside_fair_lane: targets.len().saturating_sub(fair.len()),
             slots: targets.into_iter().map(Some).collect(),
+            mentioned: mentioned.into_iter(),
             priority: priority.into_iter(),
             fair: fair.into_iter(),
+            priority_leads: priority_first,
             priority_turn: priority_first,
+            turns: LaneTurns::default(),
         }
     }
 
@@ -374,10 +393,20 @@ impl AccountSchedule {
         self.outside_fair_lane
     }
 
-    /// Next undrawn target from the lane whose turn it is; the turn stays put.
-    /// A lane with nothing left lends the turn to the other one.
+    /// Next undrawn target: an unread mention while any is left, otherwise
+    /// from the lane whose turn it is; the turn stays put. A lane with nothing
+    /// left lends the turn to the other one.
     pub fn next_in_turn(&mut self) -> Option<AccountTarget> {
         let slots = &mut self.slots;
+        if let Some(target) = self.mentioned.find_map(|index| slots[index].take()) {
+            self.priority_turn = true;
+            return Some(target);
+        }
+        self.priority_turn = match self.turns.priority.cmp(&self.turns.fair) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => self.priority_leads,
+            std::cmp::Ordering::Greater => false,
+        };
         // Neither lane holds every target: the priority lane leaves quiet DMs to
         // the fair lane, and the fair lane leaves unfollowed threads to it.
         let (lane, other) = if self.priority_turn {
@@ -389,9 +418,14 @@ impl AccountSchedule {
             .or_else(|| other.find_map(|index| slots[index].take()))
     }
 
-    /// Give the next draw to the other lane.
+    /// Count the accepted draw as its lane's turn: the next draw goes to the
+    /// lane that has had fewer.
     pub fn pass_turn(&mut self) {
-        self.priority_turn = !self.priority_turn;
+        if self.priority_turn {
+            self.turns.priority += 1;
+        } else {
+            self.turns.fair += 1;
+        }
     }
 }
 
@@ -399,7 +433,7 @@ impl AccountSchedule {
 impl From<Vec<AccountTarget>> for AccountSchedule {
     fn from(targets: Vec<AccountTarget>) -> Self {
         let order: Vec<usize> = (0..targets.len()).collect();
-        Self::new(targets, order.clone(), order, true)
+        Self::new(targets, Vec::new(), order.clone(), order, true)
     }
 }
 
@@ -416,9 +450,11 @@ impl Iterator for AccountSchedule {
 /// Where a due target stands in the priority lane; see [`Store::due_account_schedule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityStanding {
+    /// A target with an unread mention, direct messages included.
+    Mentioned,
     /// A direct message with unseen activity, or activity within the window.
     Dm,
-    /// Another target with unseen activity, those with an unread mention first.
+    /// Another target with unseen activity.
     Unseen,
     /// Any other target, most recently active first, unfollowed threads last.
     Rest,
@@ -431,10 +467,11 @@ enum PriorityStanding {
 impl PriorityStanding {
     fn from_code(code: i64) -> Self {
         match code {
-            0 => Self::Dm,
-            1 => Self::Unseen,
-            2 => Self::Rest,
-            3 => Self::Recent,
+            0 => Self::Mentioned,
+            1 => Self::Dm,
+            2 => Self::Unseen,
+            3 => Self::Rest,
+            4 => Self::Recent,
             _ => Self::FairOnly,
         }
     }
@@ -451,11 +488,11 @@ struct RankedTarget {
 }
 
 /// The priority lane over `ranked`, which is in priority order within each
-/// standing (an unread mention first among the unseen): direct messages and
-/// other unseen activity take turns, so direct
-/// messages hold at most half of any prefix, rounded up, while other unseen
-/// activity waits. Whichever runs out first leaves its turns to the other;
-/// the rest and then recent attempts follow. Fair-only targets are left out.
+/// standing: unread mentions first; then direct messages and other unseen
+/// activity take turns, so direct messages hold at most half of any prefix
+/// after the mentions, rounded up, while other unseen activity waits.
+/// Whichever runs out first leaves its turns to the other; the rest and then
+/// recent attempts follow. Fair-only targets are left out.
 fn priority_order(ranked: &[RankedTarget]) -> Vec<usize> {
     let of = |standing: PriorityStanding| {
         ranked
@@ -466,6 +503,7 @@ fn priority_order(ranked: &[RankedTarget]) -> Vec<usize> {
     };
     let (mut dms, mut unseen) = (of(PriorityStanding::Dm), of(PriorityStanding::Unseen));
     let mut order = Vec::with_capacity(ranked.len());
+    order.extend(of(PriorityStanding::Mentioned));
     loop {
         let pair = [dms.next(), unseen.next()];
         if pair.iter().all(Option::is_none) {
@@ -641,7 +679,7 @@ fn ranking_query() -> String {
             FROM (SELECT *,CASE WHEN held>0 THEN held ELSE known END AS activity,
                 mention>MAX(held,checked_through) AS mentioned FROM due))
          SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id),known_id,
-            CASE WHEN dm AND NOT (unseen OR active) THEN 4 WHEN recent THEN 3 WHEN dm THEN 0 WHEN unseen THEN 1 ELSE 2 END,
+            CASE WHEN dm AND NOT (unseen OR active) THEN 5 WHEN recent THEN 4 WHEN mentioned THEN 0 WHEN dm THEN 1 WHEN unseen THEN 2 ELSE 3 END,
             unfollowed
          FROM classified
          ORDER BY recent,NOT dm,unseen DESC,mentioned DESC,
@@ -796,13 +834,13 @@ impl Store {
         self.save_account_discovery_checkpoint(user, MENTIONS_INBOX_KEY, state, at)
     }
 
-    /// Record that the mentions inbox saved `message`, which mentions `user`,
-    /// in `channel`: the channel's target then ranks first among the priority
-    /// lane's unseen targets, until a round reads one page of it, fails it or
-    /// skips it as withheld (see [`Store::forget_mentions`]), or a read holds
-    /// the mention. Only a target a round may read is marked; an older
-    /// mention than the one recorded changes nothing. Rewriting the record
-    /// drops the mentions of channels no longer in the ledger or blocked.
+    /// Record that the mentions inbox saved `message`, addressed to `user`,
+    /// in `channel`: the channel's target is then drawn before either lane's
+    /// turn (see [`Store::due_account_schedule`]), until a round reads one page
+    /// of it, fails it or skips it as withheld (see [`Store::forget_mentions`]),
+    /// or a read holds the mention. Only a target a round may read is marked;
+    /// an older mention than the one recorded changes nothing. Rewriting the
+    /// record drops the mentions of channels no longer in the ledger or blocked.
     pub fn mark_mentioned(
         &self,
         user: &str,
@@ -1138,8 +1176,17 @@ impl Store {
             .collect())
     }
 
-    /// Due targets accepted by `include`, scheduled from two alternating lanes.
+    /// Due targets accepted by `include`: unread mentions first, then two
+    /// alternating lanes.
     ///
+    /// * Mentions: a target holding a mention the mentions inbox saved (see
+    ///   [`Store::mark_mentioned`]) above both the newest message held and the
+    ///   activity a page reaching the newest message looked for, direct
+    ///   messages included. Every one is drawn before either lane's turn, each
+    ///   counted as a priority turn; the fair lane then takes the turns it
+    ///   missed. So the fair lane keeps its share of a round unless the
+    ///   mentions outnumber the priority lane's, and then gets the turns the
+    ///   mentions leave. An attempt within the last 15 minutes still yields.
     /// * Priority lane: direct messages and targets with unseen activity take
     ///   turns, so direct messages hold at most half of the lane's leading turns,
     ///   rounded up, while unseen activity elsewhere waits; whichever runs out
@@ -1151,11 +1198,6 @@ impl Store {
     ///     reported activity on it above the activity a page already looked for;
     ///     other never-read targets are left to the fair lane's
     ///     never-attempted-first order.
-    ///   - Mentions: a target holding a mention the mentions inbox saved (see
-    ///     [`Store::mark_mentioned`]) above both the newest message held and the
-    ///     activity a page reaching the newest message looked for is unseen, and
-    ///     leads the other unseen targets. It still takes turns with direct
-    ///     messages, and an attempt within the last 15 minutes still yields.
     ///   - Direct messages: unseen ones lead, then those whose newest held message
     ///     (known last message, if none is held yet) is within `dm_active_window`
     ///     of `at`, by oldest attempt, because their known activity may not change
@@ -1173,10 +1215,12 @@ impl Store {
     ///   an attempt then brings them into the fair lane.
     ///
     /// The leading lane flips with every recorded attempt, so even one-target rounds
-    /// alternate and priority cannot starve quiet targets. A lane with nothing left
-    /// lends its turns to the other. `include` is applied before the lanes are
-    /// built, so a caller's scope does not skew the alternation; it runs without the
-    /// store lock held. Blocked and withheld targets are never due.
+    /// alternate and priority cannot starve quiet targets. Mentions take fair
+    /// turns only while new ones keep coming: each leads until one page of it.
+    /// A lane with nothing left lends its turns to the other. `include` is
+    /// applied before the lanes are built, so a caller's scope does not skew the
+    /// alternation; it runs without the store lock held. Blocked and withheld
+    /// targets are never due.
     pub fn due_account_schedule(
         &self,
         user: &str,
@@ -1189,7 +1233,12 @@ impl Store {
             .into_iter()
             .filter(|item| include(&item.target))
             .collect();
-        let priority = priority_order(&ranked);
+        let mut mentioned = priority_order(&ranked);
+        let mentions = mentioned
+            .iter()
+            .take_while(|&&index| ranked[index].standing == PriorityStanding::Mentioned)
+            .count();
+        let priority = mentioned.split_off(mentions);
         let mut fair: Vec<usize> = (0..ranked.len())
             .filter(|&index| !ranked[index].unfollowed)
             .collect();
@@ -1197,6 +1246,7 @@ impl Store {
         let targets = ranked.into_iter().map(|item| item.target).collect();
         Ok(AccountSchedule::new(
             targets,
+            mentioned,
             priority,
             fair,
             attempts % 2 == 0,
@@ -2799,8 +2849,8 @@ mod tests {
                 .unwrap();
             let mut draws = Vec::new();
             for _ in 0..10 {
-                let from_priority = schedule.priority_turn;
                 let target = schedule.next_in_turn().unwrap();
+                let from_priority = schedule.priority_turn;
                 store
                     .record_account_attempt("me", &target.channel_id, &at)
                     .unwrap();
@@ -3569,14 +3619,16 @@ mod tests {
     }
 
     #[test]
-    fn a_mention_leads_the_other_unseen_targets_until_a_round_reads_one_page() {
+    fn a_mention_leads_the_dms_and_the_unseen_until_a_round_reads_one_page() {
         let store = Store::open_in_memory().unwrap();
         let at = "2026-03-01T00:00:00Z";
-        // Five channels read through 500 hold newer messages; a thread no
-        // round read and a channel read through 500 are mentioned below.
+        // A DM active an hour ago; five channels read through 500 hold newer
+        // messages; a thread no round read and a channel read through 500 are
+        // mentioned below.
         let mut targets: Vec<Channel> = (10..15)
             .map(|id| listed(&id.to_string(), Some("42"), 0, Some("990")))
             .collect();
+        targets.push(listed("5", None, 1, Some(&id_before(at, 60))));
         targets.push(Channel {
             last_message_id: None,
             ..thread("20", 11, "10")
@@ -3593,16 +3645,16 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..5],
-            ["10", "11", "12", "13", "14"],
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..6],
+            ["5", "10", "11", "12", "13", "14"],
             "activity alone ranks by its age"
         );
         for (channel, message) in activity {
             store.mark_mentioned("me", channel, message, at).unwrap();
         }
         assert_eq!(
-            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..3],
-            ["30", "20", "10"]
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..4],
+            ["30", "20", "5", "10"]
         );
         let read = |channel: &str, held: Option<&str>, checked: Option<&str>| {
             store
@@ -3629,12 +3681,12 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        // One page short of the mention ends its lead; the channel still has
-        // unseen activity, ranked by its age.
+        // One page short of the mention ends its lead: the DM leads again,
+        // and the channel still has unseen activity, ranked by its age.
         read("30", Some("650"), None);
         assert_eq!(
-            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..7],
-            ["20", "10", "11", "12", "13", "14", "30"]
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..8],
+            ["20", "5", "10", "11", "12", "13", "14", "30"]
         );
         assert_eq!(
             retained(&store),
@@ -3644,8 +3696,8 @@ mod tests {
         // records the known activity as checked: nothing is unseen there.
         read("20", None, Some("600"));
         assert_eq!(
-            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..6],
-            ["10", "11", "12", "13", "14", "30"]
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..7],
+            ["5", "10", "11", "12", "13", "14", "30"]
         );
         assert_eq!(retained(&store), serde_json::json!({"mentioned":{}}));
         assert!(store
@@ -3743,7 +3795,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mention_alone_puts_its_target_among_the_unseen() {
+    fn a_mention_alone_puts_its_target_at_the_head_of_the_priority_lane() {
         let store = Store::open_in_memory().unwrap();
         let at = "2026-03-01T00:00:00Z";
         let mut targets: Vec<Channel> = (10..15)
@@ -3781,8 +3833,8 @@ mod tests {
                 .unwrap()
                 .standing
         };
-        assert_eq!(standing("20"), PriorityStanding::Unseen);
-        assert_eq!(standing("30"), PriorityStanding::Unseen);
+        assert_eq!(standing("20"), PriorityStanding::Mentioned);
+        assert_eq!(standing("30"), PriorityStanding::Mentioned);
         assert_eq!(
             store
                 .account_discovery_checkpoint("me", MENTIONED_KEY)
@@ -3793,6 +3845,138 @@ mod tests {
         assert_eq!(
             priority_ids(&store, at, DM_ACTIVE_WINDOW)[..3],
             ["20", "30", "10"]
+        );
+    }
+
+    #[test]
+    fn mentions_beyond_the_priority_lanes_share_take_the_fair_lanes_turns() {
+        for priority_leads in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let at = "2026-03-01T00:00:00Z";
+            // Quiet channels lead the fair lane. Channel 20, attempted long ago
+            // and holding unseen activity, leads the priority lane after the
+            // mentions and comes last in the fair lane. Seven channels read
+            // through 500 are mentioned.
+            let mut targets: Vec<Channel> = (10..15)
+                .map(|id| listed(&id.to_string(), Some("42"), 0, None))
+                .collect();
+            targets.push(listed("20", Some("42"), 0, Some("990")));
+            targets.extend((31..38).map(|id| listed(&id.to_string(), Some("42"), 0, Some("500"))));
+            targets.push(listed("90", Some("42"), 0, None));
+            enroll(&store, at, &targets);
+            hold_through(&store, "20", "500");
+            for id in 31..38 {
+                let id = id.to_string();
+                hold_through(&store, &id, "500");
+                store.mark_mentioned("me", &id, "700", at).unwrap();
+            }
+            let long_ago = "2026-02-01T00:00:00Z";
+            store.record_account_attempt("me", "20", long_ago).unwrap();
+            if priority_leads {
+                store.record_account_attempt("me", "90", long_ago).unwrap();
+            }
+            let schedule = || {
+                store
+                    .due_account_schedule("me", at, DM_ACTIVE_WINDOW, |_| true)
+                    .unwrap()
+            };
+            let ids = |schedule: AccountSchedule, count: usize| -> Vec<String> {
+                schedule
+                    .take(count)
+                    .map(|target| target.channel_id)
+                    .collect()
+            };
+            // The turns past the priority lane's share go to the fair lane.
+            assert_eq!(
+                ids(schedule(), 10),
+                ["31", "32", "33", "34", "35", "36", "37", "10", "11", "12"],
+                "priority leads: {priority_leads}"
+            );
+            let mut rejecting = schedule();
+            assert_eq!(rejecting.next_in_turn().unwrap().channel_id, "31");
+            assert_eq!(
+                rejecting.next_in_turn().unwrap().channel_id,
+                "32",
+                "a rejected mention is replaced by the next mention"
+            );
+
+            // A round of 5 reads one page of 31..35; 36 and 37 keep their
+            // lead, then the fair lane takes back the 2 turns they use and
+            // the lanes alternate from the next round's leader.
+            for id in 31..36 {
+                let id = id.to_string();
+                store.record_account_attempt("me", &id, at).unwrap();
+                store
+                    .save_account_page(
+                        "me",
+                        &id,
+                        &[],
+                        &TargetCheckpoint {
+                            backfill_before: None,
+                            increment_after: Some("500".into()),
+                            checked_at: at.into(),
+                            next_check_at: None,
+                            history_status: "partial".into(),
+                            next_direction: "incremental".into(),
+                            page_interval: None,
+                            activity_checked_through: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            let next_leader_is_priority = !priority_leads;
+            let expected = if next_leader_is_priority {
+                ["36", "37", "10", "11", "20", "12"]
+            } else {
+                ["36", "37", "10", "11", "12", "20"]
+            };
+            assert_eq!(
+                ids(schedule(), 6),
+                expected,
+                "priority leads: {priority_leads}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mentioned_dm_ranks_with_the_mentions_and_a_recent_attempt_still_yields() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("5", None, 1, Some(&id_before(at, 60))),
+                listed("30", Some("42"), 0, Some("500")),
+                listed("31", Some("42"), 0, Some("500")),
+            ],
+        );
+        store
+            .mark_mentioned("me", "5", &id_before(at, 30), at)
+            .unwrap();
+        for channel in ["30", "31"] {
+            store.mark_mentioned("me", channel, "700", at).unwrap();
+        }
+        // An attempt whose page never saved or failed, five minutes ago.
+        store
+            .record_account_attempt("me", "31", "2026-02-28T23:55:00Z")
+            .unwrap();
+        let (_, ranked) = store
+            .ranked_due_account_targets("me", at, DM_ACTIVE_WINDOW)
+            .unwrap();
+        let standing = |id: &str| {
+            ranked
+                .iter()
+                .find(|item| item.target.channel_id == id)
+                .unwrap()
+                .standing
+        };
+        assert_eq!(standing("5"), PriorityStanding::Mentioned);
+        assert_eq!(standing("30"), PriorityStanding::Mentioned);
+        assert_eq!(standing("31"), PriorityStanding::Recent);
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW),
+            ["5", "30", "31"]
         );
     }
 

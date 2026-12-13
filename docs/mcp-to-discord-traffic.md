@@ -417,11 +417,16 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   account, at background priority and within the budget.
 - Later polls read newest first and stop at the last mention held, at most
   4 pages, 1.5 s apart.
-- New mentions are saved. Their channels are marked as having unseen
-  activity and an unread mention, so the same round reads one page of each
-  first among the unseen targets (§7.6, "Mentions first").
+- New mentions are saved, and their channels are marked as having unseen
+  activity. A channel whose new mentions include one addressed to the
+  account itself (a direct mention, or a reply to it) also gets an unread
+  mention, so the same round reads one page of it before any other target
+  (§7.6, "Mentions first", "Mentions before DMs" and "Only mentions of the
+  account lead"). Role, `@everyone` and `@here` mentions are read as
+  ordinary unseen activity.
 - Unknown channels, typically threads, are looked up and enrolled, at most
-  5 a poll. A thread the cache holds with its parent but the ledger lacks is
+  5 a poll: channels with a direct mention or a reply to the account first,
+  then the others, each by newest mention. A thread the cache holds with its parent but the ledger lacks is
   enrolled without a lookup; a cached thread without its parent is only
   raised, never looked up. An uncached channel an exclusion, gap or block
   already withholds is not looked up either; one whose scope is merely
@@ -515,9 +520,9 @@ now".
 - **What still reads them.**
   - A mention: the inbox poll (§7.4) raises the thread's activity, records
     the mention, and enrolls a thread the ledger lacks (looked up, or taken
-    from the cache when it holds the thread's parent); the priority lane
-    reads one page of it first among the unseen targets, in the same round
-    ("Mentions first" below).
+    from the cache when it holds the thread's parent); the round reads one
+    page of it before any other target, in the same round ("Mentions first"
+    and "Mentions before DMs" below).
   - The priority lane's "everything else" group, where unfollowed threads
     come after every other target, once DMs, unseen activity and every other
     due target leave a turn free. In a full round that does not happen. As
@@ -626,7 +631,8 @@ default round and the mention waited.
   `account_discovery_checkpoints` (`Store::mark_mentioned`). No schema
   change. The poll writes it when it saves a channel's mentions and raises
   the channel's activity, only for a mention the cache did not already hold
-  and only for a ledger target that is not blocked.
+  and only for a ledger target that is not blocked; since 2026-12-13 only
+  for a message addressed to the account itself (below).
 - **Why not `gateway_channel_activity`.** The poll raises it, but so does
   every Gateway message, so it cannot tell a mention from other activity.
   The poll's own state holds one newest id for the whole inbox, not one per
@@ -634,9 +640,9 @@ default round and the mention waited.
 - **The ranking.** A target is mentioned while the recorded id is above
   both its held cursor and its checked activity: the same marks that decide
   unseen activity. A mentioned target is unseen even when its known activity
-  is not, and leads the other unseen targets. It still takes turns with DMs
-  and a target attempted in the last 15 minutes still comes last, so the
-  mention is the round's first or second priority turn.
+  is not. As first committed it led the other unseen targets but still took
+  turns with DMs, so the mention was the round's first or second priority
+  turn; "Mentions before DMs" below replaced that.
 - **One read, not more (after the re-review of `7670604`).** The owner's
   rule: a mention must not hold the head of the lane, or cost requests,
   beyond reading it once. The poll already caches the mention message, so
@@ -679,6 +685,74 @@ default round and the mention waited.
   PLAN` of the ranking read-only on production and count the entries of
   `activity-checked-v1`.
 
+**Mentions before DMs (the owner's decision, 2026-12-13).** "I notice DMs
+myself, but I rarely notice mentions, so read mentions first." With DMs
+due, the rule above gave mentions 2 of a default round's 5 priority turns,
+and more mentioned targets waited a round each.
+
+- **The order.** Every due mentioned target is drawn before either lane's
+  turn, a DM included (`AccountSchedule`, `PriorityStanding::Mentioned`).
+  The DM/unseen alternation then continues with the priority turns left.
+- **The fair lane.** Each mention read counts as a priority turn; the fair
+  lane then takes the turns it missed, and the lanes alternate again from
+  the round's leader. A default round with 3 mentions and 2 active DMs
+  reads the 3 mentions as its first 3 targets and still gives the fair lane
+  5 turns, at either parity.
+- **When mentions alone fill the priority lane.** More mentions than the
+  priority lane's share of the round (ceil(`max_targets`/2) when the
+  priority lane leads, floor(`max_targets`/2) when the fair lane leads; 5
+  of a default round) take fair turns
+  too, up to `max_targets`: the fair lane gets what they leave, 3 with 7
+  mentions and none with 10 or more. Chosen as the least surprising rule:
+  - it is "mentions first, up to `max_targets`" with nothing added;
+  - it holds for that round only, because each mention leads until one page
+    of it;
+  - a round cut short by its deadline or budget has spent its requests on
+    the mentions.
+
+  The fair lane loses turns only while more channels are newly mentioned
+  than half a round reads. A poll runs before each round, so while more
+  than `max_targets` channels are newly mentioned per round, the fair lane
+  gets nothing for as long as that lasts. Only mentions of the account
+  itself and replies to it count (below), so `@everyone` announcements and
+  role pings in busy guilds do not fill the lane.
+- **Unchanged.** A mentioned target attempted in the last 15 minutes still
+  comes last. A lead still ends after one page, a failure or a withheld
+  skip. A round reads as many targets as before, so the request count does
+  not change. No progress field changes; the contract stays at revision
+  13.
+
+**Only mentions of the account lead (the owner's decision, 2026-12-13).**
+The poll reads the inbox with `roles=true` and `everyone=true`, so as first
+built every role, `@everyone` and `@here` mention also took the lead, and a
+busy guild's announcements could fill the priority lane.
+
+- **The rule.** A saved message leads only when it is addressed to the
+  account itself: the account's id is in its `mentions`, or it is a reply,
+  not a forward (`message_reference.type` 1), whose `referenced_message`
+  author is the account (`addresses_account` in `mentions_inbox.rs`).
+- **What the others still get.** Role, `@everyone` and `@here` mentions
+  are still saved, and they still raise the channel's activity, so the
+  channel is read as ordinary unseen activity, by age, in an unseen turn.
+- **Two marks per channel.** The activity is raised to the newest mention
+  of any kind; the lead and its "not already cached" check use the newest
+  one addressed to the account. A channel with a direct mention and a newer
+  `@everyone` leads by the direct mention, and gets no lead when the cache
+  already held the direct mention.
+- **No contract change.** `channels_marked` keeps its meaning: the channels
+  whose activity the poll raised, not the ones given a lead. Entries an
+  earlier poll recorded for role or `@everyone` mentions end after one page
+  as before, so nothing is migrated.
+- **The unverified field.** Every field is parsed with a default, the test
+  payloads are written by hand, and no real inbox page is captured in the
+  repository. If the route omitted `mentions`, no direct mention would
+  lead, silently. So a page whose messages all lack the field (absent, not
+  an empty array) logs one warning per poll, `mentions inbox pages without
+  a mentions field`, with counts only. The first live poll shows whether
+  the route sends it. A read-only count over production
+  `messages.message_json` in the poll's covered id range would show the
+  same without waiting.
+
 **How late a new message reaches the cache, before and after.**
 
 - **The schedule.** The MCP clients were observed to call one
@@ -697,10 +771,10 @@ default round and the mention waited.
 
 | Where the new message is | What reads it | 30-minute schedule | 6-hour schedule |
 |---|---|---|---|
-| A mention of the account anywhere | The inbox poll before the round caches the mention; the priority lane then reads one page of the channel in the same round, first among the unseen targets (2 of a default round's 5 priority turns while DMs are due; more mentioned targets wait a round each) | next round, ≤ 30 min (unchanged) | next round, ≤ 6 h (unchanged) |
-| A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM | 3–3.5 h (unchanged) | 36–42 h (unchanged) |
+| A mention of the account anywhere, or a reply to it | The inbox poll before the round caches the mention; the round then reads one page of the channel before any other target, DMs included, the fair lane yielding the turns past the priority lane's 5. A role, `@everyone` or `@here` mention is cached the same way, but its channel waits as ordinary unseen activity (the guild-channel row below, without the channel list's delay) | next round, ≤ 30 min, for every mentioned channel up to `max_targets` (was: 2 while DMs were due, the rest a round each later) | next round, ≤ 6 h, for every mentioned channel up to `max_targets` (was: as on the left) |
+| A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM. A round with mentions has fewer priority turns left: with 5 or more mentioned channels in a default round, DMs and other unseen activity get none that round | 3–3.5 h in rounds without mentions (unchanged) | 36–42 h in rounds without mentions (unchanged) |
 | A quieter DM | The next DM list (≤ 24 h) raises its activity; then the priority lane | ≤ about 24.5 h (unchanged) | ≤ about 30 h (unchanged) |
-| A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
+| A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round (fewer in a round with mentions) | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
 | A guild channel never read | Fair lane, behind the never-attempted backlog | was ≤ 574 days (1.6 years), now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
 | A thread a round attempted | Fair lane, behind the backlog, then by oldest attempt. Without the Gateway, the priority lane reads it sooner only when the inbox poll saves a mention there, or a page of its parent carries its starter message with a newer `last_message_id` | was about 581 days, now about **57 days** | was about 19 years, now about **690 days** |
 | A thread no round attempted that READY shows followed (16–30 on production) | Fair lane, behind the never-attempted backlog | was ≤ 574 days, now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |
@@ -751,13 +825,14 @@ default round and the mention waited.
     targets reads it.
 - Added after the review of `fe7437f`:
   - `discord-store`:
-    `a_mention_leads_the_other_unseen_targets_until_a_round_reads_one_page`
-    (held and never-read targets; a page short of the mention ends the lead,
-    and an empty page settles through `activity_checked_through`),
+    `a_mention_leads_the_dms_and_the_unseen_until_a_round_reads_one_page`
+    (an active DM, held and never-read targets; a page short of the mention
+    ends the lead and the DM leads again, and an empty page settles through
+    `activity_checked_through`),
     `a_failed_page_ends_a_mentions_lead_and_leaves_the_target_unseen`,
     `rewriting_the_mentions_keeps_only_ledger_targets_not_blocked`,
     `the_ranking_reaches_each_targets_activity_marks_by_key`,
-    `a_mention_alone_puts_its_target_among_the_unseen`,
+    `a_mention_alone_puts_its_target_at_the_head_of_the_priority_lane`,
     `an_unreadable_mention_record_is_rebuilt_and_ranks_nothing`,
     `unfollowed_threads_follow_every_other_target_in_the_rest_of_the_priority_lane`,
     `a_thread_a_free_priority_turn_or_a_lent_turn_reads_joins_the_fair_lane`
@@ -776,6 +851,42 @@ default round and the mention waited.
     `a_mentioned_target_skipped_as_withheld_loses_its_lead`,
     `a_mentioned_target_a_live_session_proves_gone_loses_its_lead`,
     `the_progress_during_a_round_reports_the_candidates_the_fair_lane_leaves_out`.
+- Added for "Mentions before DMs":
+  - `discord-reader-daemon`:
+    `a_round_reads_every_mention_before_any_dm_and_keeps_the_fair_lanes_share`
+    (2 active DMs, 3 mentioned channels, one with unseen activity, a
+    10-target round; the mentions are its first 3 reads and the fair lane
+    gets 5, at either parity),
+    `mentions_beyond_max_targets_fill_the_round_and_lead_the_next` (12
+    mentions, two 10-target rounds: the first reads 10 mentions, the 2 it
+    did not reach keep their lead and open the second, then the fair lane
+    takes back their 2 turns, at either parity);
+  - `discord-store`:
+    `mentions_beyond_the_priority_lanes_share_take_the_fair_lanes_turns`
+    (7 mentions in a round of 10 leave the fair lane 3, at either parity,
+    with an unseen target that heads the priority lane and trails the fair
+    lane, so the turns past the share are seen to go to the fair lane; a
+    rejected mention is replaced by the next one; after a round of 5, the 2
+    mentions it did not reach lead the next one),
+    `a_mentioned_dm_ranks_with_the_mentions_and_a_recent_attempt_still_yields`.
+- Added for "Only mentions of the account lead" (`mentions_inbox/tests.rs`):
+  - `only_a_mention_of_the_account_or_a_reply_to_it_takes_the_lead`: a
+    direct mention and a reply to the account lead; a role mention,
+    `@everyone`, `@here`, a forward of the account's message and a reply to
+    another user with `@everyone` do not. All 7 are saved, all 7 channels'
+    activity is raised, and `channels_marked` is 7;
+  - `a_direct_mention_leads_by_its_own_id_under_a_newer_everyone`: the
+    lead is the direct mention, the activity the newer `@everyone`; with
+    the direct mention already cached, there is no lead;
+  - `a_page_counts_its_messages_without_a_mentions_field` (an empty array
+    is a field);
+  - `pages_without_a_mentions_field_log_one_warning_per_poll_with_counts_only`:
+    3 pages, 2 without the field, log one `WARN` with the counts and no id
+    or content; a page with an empty field logs nothing;
+  - `a_mention_addressed_to_the_account_takes_a_lookup_before_newer_everyone_mentions`:
+    with one lookup left, an unknown thread with a direct mention is looked
+    up and leads, and a newer `@everyone`-only thread waits for the next
+    poll.
 
 ## 8. Gaps left, and why
 
@@ -784,7 +895,7 @@ default round and the mention waited.
 | G2: `start_sync` and `start_account_sync` can still be restarted back to back | Bounded by the daemon-wide budget: about 330 requests in the first hour, 180 an hour sustained. Tool calls keep a floor of 3 tokens, not a share of the refill | The budget already makes a restart loop cost what one long job costs. Spacing between jobs would add a second rule without lowering the bound |
 | G3: `list_guilds`, `get_message_events`, `list_channels` and a stale `get_member` still send Tier A/B requests on every call | Rate-bounded only | Caching them is a contract change: `list_guilds` and `list_channels` are live reads by contract. The natural next step is the `list_dms` treatment, an answer from the cache within the inventory interval |
 | G5: reply previews add up to 5 lookups a read | Each lookup goes through the budget; the 10 s freshness window repeats none | Previews are a documented feature. Cache-only previews, or a smaller cap, change answers |
-| G7 for channels and threads: new messages that mention nobody still reach the cache days to years late | Proposal 2 done (§7.6): about 50 days for a channel never read and 57 for a revisit on a 30-minute schedule, about 600 and 690 days on the observed 6-hour one. Threads nobody follows are read when mentioned or asked for, and otherwise only in a priority turn every other target left free. A mention leads the unseen targets. Proposals 4–6 left | Nothing left in REST is both web-like and cheap: proposals 4–6 are not web-like or are blocked on stage 2. On a 6-hour schedule the fair lane is too slow to matter; mentions (§7.4) and the explicit tools carry the freshness. A faster schedule or a larger `max_targets` (ceiling 25) shortens it linearly, at a cost in requests |
+| G7 for channels and threads: new messages that mention nobody still reach the cache days to years late | Proposal 2 done (§7.6): about 50 days for a channel never read and 57 for a revisit on a 30-minute schedule, about 600 and 690 days on the observed 6-hour one. Threads nobody follows are read when mentioned or asked for, and otherwise only in a priority turn every other target left free. Mentions are read first, before DMs. Proposals 4–6 left | Nothing left in REST is both web-like and cheap: proposals 4–6 are not web-like or are blocked on stage 2. On a 6-hour schedule the fair lane is too slow to matter; mentions (§7.4) and the explicit tools carry the freshness. A faster schedule or a larger `max_targets` (ceiling 25) shortens it linearly, at a cost in requests |
 | G9 / M5: `get_message_raw` and `get_attachment` have no cached fallback | Unchanged | It needs a decision on what a cached raw answer may claim; not traffic |
 | M3: activity-based answers lag by up to a day, and the lag is not stated | Unchanged; for mentions, the inbox poll closes it | Stating the lag needs a per-channel "last checked" in `list_changed_channels`, a contract change |
 | Freshness window covers three page reads only | `get_message`, `message_context`, `read_thread` and `list_threads` still send each call, through the budget and coalescing | These have cursors or compound answers whose repetition the audit did not measure. The page reads were the loop pattern in §2 |

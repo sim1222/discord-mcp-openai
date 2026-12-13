@@ -635,8 +635,33 @@ startup every still-`running` generation is marked `interrupted` with
 interrupted generation are retained. Exclusions and retained discovery blocks are
 loaded once per discovery run; per-target withholding checks still run live.
 
-Due account targets are scheduled from two lanes that alternate slot by slot:
+Due account targets with an unread mention are read first; the others are
+scheduled from two lanes that alternate slot by slot:
 
+- **Mentions** (since revision 13): every due target with an unread mention,
+  a DM or group DM included, is drawn before either lane's turn, and each
+  counts as a priority turn. The fair lane then takes the turns it missed, so
+  it keeps its share of the round unless the mentions outnumber the priority
+  lane's share; then they take fair turns too, up to `max_targets`, for that
+  round only. A mentioned target attempted within the last 15 minutes still
+  yields to every other due target. As first deployed in revision 13, a
+  mention took turns with DMs, and role, `@everyone` and `@here` mentions
+  led too. Since 2026-12-13 mentions come before DMs and only mentions of
+  the account itself and replies to it lead; both change the order only, so
+  the revision stays 13.
+  - An unread mention is the newest message addressed to the account itself
+    (its id in `mentions`, or a reply, not a forward, to one of its messages)
+    that the mentions inbox poll saved in the target (one the cache did not already hold), while it
+    is newer than both the newest message held and the activity a page
+    reaching the newest message looked for; it makes the target unseen by
+    itself. It is kept per account under the key `mentioned-v1` in
+    `account_discovery_checkpoints`; no schema change.
+  - A round's page of the target drops it whether or not the page reaches
+    the mention, and so do a failed page, a skip as withheld and a live
+    session proving the target gone: the mention is read once, as one page
+    of the channel plus the message the poll cached. Every rewrite drops
+    channels no longer in the ledger or blocked. An unreadable record is
+    treated as empty.
 - **Priority lane**: DMs and targets with unseen activity elsewhere take turns,
   starting with a DM, so DMs and group DMs hold at most half of the lane's turns,
   rounded up, while unseen activity elsewhere waits. Whichever runs out first
@@ -660,20 +685,6 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
     covers a `last_message_id` naming a deleted message. It is kept per account
     under the key `activity-checked-v1` in `account_discovery_checkpoints`; no
     schema change. An unreadable record is treated as empty and rebuilt.
-  - A target with an unread mention leads the other unseen activity (since
-    revision 13). An unread mention is the newest mention of the account the
-    mentions inbox poll saved in the target (one the cache did not already
-    hold), while it is newer than both the newest message held and the
-    activity a page reaching the newest message looked for; it makes the
-    target unseen by itself. It is kept per account under the key
-    `mentioned-v1` in `account_discovery_checkpoints`; no schema change. A
-    round's page of the target drops it whether or not the page reaches the
-    mention, and so do a failed page, a skip as withheld and a live session
-    proving the target gone: the mention is read once, as one page of the
-    channel plus the message the poll cached. Every rewrite drops channels
-    no longer in the ledger or blocked. An unreadable record is treated as
-    empty. The mention still takes turns with DMs, so it is the round's
-    first or second priority turn.
   - Never-read targets are not unseen, unless a Gateway session event or the
     mentions inbox poll raised their activity. Never-read channels are left to
     the fair lane, which reads them first; unfollowed threads are not in it.
@@ -1224,8 +1235,8 @@ make revision 13:
   for rounds until every known initial page is read; it names the field
   instead. Unfollowed threads come last in the priority lane's remaining
   group.
-- A target with an unread mention leads the priority lane's unseen activity
-  until a round reads one page of it, and a mention in a thread the cache
+- A target with an unread mention is read before any other target, DMs
+  included, until a round reads one page of it, and a mention in a thread the cache
   holds with its parent outside the ledger enrolls it without a lookup.
 
 ### Traffic policy switches
@@ -1289,8 +1300,10 @@ cadence and limits are in [traffic-policy.md](traffic-policy.md), "Mentions
 inbox".
 
 - New mentions are saved, their channels' activity is raised and their
-  newest mention recorded as unread, so the same round reads one page of
-  each of those channels first among the unseen targets.
+  newest mention addressed to the account itself (a direct mention or a
+  reply to it) recorded as unread, so the same round reads one page of each
+  of those channels before any other target. A channel with only role,
+  `@everyone` or `@here` mentions is read as ordinary unseen activity.
 - Unknown channels, typically threads, are looked up and enrolled as
   targets, at most 5 per poll. A channel the cache holds but the ledger
   lacks is enrolled from the cache without a lookup; a cached thread whose
@@ -1303,6 +1316,12 @@ inbox".
   - `status` is `done`, `partial`, `skipped` (polled within the interval),
     `paused` (the budget would refuse the page, with `pause_reason`) or
     `failed`.
+  - `channels_marked` counts the channels whose activity the poll raised,
+    whatever the kind of mention, not the ones it gave a lead.
+  - A page whose messages all lack the `mentions` field logs one warning a
+    poll, `mentions inbox pages without a mentions field`, with counts only
+    (`pages`, `pages_without_mentions_field`,
+    `messages_without_mentions_field`); no progress field changes.
   - A rejected credential fails the job as any round request does. Other
     poll failures leave the round to run.
 - `list_recent_mentions` and `list_mentions` (not `list_replies`) return

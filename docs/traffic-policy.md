@@ -266,10 +266,13 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
 
 - New mentions, those above the mark, are saved as messages, channel by
   channel.
-- Each channel's activity is raised to its newest mention, and that
-  mention is recorded as unread (`mentioned-v1`, see "Mentions first"). The
-  round's priority lane then reads one page of that channel first among the
-  unseen targets, in the same round, because the poll runs first.
+- Each channel's activity is raised to its newest mention, of any kind.
+  The newest one addressed to the account itself, a direct mention or a
+  reply to it, is recorded as unread (`mentioned-v1`, see "Mentions
+  first"). The round then reads one page of that channel before any other
+  target, in the same round, because the poll runs first ("Mentions, before
+  both lanes"). A channel with only role, `@everyone` or `@here` mentions
+  is read as ordinary unseen activity.
 - A channel the cache does not know, typically a thread, is looked up
   through `ChannelDirectory` (`GET /channels/{id}`, background priority).
   The channel is then enrolled as an account target.
@@ -281,9 +284,12 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   record; not one an exclusion, gap or block on it or a known ancestor
   already withholds, since the save would withhold its mentions whatever
   the lookup returned.
-- At most 5 channels are looked up per poll. Channels with the newest
-  mentions go first. A lookup past the cap, or one the budget refuses, waits
-  for the next poll. The mark stays below the waiting mentions, so the next
+- At most 5 channels are looked up per poll. Channels with a message
+  addressed to the account (a direct mention or a reply to it) go first,
+  then the others; within each group, the newest mention first. So a newer
+  `@everyone` in another unknown thread cannot push a direct mention past
+  the cap. A lookup past the cap, or one the budget refuses, waits for the
+  next poll. The mark stays below the waiting mentions, so the next
   poll reads them again.
 - Mentions in excluded guilds and channels (`account_exclusions`) are never
   saved, nor are mentions in channels the execution policy withholds. Both
@@ -309,11 +315,21 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   - `status`: `done`, `partial`, `skipped`, `paused` or `failed`;
   - `pages`, `mentions_new`, `stored`, `withheld` and `deferred`;
   - `channels_marked`, `channels_enrolled`, `channel_lookups` and
-    `unresolved_channels`;
+    `unresolved_channels`. `channels_marked` counts the channels whose
+    activity the poll raised, whatever the kind of mention, not the ones
+    it gave a lead;
   - `reached_held_mark`, `page_cap_reached`, `newest_id`,
     `covered_from_id` and `error`.
 - The log line `mentions inbox polled` carries the counts. It names no
   channel and no content.
+- **A guard on the payload.** Whether Discord sends `mentions` on this
+  route is not verified: the parser reads an absent field as an empty list,
+  so no direct mention would lead. A page whose messages all lack the field
+  (absent, not an empty array) makes the poll log one warning, `mentions
+  inbox pages without a mentions field`, at `WARN`, once per poll, with
+  `pages`, `pages_without_mentions_field` and
+  `messages_without_mentions_field` only: no id, no content. The first live
+  poll shows whether the route sends the field.
 - `list_recent_mentions` and `list_mentions` return `mentions_inbox`, with
   these fields:
   - `enabled`, `source`, `interval_seconds` and `polled_by`;
@@ -530,14 +546,57 @@ tools, not part of the routine account round.
 
 ## Message round: activity check and budgets
 
-The round picks due targets from two alternating lanes
-(`Store::due_account_schedule`).
+The round reads the due targets with an unread mention first, then picks
+due targets from two alternating lanes (`Store::due_account_schedule`).
 
 **Priority lane, before:** targets not attempted in the last 15 minutes came
 first, then DMs, then the newest known activity
 (`COALESCE(channels.last_message_id, channel_sync.last_message_id)`). A
 target with nothing new could still lead the lane, because it was recently
 active or was a DM.
+
+**Mentions, before both lanes (since the owner's decision of
+2026-12-13).** A due target with an **unread mention** is drawn before
+either lane's turn, a DM or group DM included: mentioned DMs first, then
+newest known activity first. An unread mention is the newest message
+addressed to the account itself that the mentions inbox poll saved in the
+target, while it is newer than both the newest message held and the checked
+activity (below), and no round has read a page of the target since. It makes
+the target unseen even when its known activity does not.
+
+- Each mention read counts as a priority turn. The fair lane then takes the
+  turns it missed, and the lanes alternate again from the round's leader.
+  A default round (`max_targets=10`) with 3 mentions and 2 active DMs due
+  reads the 3 mentions as its first 3 targets, then 3 fair targets, then
+  the lanes alternate: the fair lane still gets 5 turns, at either parity.
+- **When the mentions outnumber the priority lane's share** of a round of
+  `n = max_targets` targets (ceil(n/2) when the priority lane leads,
+  floor(n/2) when the fair lane leads: 5 of a default round, 13 or 12 at
+  the ceiling of 25), they take fair turns too, up to `max_targets`, and
+  the fair lane gets the turns they leave: 3 with 7 mentions, none with 10
+  or more. This holds for that round only:
+  each mention leads until one page of it, so the next round's fair lane
+  has its share back unless new mentions arrive. The rule follows from
+  "mentions first, up to the round's `max_targets`" and needs no other one:
+  a round cut short by its deadline or budget has spent its requests on
+  the mentions. The fair lane loses turns only while more channels are
+  newly mentioned than half a round reads; while more than `max_targets`
+  are newly mentioned per round, it gets none.
+- **Only a message addressed to the account leads** (the owner's
+  decision, 2026-12-13): the account's id in its `mentions`, or a reply,
+  not a forward (`message_reference.type` 1), whose `referenced_message`
+  author is the account. Role, `@everyone` and `@here` mentions, which the
+  poll reads with `roles=true` and `everyone=true`, are still saved and
+  still raise the channel's activity. The channel is then read as ordinary
+  unseen activity, by age, in an unseen turn; it does not lead. A channel
+  with a direct mention and a newer `@everyone` leads by the direct
+  mention, and its activity is raised to the `@everyone`.
+- A mentioned target attempted in the last 15 minutes still comes last, as
+  every recent attempt does. A round reads a target once; only rounds
+  closer than 15 minutes apart, or an attempt whose page neither saved nor
+  failed, meet this.
+- A round reads as many targets as before: mentions first changes the
+  order, not the request count.
 
 **Priority lane, now:** targets attempted in the last 15 minutes still come
 last. The others fall into three groups:
@@ -555,11 +614,7 @@ last. The others fall into three groups:
   - the activity a page that reached the newest message already looked for
     (below).
 
-  A target with an **unread mention** comes first, then newest known
-  activity first. An unread mention is the newest mention of the account the
-  mentions inbox poll saved in the target, while it is newer than both marks
-  above and no round has read a page of the target since (below). It makes
-  the target unseen even when its known activity does not.
+  Newest known activity first.
 - **Everything else,** newest known activity first, with **unfollowed
   threads** (below) after every other target.
 
@@ -581,7 +636,8 @@ threads alone, its remaining turns go down the priority lane's order.
   day, and ordering DMs by that frozen activity would read the same few every
   round. Taking turns reads every active DM about once per (number of active
   DMs ÷ DM turns per round) rounds. A round has about `max_targets / 2`
-  priority turns: 5 by default (review item S3).
+  priority turns: 5 by default (review item S3), less the mentions read
+  first.
 - **Why DMs get only half the lane (review item R3).** Production has 151 DM
   channels (114 DMs and 37 group DMs), 19 of them active in the last 7 days.
   When DMs led the lane, any account with at least 5 due DMs filled it with
@@ -604,11 +660,18 @@ threads alone, its remaining turns go down the priority lane's order.
   every other unseen target: when the same job's inventory refresh showed
   newer messages in 4 channels already read, they took the 2 unseen turns
   of a default round and the mention waited rounds.
+  - First (`902c270`) a mention led the other unseen targets but still took
+    turns with DMs: the first or second priority turn. With DMs due, a
+    default round read 2 mentioned targets and the rest waited a round each.
+    The owner then decided (2026-12-13): "I notice DMs myself, but I rarely
+    notice mentions, so read mentions first." Mentions now come before DMs
+    and before both lanes (above).
   - The record is a per-account JSON map, channel to newest saved mention
     id, under the key `mentioned-v1` in `account_discovery_checkpoints`; no
     schema change. The poll writes it when it saves a channel's mentions
     and raises the channel's activity (`Store::mark_mentioned`), for a
-    ledger target that is not blocked.
+    ledger target that is not blocked, with the newest message there
+    addressed to the account itself.
   - **One read, not more.** The owner's rule: a mention must not hold the
     head of the lane, or cost requests, beyond reading it once. The poll
     already caches the mention message itself, so "read in the same round"
@@ -635,12 +698,6 @@ threads alone, its remaining turns go down the priority lane's order.
     message, so it cannot tell a mention from other activity.
   - An unreadable map is treated as empty and rebuilt by the next mention;
     its mentions then rank as other unseen activity.
-  - The mention still takes turns with DMs: it is the first or second
-    priority turn of the round, so a round with at least 2 priority turns
-    (`max_targets` 3 or more when the priority lane leads, 4 or more when
-    the fair lane leads) reads it. With DMs due, a default round's 5 priority
-    turns give unseen activity 2; more mentioned targets than that wait a
-    round each. A target attempted in the last 15 minutes still comes last.
 - **Never-read targets** do not count as unseen, unless a Gateway event or
   the mentions inbox poll raised their activity, or it saved a mention
   there. They fall into "everything else", so they cannot crowd DMs or
@@ -712,13 +769,14 @@ tripled the fair lane.
   READY that carries the thread's read state or membership, or a round's
   attempt, puts the thread back in the fair lane without a write.
 - **What still reads an unfollowed thread:**
-  - The priority lane, when the thread shows unseen activity. The mentions
-    inbox poll raises a mentioned thread's activity and records the mention,
-    so it leads the unseen targets and the same round reads one page of it.
+  - A mention. The mentions inbox poll raises a mentioned thread's activity
+    and records the mention, so the same round reads one page of it before
+    every other target, DMs included ("Mentions, before both lanes").
     It enrolls a thread the ledger lacks: one it looks up because the cache
     lacks it, or one the cache already holds with its parent (from
-    `list_threads` or `get_channel`), without a request. After that the thread has been attempted and is in the fair
-    lane.
+    `list_threads` or `get_channel`), without a request. After that the
+    thread has been attempted and is in the fair lane.
+  - The priority lane, when the thread shows other unseen activity.
   - The priority lane's "everything else" group, where unfollowed threads
     come after every other target. A priority turn reaches one only when
     DMs, unseen activity and every other due target are taken, which in a
