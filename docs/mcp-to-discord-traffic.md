@@ -564,8 +564,8 @@ now".
 - **Unverified [I].** Whether READY carries read states for archived threads
   is not established (browser-api-evidence.md, "Not verified"), and no
   production READY was read for this change.
-- **Production, 2026-12-13.** A read-only run of the query below on the
-  production database on 2026-12-13 (2 s). Nothing asks Discord for
+- **Production, 2026-12-13.** The query below was run read-only on the
+  production database (2 s). Nothing asks Discord for
   membership: no `thread-members/@me`, no per-thread GET.
 
   | Type | Never attempted | `read_state_acked` | `read_state_without_ack` | `joined` | `page_saved` |
@@ -723,6 +723,7 @@ default round and the mention waited.
     `a_mention_in_a_cached_thread_outside_the_ledger_enrolls_it_without_a_lookup`,
     `a_cached_thread_without_its_parent_is_looked_up`,
     `a_cached_thread_under_an_excluded_guild_or_parent_is_not_enrolled`,
+    `a_cached_thread_without_its_guild_is_not_enrolled_under_its_parents_excluded_guild`,
     `the_progress_during_a_round_reports_the_candidates_the_fair_lane_leaves_out`.
 
 ## 8. Gaps left, and why

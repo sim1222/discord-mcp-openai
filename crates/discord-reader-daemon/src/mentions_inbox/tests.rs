@@ -594,9 +594,30 @@ async fn a_cached_thread_under_an_excluded_guild_or_parent_is_not_enrolled() {
     assert_eq!(report["withheld"], 2, "{report}");
     assert_eq!(report["channels_enrolled"], 0, "{report}");
     assert!(!held(&store, 900) && !held(&store, 901));
-    let targets = due(&store);
-    assert!(target(&targets, "300").is_none());
-    assert!(target(&targets, "301").is_none());
+    for thread in ["300", "301"] {
+        assert!(!store.has_account_target(ME, thread).unwrap(), "{thread}");
+    }
+}
+
+#[tokio::test]
+async fn a_cached_thread_without_its_guild_is_not_enrolled_under_its_parents_excluded_guild() {
+    let store = store_with_channel();
+    store
+        .persist_account_exclusions(ME, &["100".into()], &[], "2026-12-01")
+        .unwrap();
+    // As a starter message's thread object leaves it: no guild.
+    let thread: Channel =
+        serde_json::from_value(json!({"id":"300","type":11,"parent_id":"200"})).unwrap();
+    store.upsert_channel(&thread).unwrap();
+    let inbox = FakeInbox::with_pages(vec![vec![mention(900, "300", None)]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["withheld"], 1, "{report}");
+    assert_eq!(report["channels_enrolled"], 0, "{report}");
+    assert!(!held(&store, 900));
+    assert!(!store.has_account_target(ME, "300").unwrap());
 }
 
 #[tokio::test]

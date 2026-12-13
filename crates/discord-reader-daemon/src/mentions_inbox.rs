@@ -415,11 +415,12 @@ async fn save_mentions(
                     .is_some_and(|parent| excluded_channels.contains(parent))
         };
         let (owner, id) = (user.to_owned(), channel_id.to_owned());
-        let (known, targeted) = cache
+        let (known, targeted, withheld) = cache
             .read(move |store| {
                 Ok((
                     store.cached_channel(&id)?,
                     store.has_account_target(&owner, &id)?,
+                    policy_withholds(store, &owner, &id)?,
                 ))
             })
             .await?;
@@ -428,7 +429,8 @@ async fn save_mentions(
             continue;
         }
         // The cache enrolls a channel outside the ledger, or a thread whose
-        // parent it holds; otherwise the channel is looked up.
+        // parent it holds, unless the policy withholds it; a channel the cache
+        // lacks, or a thread without its parent, is looked up.
         let needs_lookup = match &known {
             None => true,
             Some(_) if targeted => false,
@@ -436,7 +438,7 @@ async fn save_mentions(
         };
         // A lookup that may succeed later: mentions it leaves withheld wait.
         let mut lookup_may_succeed = false;
-        if let Some(channel) = known.filter(|_| !targeted && !needs_lookup) {
+        if let Some(channel) = known.filter(|_| !targeted && !needs_lookup && !withheld) {
             let owner = user.to_owned();
             outcome.channels_enrolled += cache
                 .write(move |store| {
@@ -514,6 +516,14 @@ async fn save_mentions(
     Ok(outcome)
 }
 
+/// Whether the account's policy withholds `channel`: an exclusion, gap or
+/// block on it or an ancestor, or, while any is on record, an unknown scope.
+fn policy_withholds(store: &Store, user: &str, channel: &str) -> Result<bool, StoreError> {
+    Ok(store.target_sync_withheld(user, channel)?
+        || (store.has_execution_restrictions()?
+            && !store.target_execution_scope_known(user, channel)?))
+}
+
 enum ChannelSave {
     Withheld(usize),
     Stored { count: usize, marked: bool },
@@ -529,10 +539,7 @@ fn save_channel_mentions(
     messages: &[Message],
     newest: &str,
 ) -> Result<ChannelSave, StoreError> {
-    let withheld = store.target_sync_withheld(user, channel)?
-        || (store.has_execution_restrictions()?
-            && !store.target_execution_scope_known(user, channel)?);
-    if withheld {
+    if policy_withholds(store, user, channel)? {
         return Ok(ChannelSave::Withheld(messages.len()));
     }
     store.insert_messages(messages)?;
