@@ -443,10 +443,10 @@ daemon が自分から Discord に送る要求を、次の 3 つの変数で抑�
   - 期間内でも、その後の Gateway READY に一覧にない DM があれば Discord に要求します。
   - Gateway を無効にしている場合、新しい DM チャンネルが一覧に出るのは、期間が過ぎるか在庫の再取得で DM 一覧を読み直したときです。
 - ラウンドは、未読のメンションがある対象を DM を含むほかのどの対象よりも先に読みます。どちらのレーンの番よりも前です。
-  - 未読のメンションとは、メンション受信箱の poll がその対象に保存した最新のメンション (キャッシュになかったもの) で、保持している最新メッセージよりも、最新まで届いたページが確認した新着よりも新しいものです。DM やグループ DM でも同じです。
+  - 未読のメンションとは、メンション受信箱の poll がその対象に保存した、アカウント自身に宛てた最新のメッセージ (直接のメンションか返信で、キャッシュになかったもの) で、保持している最新メッセージよりも、最新まで届いたページが確認した新着よりも新しいものです。DM やグループ DM でも同じです。
   - 読んだメンションは優先レーンの番として数えます。公平レーンはその分の番を取り返してから、ラウンドの先頭レーンから交互に戻ります。そのため、既定の 10 件のラウンドでメンションが 3 件なら、最初の 3 件がメンションで、公平レーンはどちらのパリティでも 5 件読みます。
   - メンションが優先レーンの取り分 (既定のラウンドで 5 件) を超えると、`max_targets` まで公平レーンの番も使い、公平レーンは残りの番だけになります (メンション 7 件なら 3 件、10 件以上なら 0 件)。各メンションはページを 1 つ読めば先頭から外れるので、これはそのラウンドだけです。ただし、新しくメンションされるチャンネルがラウンドごとに `max_targets` を超え続ける間は、公平レーンは番を得られません。
-  - ロールや `@everyone` / `@here` のメンションも、メンションとして数えます (poll は `roles=true` と `everyone=true` で読みます)。活発なサーバーにいるアカウントでは、直接のメンションだけの場合よりも、メンションが優先レーンを埋めやすくなります。
+  - 先に読むのは、アカウント自身へのメンション (`mentions` にアカウントの ID がある) と、アカウントのメッセージへの返信 (転送は除く) だけです。ロールや `@everyone` / `@here` のメンションも poll は保存し、チャンネルの新着も引き上げますが、先頭にはせず、普通の未確認の新着として古い順に読みます。直接のメンションのあとに新しい `@everyone` があるチャンネルは、直接のメンションで先頭になり、新着は `@everyone` まで引き上げます。
   - ラウンドがその対象のページを 1 つ読めば、メンションまで届かなくても先頭から外れます。取得の失敗、withheld によるスキップ、常駐セッションが消えたと示した場合も同じです。メンション自体は poll がキャッシュ済みなので、「同じラウンドで読む」とはチャンネルのページ 1 つとそのメンションのことです。
   - 直近 15 分以内に試行した対象は、メンションがあっても従来どおり最後に回します。1 ラウンドに読む件数は変わらないので、リクエスト数も変わりません。
   - 記録はアカウントごとに `account_discovery_checkpoints` のキー `mentioned-v1` に置き、スキーマは変えません。
@@ -480,7 +480,7 @@ Gateway を無効にしていると、どこでメンションされたかを da
 - 頻度は 1 アカウントにつき 25 分に最大 1 回です (30 分ごとのスケジュールなら 1 ラウンドに 1 回)。Web クライアントは接続ごとに 1 回だけ先頭ページを読み、その後は Gateway で受け取ります。daemon の頻度は「アプリを 1 時間に 2 回ほど開き直す人」に相当します。開きっぱなしのクライアントと同等ではありません。
 - 初回は最新 25 件の 1 ページだけを読みます。以降は新しい順に読み、前回読んだ最新のメンションに届いたところで止めます。上限は 4 ページで、ページの間隔は 1.5 秒です。途中で失敗した場合は前回の位置を動かさず、次回にもう一度そこまで読みます。
 - 間隔は送る前に記録します。期限切れ・クラッシュ・再起動で途中で止まっても、その回の間隔は使ったことになります。時計が戻っても、1 間隔以内の「未来」の記録は直近の poll として扱います。
-- 新しいメンションはメッセージとして保存し、そのチャンネルに未読のメンションを記録します。同じラウンドが、そのチャンネルのページを 1 つ、DM を含むほかのどの対象よりも先に読みます。公平レーンに入らない「追っていないスレッド」でも同じです。
+- 新しいメンションはメッセージとして保存し、そのチャンネルの新着を引き上げます。アカウント自身へのメンションか返信があれば、未読のメンションとして記録します。同じラウンドが、そのチャンネルのページを 1 つ、DM を含むほかのどの対象よりも先に読みます。公平レーンに入らない「追っていないスレッド」でも同じです。ロールや `@everyone` / `@here` のメンションだけのチャンネルは、普通の未確認の新着として読みます。
 - キャッシュにあっても同期対象でないチャンネル (`list_threads` や `get_channel` で保存したスレッドなど) は、種別と (スレッドなら) 親チャンネルが分かれば、照会せずに同期対象に加えます。親チャンネルの分からないキャッシュ済みスレッドは照会も追加もせず、新着の印だけを付けます。
 - キャッシュにないチャンネル (主にスレッド) は、1 回の poll で最大 5 件まで `GET /channels/{id}` で調べ、同期対象に加えます。残りは次回に回します。除外が 1 件でもあると範囲の分からないチャンネルは保存しないため、照会が一時的に失敗したメンション (5xx やタイムアウト) は次回に回します。
 - 除外したサーバー・チャンネルと、実行ポリシーで止めているチャンネルのメンションは保存しません。
@@ -488,7 +488,8 @@ Gateway を無効にしていると、どこでメンションされたかを da
 - dry run、bot token、`guild_ids` か `channel_ids` で範囲を絞ったジョブ、`DISCORD_MENTIONS_INBOX=off` のときは読みません。
 - 読み取りはジョブの `max_duration_seconds` の内側で行います。途中で期限が来たら止め、ジョブは一時停止します。
 - サーバー除外の判定には、メッセージではなくチャンネル自身のサーバーと親チャンネルを使います (メッセージにはサーバー ID が入らないことがあるため)。
-- ジョブの進捗に `mentions_inbox` (`status` / `pages` / `stored` / `channels_marked` / `channels_enrolled` など) が付きます。`list_recent_mentions` と `list_mentions` は `mentions_inbox` (`newest_mention_id` / `last_success_at` / `covers_oldest` など) を返します。`newest_mention_id` より新しいメンションは、まだキャッシュにないかもしれません。
+- ジョブの進捗に `mentions_inbox` (`status` / `pages` / `stored` / `channels_marked` / `channels_enrolled` など) が付きます。`channels_marked` は、メンションの種類にかかわらず新着を引き上げたチャンネルの数で、先頭にしたチャンネルの数ではありません。
+- このエンドポイントが `mentions` フィールドを送るかは確認できていません。フィールドがないと直接のメンションは先頭になりません。そのため、ページのメッセージがすべて `mentions` フィールドを持たない (空の配列ではなく、キー自体がない) とき、poll ごとに 1 回だけ警告 `mentions inbox pages without a mentions field` を出します。件数 (`pages` / `pages_without_mentions_field` / `messages_without_mentions_field`) だけで、ID や本文は出しません。`list_recent_mentions` と `list_mentions` は `mentions_inbox` (`newest_mention_id` / `last_success_at` / `covers_oldest` など) を返します。`newest_mention_id` より新しいメンションは、まだキャッシュにないかもしれません。
 
 #### 要求予算 (request budget)
 
@@ -1002,6 +1003,7 @@ MCP 側は daemon 呼び出しごとに 1 行 (`daemon rpc finished`) を出し�
 |---|---|---|
 | `account sync started` | `INFO` | `job_id` / `max_targets` / `max_discovery_http_requests` / `max_body_http_requests` / `max_messages` / `max_duration_seconds` / `refresh_inventory` / `thread_discovery` |
 | `mentions inbox polled` | `INFO` | `job_id` / `status` / `pages` / `mentions_new` / `stored` / `channels_marked` / `channels_enrolled`。ラウンドの前にメンション受信箱を読んだ |
+| `mentions inbox pages without a mentions field` | `WARN` | `pages` / `pages_without_mentions_field` / `messages_without_mentions_field`。受信箱のページのメッセージがすべて `mentions` フィールドを持たなかった (poll ごとに 1 回) |
 | `account inventory refresh skipped` | `INFO` | `job_id` / `last_refreshed_at` / `reason` (`refreshed_within_interval`、`listing_retry_pending`、`persistent` で常駐セッションが在庫を保っているときは `gateway_session_inventory`) / `listing_retry_at` (一覧の取り直しを待つときだけ)。在庫が新しいため探索を省いた (レポートの `inventory_refresh_skipped`) |
 | `account discovery finished` | `INFO` | `tasks` (実行した discovery 操作数) / `http_attempt_upper_bound` / `failures` / `withheld` / `pending` / `budget_blocked` (1 操作も実行できなかったとき、または要求予算に断られて止まったときに 1) / `cycle_complete` |
 | `account sync progress` | `INFO` | 10 ターゲット試行ごと: `attempted` / `succeeded` / `failed` / `remaining_due` (このラウンド開始時の候補のうち未試行・未 withheld の数) |

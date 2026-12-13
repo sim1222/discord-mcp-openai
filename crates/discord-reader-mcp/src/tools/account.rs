@@ -134,8 +134,9 @@ impl DiscordReaderTools {
     /// Run one bounded fair account synchronization round with persisted checkpoints.
     /// Untouched quiet channels precede attempted targets; later rounds backfill older pages and poll
     /// new messages. Empty pages do not prove history permission. Targets with an unread mention
-    /// are read first, before DMs and other unseen activity; the fair lane keeps its share of the
-    /// round unless the mentions outnumber the priority turns. Public threads no round has read
+    /// of the account or reply to it are read first, before DMs and other unseen activity; the
+    /// fair lane keeps its share of the round unless the mentions outnumber the priority turns.
+    /// Role, @everyone and @here mentions are cached and read as other unseen activity. Public threads no round has read
     /// and the account shows no sign of following get no fair turn (a page read on request does
     /// not count; progress
     /// candidate_targets_outside_fair_lane counts them): a round reads them when a mention or other

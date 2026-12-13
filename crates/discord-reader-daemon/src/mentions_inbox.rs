@@ -68,11 +68,45 @@ impl MentionsPageError {
     }
 }
 
+/// One page of the mentions inbox.
+#[derive(Debug)]
+pub(crate) struct InboxPage {
+    messages: Vec<Message>,
+    /// How many of them came without a `mentions` field at all.
+    without_mentions_field: usize,
+}
+
+impl InboxPage {
+    /// The page as Discord sent it, or `None` when it is not a list of
+    /// messages.
+    fn parse(raw: Value) -> Option<Self> {
+        let without_mentions_field = raw
+            .as_array()?
+            .iter()
+            .filter(|message| message.get("mentions").is_none())
+            .count();
+        Some(Self {
+            messages: serde_json::from_value(raw).ok()?,
+            without_mentions_field,
+        })
+    }
+}
+
+/// Messages that each carry a `mentions` field.
+impl From<Vec<Message>> for InboxPage {
+    fn from(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            without_mentions_field: 0,
+        }
+    }
+}
+
 /// Where mentions and unknown channels' metadata come from.
 #[async_trait::async_trait]
 pub(crate) trait MentionsSource: Send + Sync {
     /// One page of mentions, newest first, older than `before` when given.
-    async fn page(&self, before: Option<&str>) -> Result<Vec<Message>, MentionsPageError>;
+    async fn page(&self, before: Option<&str>) -> Result<InboxPage, MentionsPageError>;
 
     /// Metadata of a channel the cache does not know.
     async fn channel(&self, channel_id: &str) -> Result<Channel, ChannelLookupError>;
@@ -96,7 +130,7 @@ impl DiscordMentions {
 
 #[async_trait::async_trait]
 impl MentionsSource for DiscordMentions {
-    async fn page(&self, before: Option<&str>) -> Result<Vec<Message>, MentionsPageError> {
+    async fn page(&self, before: Option<&str>) -> Result<InboxPage, MentionsPageError> {
         let request = DiscordRequest::GetRecentMentions {
             before: before.map(str::to_owned),
         };
@@ -105,7 +139,7 @@ impl MentionsSource for DiscordMentions {
             .execute_for_background(&request)
             .await
             .map_err(|error| MentionsPageError::Discord(Box::new(error)))?;
-        serde_json::from_value(raw).map_err(|_| MentionsPageError::InvalidResponse)
+        InboxPage::parse(raw).ok_or(MentionsPageError::InvalidResponse)
     }
 
     async fn channel(&self, channel_id: &str) -> Result<Channel, ChannelLookupError> {
@@ -237,11 +271,15 @@ async fn run_poll(
     let mut oldest_read: Option<String> = None;
     let (mut reached_mark, mut short_page, mut capped) = (false, false, false);
     let mut error = None;
+    let (mut pages_without_mentions_field, mut messages_without_mentions_field) = (0_u32, 0_usize);
     loop {
         if pages > 0 {
             tokio::time::sleep(policy.page_spacing).await;
         }
-        let mut page = match source.page(before.as_deref()).await {
+        let InboxPage {
+            messages: mut page,
+            without_mentions_field,
+        } = match source.page(before.as_deref()).await {
             Ok(page) => page,
             Err(MentionsPageError::Discord(api)) if api.is_credential_rejected() => {
                 return Err(PollError::Credential(discord_failure(&api)));
@@ -264,6 +302,10 @@ async fn run_poll(
             break;
         }
         pages += 1;
+        if !page.is_empty() && without_mentions_field == page.len() {
+            pages_without_mentions_field += 1;
+            messages_without_mentions_field += page.len();
+        }
         page.sort_by_key(|message| std::cmp::Reverse(snowflake(&message.id)));
         reached_mark = mark.is_some_and(|mark| page.iter().any(|m| snowflake(&m.id) <= mark));
         short_page = page.len() < usize::from(RECENT_MENTIONS_PAGE);
@@ -285,6 +327,16 @@ async fn run_poll(
         before = oldest_read.clone();
     }
 
+    if pages_without_mentions_field > 0 {
+        // Without the field only a reply to the account can lead; whether
+        // Discord sends it on this route is not verified.
+        tracing::warn!(
+            pages,
+            pages_without_mentions_field,
+            messages_without_mentions_field,
+            "mentions inbox pages without a mentions field"
+        );
+    }
     let saved = save_mentions(source, cache, user, policy, &fetched).await?;
     // A poll that stopped short of the mark leaves the mentions between unread.
     let read_through = mark.is_none() || reached_mark || short_page || capped;
@@ -533,11 +585,32 @@ enum ChannelSave {
     Stored { count: usize, marked: bool },
 }
 
+/// Whether `message` is addressed to the account itself: it mentions `user`,
+/// or it replies to, and does not forward, a message of `user`. A role,
+/// `@everyone` or `@here` mention is not.
+fn addresses_account(message: &Message, user: &str) -> bool {
+    let replies_to_account = message
+        .message_reference
+        .as_ref()
+        .is_none_or(|reference| reference.kind != Some(1))
+        && message
+            .referenced_message
+            .as_ref()
+            .and_then(|target| target.author.as_ref())
+            .is_some_and(|author| author.id == user);
+    message
+        .mentions
+        .iter()
+        .any(|mentioned| mentioned.id == user)
+        || replies_to_account
+}
+
 /// One channel's mentions, saved when the account's policy allows reading
-/// the channel, and its activity raised to the newest of them. That mention
-/// is recorded, so the round reads the channel's target first, only when the
-/// cache did not already hold it: a poll that reads it again does not give
-/// the target its lead back.
+/// the channel, and its activity raised to the newest of them. The newest
+/// one addressed to the account itself ([`addresses_account`]) is recorded,
+/// so the round reads the channel's target first, only when the cache did
+/// not already hold it: a poll that reads it again does not give the target
+/// its lead back.
 fn save_channel_mentions(
     store: &Store,
     user: &str,
@@ -548,13 +621,21 @@ fn save_channel_mentions(
     if policy_withholds(store, user, channel)? {
         return Ok(ChannelSave::Withheld(messages.len()));
     }
-    let unread = store.get_message(newest)?.is_none();
+    let lead = messages
+        .iter()
+        .filter(|message| addresses_account(message, user))
+        .map(|message| message.id.as_str())
+        .max_by_key(|id| snowflake(id));
+    let unread = match lead {
+        Some(id) => store.get_message(id)?.is_none(),
+        None => false,
+    };
     store.insert_messages(messages)?;
     let at = discord_store::sqlite::now_iso();
     let skipped =
         store.raise_channel_activity(user, &[(channel.to_owned(), newest.to_owned())], &at)?;
-    if skipped == 0 && unread {
-        store.mark_mentioned(user, channel, newest, &at)?;
+    if let Some(lead) = lead.filter(|_| skipped == 0 && unread) {
+        store.mark_mentioned(user, channel, lead, &at)?;
     }
     Ok(ChannelSave::Stored {
         count: messages.len(),

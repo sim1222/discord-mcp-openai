@@ -149,8 +149,9 @@ A target already read whose known last message is newer than both what is
 held and what a page reaching the newest message already looked for; or a
 never-read target where the **persistent session** or the mentions inbox poll
 saw a message newer than any such page; or a target with an unread mention
-(the newest mention the poll saved there, above both marks, until a round
-reads one page of the target). A round reads every mentioned target first,
+(the newest mention of the account itself or reply to it the poll saved
+there, above both marks, until a round reads one page of the target; role,
+@everyone and @here mentions only raise activity). A round reads every mentioned target first,
 before DMs and both lanes; the other unseen activity takes turns with active
 DMs in the priority lane.
 _Avoid_: unread (that is the account's read state)

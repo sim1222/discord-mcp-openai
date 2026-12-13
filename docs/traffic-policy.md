@@ -266,10 +266,13 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
 
 - New mentions, those above the mark, are saved as messages, channel by
   channel.
-- Each channel's activity is raised to its newest mention, and that
-  mention is recorded as unread (`mentioned-v1`, see "Mentions first"). The
-  round then reads one page of that channel before any other target, in the
-  same round, because the poll runs first ("Mentions, before both lanes").
+- Each channel's activity is raised to its newest mention, of any kind.
+  The newest one addressed to the account itself, a direct mention or a
+  reply to it, is recorded as unread (`mentioned-v1`, see "Mentions
+  first"). The round then reads one page of that channel before any other
+  target, in the same round, because the poll runs first ("Mentions, before
+  both lanes"). A channel with only role, `@everyone` or `@here` mentions
+  is read as ordinary unseen activity.
 - A channel the cache does not know, typically a thread, is looked up
   through `ChannelDirectory` (`GET /channels/{id}`, background priority).
   The channel is then enrolled as an account target.
@@ -309,11 +312,21 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   - `status`: `done`, `partial`, `skipped`, `paused` or `failed`;
   - `pages`, `mentions_new`, `stored`, `withheld` and `deferred`;
   - `channels_marked`, `channels_enrolled`, `channel_lookups` and
-    `unresolved_channels`;
+    `unresolved_channels`. `channels_marked` counts the channels whose
+    activity the poll raised, whatever the kind of mention, not the ones
+    it gave a lead;
   - `reached_held_mark`, `page_cap_reached`, `newest_id`,
     `covered_from_id` and `error`.
 - The log line `mentions inbox polled` carries the counts. It names no
   channel and no content.
+- **A guard on the payload.** Whether Discord sends `mentions` on this
+  route is not verified: the parser reads an absent field as an empty list,
+  so no direct mention would lead. A page whose messages all lack the field
+  (absent, not an empty array) makes the poll log one warning, `mentions
+  inbox pages without a mentions field`, at `WARN`, once per poll, with
+  `pages`, `pages_without_mentions_field` and
+  `messages_without_mentions_field` only: no id, no content. The first live
+  poll shows whether the route sends the field.
 - `list_recent_mentions` and `list_mentions` return `mentions_inbox`, with
   these fields:
   - `enabled`, `source`, `interval_seconds` and `polled_by`;
@@ -542,11 +555,11 @@ active or was a DM.
 **Mentions, before both lanes (since the owner's decision of
 2026-12-13).** A due target with an **unread mention** is drawn before
 either lane's turn, a DM or group DM included: mentioned DMs first, then
-newest known activity first. An unread mention is the newest mention of the
-account the mentions inbox poll saved in the target, while it is newer than
-both the newest message held and the checked activity (below), and no round
-has read a page of the target since. It makes the target unseen even when
-its known activity does not.
+newest known activity first. An unread mention is the newest message
+addressed to the account itself that the mentions inbox poll saved in the
+target, while it is newer than both the newest message held and the checked
+activity (below), and no round has read a page of the target since. It makes
+the target unseen even when its known activity does not.
 
 - Each mention read counts as a priority turn. The fair lane then takes the
   turns it missed, and the lanes alternate again from the round's leader.
@@ -566,11 +579,15 @@ its known activity does not.
   the mentions. The fair lane loses turns only while more channels are
   newly mentioned than half a round reads; while more than `max_targets`
   are newly mentioned per round, it gets none.
-- Role, `@everyone` and `@here` mentions count as mentions: the poll reads
-  the inbox with `roles=true` and `everyone=true` and marks every channel
-  it saves a new mention in. An account in busy guilds therefore fills
-  the priority lane with mentions more often than direct mentions alone
-  would.
+- **Only a message addressed to the account leads** (the owner's
+  decision, 2026-12-13): the account's id in its `mentions`, or a reply,
+  not a forward (`message_reference.type` 1), whose `referenced_message`
+  author is the account. Role, `@everyone` and `@here` mentions, which the
+  poll reads with `roles=true` and `everyone=true`, are still saved and
+  still raise the channel's activity. The channel is then read as ordinary
+  unseen activity, by age, in an unseen turn; it does not lead. A channel
+  with a direct mention and a newer `@everyone` leads by the direct
+  mention, and its activity is raised to the `@everyone`.
 - A mentioned target attempted in the last 15 minutes still comes last, as
   every recent attempt does. A round reads a target once; only rounds
   closer than 15 minutes apart, or an attempt whose page neither saved nor
@@ -650,7 +667,8 @@ threads alone, its remaining turns go down the priority lane's order.
     id, under the key `mentioned-v1` in `account_discovery_checkpoints`; no
     schema change. The poll writes it when it saves a channel's mentions
     and raises the channel's activity (`Store::mark_mentioned`), for a
-    ledger target that is not blocked.
+    ledger target that is not blocked, with the newest message there
+    addressed to the account itself.
   - **One read, not more.** The owner's rule: a mention must not hold the
     head of the lane, or cost requests, beyond reading it once. The poll
     already caches the mention message itself, so "read in the same round"

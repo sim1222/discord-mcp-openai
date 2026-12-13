@@ -417,10 +417,13 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
   account, at background priority and within the budget.
 - Later polls read newest first and stop at the last mention held, at most
   4 pages, 1.5 s apart.
-- New mentions are saved. Their channels are marked as having unseen
-  activity and an unread mention, so the same round reads one page of each
-  before any other target (§7.6, "Mentions first" and "Mentions before
-  DMs").
+- New mentions are saved, and their channels are marked as having unseen
+  activity. A channel whose new mentions include one addressed to the
+  account itself (a direct mention, or a reply to it) also gets an unread
+  mention, so the same round reads one page of it before any other target
+  (§7.6, "Mentions first", "Mentions before DMs" and "Only mentions of the
+  account lead"). Role, `@everyone` and `@here` mentions are read as
+  ordinary unseen activity.
 - Unknown channels, typically threads, are looked up and enrolled, at most
   5 a poll. A thread the cache holds with its parent but the ledger lacks is
   enrolled without a lookup; a cached thread without its parent is only
@@ -627,7 +630,8 @@ default round and the mention waited.
   `account_discovery_checkpoints` (`Store::mark_mentioned`). No schema
   change. The poll writes it when it saves a channel's mentions and raises
   the channel's activity, only for a mention the cache did not already hold
-  and only for a ledger target that is not blocked.
+  and only for a ledger target that is not blocked; since 2026-12-13 only
+  for a message addressed to the account itself (below).
 - **Why not `gateway_channel_activity`.** The poll raises it, but so does
   every Gateway message, so it cannot tell a mention from other activity.
   The poll's own state holds one newest id for the whole inbox, not one per
@@ -708,15 +712,45 @@ and more mentioned targets waited a round each.
   The fair lane loses turns only while more channels are newly mentioned
   than half a round reads. A poll runs before each round, so while more
   than `max_targets` channels are newly mentioned per round, the fair lane
-  gets nothing for as long as that lasts. Role, `@everyone` and `@here`
-  mentions count as mentions (the poll reads with `roles=true` and
-  `everyone=true`), so an account in busy guilds fills the priority lane
-  with mentions more often than direct mentions alone would.
+  gets nothing for as long as that lasts. Only mentions of the account
+  itself and replies to it count (below), so `@everyone` announcements and
+  role pings in busy guilds do not fill the lane.
 - **Unchanged.** A mentioned target attempted in the last 15 minutes still
   comes last. A lead still ends after one page, a failure or a withheld
   skip. A round reads as many targets as before, so the request count does
   not change. No progress field changes; the contract stays at revision
   13.
+
+**Only mentions of the account lead (the owner's decision, 2026-12-13).**
+The poll reads the inbox with `roles=true` and `everyone=true`, so as first
+built every role, `@everyone` and `@here` mention also took the lead, and a
+busy guild's announcements could fill the priority lane.
+
+- **The rule.** A saved message leads only when it is addressed to the
+  account itself: the account's id is in its `mentions`, or it is a reply,
+  not a forward (`message_reference.type` 1), whose `referenced_message`
+  author is the account (`addresses_account` in `mentions_inbox.rs`).
+- **What the others still get.** Role, `@everyone` and `@here` mentions
+  are still saved, and they still raise the channel's activity, so the
+  channel is read as ordinary unseen activity, by age, in an unseen turn.
+- **Two marks per channel.** The activity is raised to the newest mention
+  of any kind; the lead and its "not already cached" check use the newest
+  one addressed to the account. A channel with a direct mention and a newer
+  `@everyone` leads by the direct mention, and gets no lead when the cache
+  already held the direct mention.
+- **No contract change.** `channels_marked` keeps its meaning: the channels
+  whose activity the poll raised, not the ones given a lead. Entries an
+  earlier poll recorded for role or `@everyone` mentions end after one page
+  as before, so nothing is migrated.
+- **The unverified field.** Every field is parsed with a default, the test
+  payloads are written by hand, and no real inbox page is captured in the
+  repository. If the route omitted `mentions`, no direct mention would
+  lead, silently. So a page whose messages all lack the field (absent, not
+  an empty array) logs one warning per poll, `mentions inbox pages without
+  a mentions field`, with counts only. The first live poll shows whether
+  the route sends it. A read-only count over production
+  `messages.message_json` in the poll's covered id range would show the
+  same without waiting.
 
 **How late a new message reaches the cache, before and after.**
 
@@ -736,7 +770,7 @@ and more mentioned targets waited a round each.
 
 | Where the new message is | What reads it | 30-minute schedule | 6-hour schedule |
 |---|---|---|---|
-| A mention of the account anywhere | The inbox poll before the round caches the mention; the round then reads one page of the channel before any other target, DMs included, the fair lane yielding the turns past the priority lane's 5 | next round, ≤ 30 min, for every mentioned channel up to `max_targets` (was: 2 while DMs were due, the rest a round each later) | next round, ≤ 6 h, for every mentioned channel up to `max_targets` (was: as on the left) |
+| A mention of the account anywhere, or a reply to it | The inbox poll before the round caches the mention; the round then reads one page of the channel before any other target, DMs included, the fair lane yielding the turns past the priority lane's 5. A role, `@everyone` or `@here` mention is cached the same way, but its channel waits as ordinary unseen activity (the guild-channel row below, without the channel list's delay) | next round, ≤ 30 min, for every mentioned channel up to `max_targets` (was: 2 while DMs were due, the rest a round each later) | next round, ≤ 6 h, for every mentioned channel up to `max_targets` (was: as on the left) |
 | A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM. A round with mentions has fewer priority turns left: with 5 or more mentioned channels in a default round, DMs and other unseen activity get none that round | 3–3.5 h in rounds without mentions (unchanged) | 36–42 h in rounds without mentions (unchanged) |
 | A quieter DM | The next DM list (≤ 24 h) raises its activity; then the priority lane | ≤ about 24.5 h (unchanged) | ≤ about 30 h (unchanged) |
 | A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round (fewer in a round with mentions) | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
@@ -834,6 +868,20 @@ and more mentioned targets waited a round each.
     rejected mention is replaced by the next one; after a round of 5, the 2
     mentions it did not reach lead the next one),
     `a_mentioned_dm_ranks_with_the_mentions_and_a_recent_attempt_still_yields`.
+- Added for "Only mentions of the account lead" (`mentions_inbox/tests.rs`):
+  - `only_a_mention_of_the_account_or_a_reply_to_it_takes_the_lead`: a
+    direct mention and a reply to the account lead; a role mention,
+    `@everyone`, `@here`, a forward of the account's message and a reply to
+    another user with `@everyone` do not. All 7 are saved, all 7 channels'
+    activity is raised, and `channels_marked` is 7;
+  - `a_direct_mention_leads_by_its_own_id_under_a_newer_everyone`: the
+    lead is the direct mention, the activity the newer `@everyone`; with
+    the direct mention already cached, there is no lead;
+  - `a_page_counts_its_messages_without_a_mentions_field` (an empty array
+    is a field);
+  - `pages_without_a_mentions_field_log_one_warning_per_poll_with_counts_only`:
+    3 pages, 2 without the field, log one `WARN` with the counts and no id
+    or content; a page with an empty field logs nothing.
 
 ## 8. Gaps left, and why
 

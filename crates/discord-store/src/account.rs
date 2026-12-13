@@ -834,7 +834,7 @@ impl Store {
         self.save_account_discovery_checkpoint(user, MENTIONS_INBOX_KEY, state, at)
     }
 
-    /// Record that the mentions inbox saved `message`, which mentions `user`,
+    /// Record that the mentions inbox saved `message`, addressed to `user`,
     /// in `channel`: the channel's target is then drawn before either lane's
     /// turn (see [`Store::due_account_schedule`]), until a round reads one page
     /// of it, fails it or skips it as withheld (see [`Store::forget_mentions`]),
