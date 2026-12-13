@@ -149,8 +149,8 @@ A target already read whose known last message is newer than both what is
 held and what a page reaching the newest message already looked for; or a
 never-read target where the **persistent session** or the mentions inbox poll
 saw a message newer than any such page; or a target with an unread mention
-(the newest mention the poll saved there, above both marks), which comes
-first. In the priority lane it takes turns with active DMs.
+(the newest mention the poll saved there, above both marks, until a round
+reads one page of the target), which comes first. In the priority lane it takes turns with active DMs.
 _Avoid_: unread (that is the account's read state)
 
 **Unfollowed thread**:

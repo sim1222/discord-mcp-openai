@@ -418,11 +418,12 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
 - Later polls read newest first and stop at the last mention held, at most
   4 pages, 1.5 s apart.
 - New mentions are saved. Their channels are marked as having unseen
-  activity and an unread mention, so the same round reads them first among
-  the unseen targets (§7.6, "Mentions first").
+  activity and an unread mention, so the same round reads one page of each
+  first among the unseen targets (§7.6, "Mentions first").
 - Unknown channels, typically threads, are looked up and enrolled, at most
   5 a poll. A thread the cache holds with its parent but the ledger lacks is
-  enrolled without a lookup.
+  enrolled without a lookup; a cached thread without its parent is only
+  raised, never looked up.
 - Exclusions and execution policy are honoured. Exclusion is decided by the
   channel's own guild, because a message may omit it.
 - Jobs scoped by `guild_ids` or `channel_ids` do not poll. The poll stops at
@@ -512,8 +513,8 @@ now".
   - A mention: the inbox poll (§7.4) raises the thread's activity, records
     the mention, and enrolls a thread the ledger lacks (looked up, or taken
     from the cache when it holds the thread's parent); the priority lane
-    reads it first among the unseen targets, in the same round ("Mentions
-    first" below).
+    reads one page of it first among the unseen targets, in the same round
+    ("Mentions first" below).
   - The priority lane's "everything else" group, where unfollowed threads
     come after every other target, once DMs, unseen activity and every other
     due target leave a turn free. In a full round that does not happen. As
@@ -535,7 +536,9 @@ now".
   deployed). The `start_account_sync` description no longer says to repeat
   rounds until known initial pages are obtained, which these targets never
   are; it names the field.
-- **Cost.** No request. About 0.1 s more per ranking at 140,000 targets.
+- **Cost.** No request. The followed set costs about 0.1 s of a 1.5 s
+  ranking at 139,439 targets and 12,000 read states (release build,
+  re-measured on 2026-12-13 after the `marks` CTE below).
 
 **"Joined" evidence in the store.**
 
@@ -619,7 +622,8 @@ default round and the mention waited.
   inbox poll saved there, under the key `mentioned-v1` in
   `account_discovery_checkpoints` (`Store::mark_mentioned`). No schema
   change. The poll writes it when it saves a channel's mentions and raises
-  the channel's activity.
+  the channel's activity, only for a mention the cache did not already hold
+  and only for a ledger target that is not blocked.
 - **Why not `gateway_channel_activity`.** The poll raises it, but so does
   every Gateway message, so it cannot tell a mention from other activity.
   The poll's own state holds one newest id for the whole inbox, not one per
@@ -630,10 +634,47 @@ default round and the mention waited.
   is not, and leads the other unseen targets. It still takes turns with DMs
   and a target attempted in the last 15 minutes still comes last, so the
   mention is the round's first or second priority turn.
-- **Clean-up.** A page that holds the mention or looked past it drops the
-  entry in the page's transaction. A mention read on request ends the lead
-  through the held cursor, and its entry stays until a round reads the
-  target. An unreadable map reads as empty and the next mention rebuilds it.
+- **One read, not more (after the re-review of `7670604`).** The owner's
+  rule: a mention must not hold the head of the lane, or cost requests,
+  beyond reading it once. The poll already caches the mention message, so
+  "read in the same round" means one page of the channel plus that message,
+  not a page that reaches the mention. A busy channel whose cursor is far
+  behind the mention would otherwise have held the first unseen turn for
+  dozens of rounds.
+  - A round's page of the target drops the entry, whether or not it reaches
+    the mention, in the page's transaction; so does a failed page (5xx,
+    timeout, 403 without a resource code, an invalid page), in the failure's
+    transaction.
+  - A round that skips the target as withheld drops it, and so does a live
+    session proving the target gone (`KnownGone`), when the round ranks.
+  - The target then ranks as ordinary unseen activity while its known
+    activity is above what is held.
+  - A mention read on request ends the lead through the held cursor.
+  - A poll that reads the same mention again (its mark not moved, a lookup
+    deferred) does not mark it again: only a mention the cache did not
+    already hold is marked.
+  - Every rewrite of the map drops channels no longer in the ledger or
+    blocked. An unreadable map reads as empty and the next mention rebuilds
+    it.
+- **One CTE for both marks.** As first committed (`902c270`), the ranking
+  read `activity-checked-v1` and `mentioned-v1` through two CTEs. SQLite
+  then scanned the checked activity for every target ("SCAN k LEFT-JOIN"),
+  about 5 ms per entry at 139,439 targets. Now one CTE, `marks`, groups both
+  by channel and is joined by an automatic index ("SEARCH k USING AUTOMATIC
+  COVERING INDEX").
+
+  | Ranking, release build, in memory, 139,439 targets, 12,000 read states, 100 mentions | Time |
+  |---|---|
+  | Two CTEs, 2,000 checked entries | 10.4–10.6 s |
+  | `marks`, 0 checked entries | 1.48–1.50 s |
+  | `marks`, 2,000 checked entries | 1.47–1.50 s |
+  | `marks`, 10,000 checked entries | 1.48–1.55 s |
+  | `marks`, 2,000 checked entries, no followed set | 1.38–1.40 s |
+
+  `the_ranking_reaches_each_targets_activity_marks_by_key` pins the plan.
+  It holds without `sqlite_stat1`; before deploying, run `EXPLAIN QUERY
+  PLAN` of the ranking read-only on production and count the entries of
+  `activity-checked-v1`.
 
 **How late a new message reaches the cache, before and after.**
 
@@ -653,7 +694,7 @@ default round and the mention waited.
 
 | Where the new message is | What reads it | 30-minute schedule | 6-hour schedule |
 |---|---|---|---|
-| A mention of the account anywhere | The inbox poll before the round, then the priority lane in the same round, first among the unseen targets (2 of a default round's 5 priority turns while DMs are due; more mentioned targets wait a round each) | next round, ≤ 30 min (unchanged) | next round, ≤ 6 h (unchanged) |
+| A mention of the account anywhere | The inbox poll before the round caches the mention; the priority lane then reads one page of the channel in the same round, first among the unseen targets (2 of a default round's 5 priority turns while DMs are due; more mentioned targets wait a round each) | next round, ≤ 30 min (unchanged) | next round, ≤ 6 h (unchanged) |
 | A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM | 3–3.5 h (unchanged) | 36–42 h (unchanged) |
 | A quieter DM | The next DM list (≤ 24 h) raises its activity; then the priority lane | ≤ about 24.5 h (unchanged) | ≤ about 30 h (unchanged) |
 | A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
@@ -707,9 +748,12 @@ default round and the mention waited.
     targets reads it.
 - Added after the review of `fe7437f`:
   - `discord-store`:
-    `a_mention_leads_the_other_unseen_targets_until_a_page_reads_it` (held
-    and never-read targets; a page short of the mention keeps the lead, one
-    reaching it drops the entry),
+    `a_mention_leads_the_other_unseen_targets_until_a_round_reads_one_page`
+    (held and never-read targets; a page short of the mention ends the lead,
+    and an empty page settles through `activity_checked_through`),
+    `a_failed_page_ends_a_mentions_lead_and_leaves_the_target_unseen`,
+    `rewriting_the_mentions_keeps_only_ledger_targets_not_blocked`,
+    `the_ranking_reaches_each_targets_activity_marks_by_key`,
     `a_mention_alone_puts_its_target_among_the_unseen`,
     `an_unreadable_mention_record_is_rebuilt_and_ranks_nothing`,
     `unfollowed_threads_follow_every_other_target_in_the_rest_of_the_priority_lane`,
@@ -724,6 +768,10 @@ default round and the mention waited.
     `a_cached_thread_without_its_parent_is_looked_up`,
     `a_cached_thread_under_an_excluded_guild_or_parent_is_not_enrolled`,
     `a_cached_thread_without_its_guild_is_not_enrolled_under_its_parents_excluded_guild`,
+    `a_cached_thread_without_its_parent_is_not_looked_up_and_only_raised`,
+    `a_mention_the_cache_already_holds_is_not_marked_again`,
+    `a_mentioned_target_skipped_as_withheld_loses_its_lead`,
+    `a_mentioned_target_a_live_session_proves_gone_loses_its_lead`,
     `the_progress_during_a_round_reports_the_candidates_the_fair_lane_leaves_out`.
 
 ## 8. Gaps left, and why

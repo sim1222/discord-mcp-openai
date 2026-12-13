@@ -428,17 +428,19 @@ async fn save_mentions(
             outcome.withheld += messages.len();
             continue;
         }
-        // The cache enrolls a channel outside the ledger, or a thread whose
-        // parent it holds, unless the policy withholds it; a channel the cache
-        // lacks, or a thread without its parent, is looked up.
-        let needs_lookup = match &known {
-            None => true,
-            Some(_) if targeted => false,
-            Some(channel) => matches!(channel.kind, 10..=12) && channel.parent_id.is_none(),
+        // Only a channel the cache lacks is looked up, which is how its scope
+        // becomes known. The cache enrolls a channel outside the ledger unless
+        // the policy withholds it; a cached thread without its parent is not
+        // enrolled, its activity only raised.
+        let needs_lookup = known.is_none();
+        let enrollable = |channel: &Channel| {
+            !targeted
+                && !withheld
+                && (!matches!(channel.kind, 10..=12) || channel.parent_id.is_some())
         };
         // A lookup that may succeed later: mentions it leaves withheld wait.
         let mut lookup_may_succeed = false;
-        if let Some(channel) = known.filter(|_| !targeted && !needs_lookup && !withheld) {
+        if let Some(channel) = known.filter(enrollable) {
             let owner = user.to_owned();
             outcome.channels_enrolled += cache
                 .write(move |store| {
@@ -530,8 +532,10 @@ enum ChannelSave {
 }
 
 /// One channel's mentions, saved when the account's policy allows reading
-/// the channel, its activity raised to the newest of them, and that mention
-/// recorded so the channel's target leads the round's unseen targets.
+/// the channel, and its activity raised to the newest of them. That mention
+/// is recorded, so the channel's target leads the round's unseen targets,
+/// only when the cache did not already hold it: a poll that reads it again
+/// does not give the target its lead back.
 fn save_channel_mentions(
     store: &Store,
     user: &str,
@@ -542,11 +546,12 @@ fn save_channel_mentions(
     if policy_withholds(store, user, channel)? {
         return Ok(ChannelSave::Withheld(messages.len()));
     }
+    let unread = store.get_message(newest)?.is_none();
     store.insert_messages(messages)?;
     let at = discord_store::sqlite::now_iso();
     let skipped =
         store.raise_channel_activity(user, &[(channel.to_owned(), newest.to_owned())], &at)?;
-    if skipped == 0 {
+    if skipped == 0 && unread {
         store.mark_mentioned(user, channel, newest, &at)?;
     }
     Ok(ChannelSave::Stored {

@@ -552,27 +552,41 @@ async fn a_mention_in_a_cached_thread_outside_the_ledger_enrolls_it_without_a_lo
 }
 
 #[tokio::test]
-async fn a_cached_thread_without_its_parent_is_looked_up() {
+async fn a_cached_thread_without_its_parent_is_not_looked_up_and_only_raised() {
     let store = store_with_channel();
     cache_thread(&store, "300", "100", None);
     let inbox = FakeInbox::with_pages(vec![vec![mention(900, "300", Some("100"))]]);
-    inbox.channels.lock().unwrap().insert(
-        "300".into(),
-        Ok(serde_json::from_value(
-            json!({"id":"300","type":11,"guild_id":"100","parent_id":"200"}),
-        )
-        .unwrap()),
-    );
     let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
         .await
         .unwrap();
-    assert_eq!(*inbox.looked_up.lock().unwrap(), vec!["300".to_string()]);
-    assert_eq!(report["channels_enrolled"], 1, "{report}");
-    let targets = due(&store);
-    assert_eq!(
-        target(&targets, "300").unwrap().parent_id.as_deref(),
-        Some("200")
-    );
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["channel_lookups"], 0, "{report}");
+    assert_eq!(report["channels_enrolled"], 0, "{report}");
+    assert_eq!(report["channels_marked"], 1, "{report}");
+    assert!(held(&store, 900));
+    assert!(!store.has_account_target(ME, "300").unwrap());
+}
+
+#[test]
+fn a_mention_the_cache_already_holds_is_not_marked_again() {
+    let store = store_with_channel();
+    let unread = |store: &Store| {
+        store
+            .account_discovery_checkpoint(ME, "mentioned-v1")
+            .unwrap()
+            .map(|state| state["mentioned"].clone())
+    };
+    let page = [mention(900, "200", Some("100"))];
+    save_channel_mentions(&store, ME, "200", &page, "900").unwrap();
+    assert_eq!(unread(&store), Some(json!({"200": "900"})));
+    // A round reads one page of the channel.
+    store
+        .forget_mentions(ME, &["200".to_owned()], "2026-12-13T00:00:00Z")
+        .unwrap();
+    assert_eq!(unread(&store), Some(json!({})));
+    // A poll that reads the same mention again, its mark not moved.
+    save_channel_mentions(&store, ME, "200", &page, "900").unwrap();
+    assert_eq!(unread(&store), Some(json!({})));
 }
 
 #[tokio::test]

@@ -268,14 +268,17 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   channel.
 - Each channel's activity is raised to its newest mention, and that
   mention is recorded as unread (`mentioned-v1`, see "Mentions first"). The
-  round's priority lane then reads that channel first among the unseen
-  targets, in the same round, because the poll runs first.
+  round's priority lane then reads one page of that channel first among the
+  unseen targets, in the same round, because the poll runs first.
 - A channel the cache does not know, typically a thread, is looked up
   through `ChannelDirectory` (`GET /channels/{id}`, background priority).
   The channel is then enrolled as an account target.
 - A channel the cache holds but the ledger lacks (a thread `list_threads` or
   `get_channel` cached) is enrolled from the cache, without a request. A
-  cached thread without its parent is looked up instead.
+  cached thread without its parent is neither looked up nor enrolled: its
+  activity is only raised. Only a channel the cache lacks is looked up,
+  which is also how its scope becomes known while any exclusion is on
+  record.
 - At most 5 channels are looked up per poll. Channels with the newest
   mentions go first. A lookup past the cap, or one the budget refuses, waits
   for the next poll. The mark stays below the waiting mentions, so the next
@@ -553,7 +556,8 @@ last. The others fall into three groups:
   A target with an **unread mention** comes first, then newest known
   activity first. An unread mention is the newest mention of the account the
   mentions inbox poll saved in the target, while it is newer than both marks
-  above. It makes the target unseen even when its known activity does not.
+  above and no round has read a page of the target since (below). It makes
+  the target unseen even when its known activity does not.
 - **Everything else,** newest known activity first, with **unfollowed
   threads** (below) after every other target.
 
@@ -601,11 +605,30 @@ threads alone, its remaining turns go down the priority lane's order.
   - The record is a per-account JSON map, channel to newest saved mention
     id, under the key `mentioned-v1` in `account_discovery_checkpoints`; no
     schema change. The poll writes it when it saves a channel's mentions
-    and raises the channel's activity (`Store::mark_mentioned`).
-  - The ranking query compares it with the target's held cursor and checked
-    activity, so a mention read on request ends its lead at once. A page that
-    holds the mention or looked past it also drops its entry, in the same
-    transaction.
+    and raises the channel's activity (`Store::mark_mentioned`), for a
+    ledger target that is not blocked.
+  - **One read, not more.** The owner's rule: a mention must not hold the
+    head of the lane, or cost requests, beyond reading it once. The poll
+    already caches the mention message itself, so "read in the same round"
+    means one page of the channel plus that cached message, not a page that
+    reaches the mention. A round's page of the target ends the lead whether
+    or not it reaches the mention; so does a failed page (a 5xx, a timeout, a
+    403 without a resource code, an invalid page), a skip as withheld, and a
+    live session proving the target gone. The target then ranks as ordinary
+    unseen activity while its known activity is above what is held, and the
+    message stays cached. A poll that reads the same mention again (its mark
+    not moved) does not mark it again: only a mention the cache did not
+    already hold is marked.
+  - The ranking query also compares it with the target's held cursor and
+    checked activity, so a mention read on request ends its lead at once.
+  - Every rewrite of the map drops channels no longer in the ledger or
+    blocked, so it holds only mentions no round has read yet.
+  - The ranking reads `activity-checked-v1` and `mentioned-v1` through one
+    CTE, `marks`, joined by key. With one CTE for each, SQLite scanned the
+    checked activity for every target: 10.5 s instead of 1.5 s at 139,439
+    targets and 2,000 checked entries (release build, in memory). A test
+    pins the keyed search. The plan holds without `sqlite_stat1`; production
+    has not been checked with `EXPLAIN QUERY PLAN`.
   - `gateway_channel_activity` could not serve: the Gateway writes it for any
     message, so it cannot tell a mention from other activity.
   - An unreadable map is treated as empty and rebuilt by the next mention;
@@ -617,9 +640,9 @@ threads alone, its remaining turns go down the priority lane's order.
     turns give unseen activity 2; more mentioned targets than that wait a
     round each. A target attempted in the last 15 minutes still comes last.
 - **Never-read targets** do not count as unseen, unless a Gateway event or
-  the mentions inbox poll raised their activity, or it saved a mention there. They fall into "everything
-  else", so they cannot crowd DMs or active channels out of the priority
-  lane. Never-read channels are left to the fair lane's never-attempted-first
+  the mentions inbox poll raised their activity, or it saved a mention
+  there. They fall into "everything else", so they cannot crowd DMs or
+  active channels out of the priority lane. Never-read channels are left to the fair lane's never-attempted-first
   order; unfollowed threads, including threads found in starter messages, are
   not in the fair lane at all (below).
 - **Phantom activity.** Discord's `last_message_id` may name a deleted
@@ -689,10 +712,10 @@ tripled the fair lane.
 - **What still reads an unfollowed thread:**
   - The priority lane, when the thread shows unseen activity. The mentions
     inbox poll raises a mentioned thread's activity and records the mention,
-    so it leads the unseen targets and the same round reads it. It enrolls a
-    thread the ledger lacks: one it looks up, or one the cache already holds
-    with its parent (from `list_threads` or `get_channel`), without a
-    request. After that the thread has been attempted and is in the fair
+    so it leads the unseen targets and the same round reads one page of it.
+    It enrolls a thread the ledger lacks: one it looks up because the cache
+    lacks it, or one the cache already holds with its parent (from
+    `list_threads` or `get_channel`), without a request. After that the thread has been attempted and is in the fair
     lane.
   - The priority lane's "everything else" group, where unfollowed threads
     come after every other target. A priority turn reaches one only when
@@ -720,8 +743,10 @@ tripled the fair lane.
   these never get one by design. The log line
   `account sync round finished` carries it as `outside_fair_lane`.
 - **Cost.** No request. The ranking query builds the followed set once per
-  round: about 0.1 s more at 140,000 targets and 12,000 read states (1.3 s in
-  all, release build).
+  round: about 0.1 s of 1.5 s at 139,439 targets and 12,000 read states
+  (release build, in memory, re-measured on 2026-12-13 with the `marks`
+  CTE: 1.48–1.50 s with 0, 2,000 or 10,000 checked-activity entries and 100
+  mentions; 1.39 s without the followed set).
 
 **Default budgets:**
 

@@ -333,6 +333,11 @@ trait AccountSyncState: Send + Sync {
     async fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
+    /// The round skipped `channel` as withheld: its unread mention no longer
+    /// leads the priority lane.
+    async fn skipped_withheld(&self, _user: &str, _channel: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
     async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError>;
     async fn save_page(
         &self,
@@ -418,18 +423,30 @@ impl AccountSyncState for SqliteAccountState {
         let (known_gone, skipped) = (self.known_gone.clone(), Arc::clone(&self.skipped));
         self.cache
             .within(budget, move |store| {
-                store.due_account_schedule(&user, &at, TrafficPolicy::DM_ACTIVE_WINDOW, |target| {
-                    if !scope.target(target) {
-                        return false;
-                    }
-                    match known_gone.as_ref().and_then(|rule| rule.gone(target)) {
-                        Some(reason) => {
-                            skipped.count(reason);
-                            false
+                let gone = std::cell::RefCell::new(Vec::new());
+                let schedule = store.due_account_schedule(
+                    &user,
+                    &at,
+                    TrafficPolicy::DM_ACTIVE_WINDOW,
+                    |target| {
+                        if !scope.target(target) {
+                            return false;
                         }
-                        None => true,
-                    }
-                })
+                        match known_gone.as_ref().and_then(|rule| rule.gone(target)) {
+                            Some(reason) => {
+                                skipped.count(reason);
+                                gone.borrow_mut().push(target.channel_id.clone());
+                                false
+                            }
+                            None => true,
+                        }
+                    },
+                )?;
+                let gone = gone.into_inner();
+                if !gone.is_empty() {
+                    store.forget_mentions(&user, &gone, &at)?;
+                }
+                Ok(schedule)
             })
             .await
     }
@@ -441,6 +458,12 @@ impl AccountSyncState for SqliteAccountState {
                     || (store.has_execution_restrictions()?
                         && !store.target_execution_scope_known(&user, &channel)?))
             })
+            .await
+    }
+    async fn skipped_withheld(&self, user: &str, channel: &str) -> Result<(), StoreError> {
+        let (user, channels) = (user.to_owned(), [channel.to_owned()]);
+        self.cache
+            .write(move |store| store.forget_mentions(&user, &channels, &now_iso()))
             .await
     }
     async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError> {
@@ -1037,6 +1060,9 @@ async fn run_round(
             .withheld(&job.account_user_id, &target.channel_id)
             .await?
         {
+            state
+                .skipped_withheld(&job.account_user_id, &target.channel_id)
+                .await?;
             withheld_targets.push(target.channel_id.clone());
             continue;
         }
@@ -2966,6 +2992,94 @@ pub(crate) mod tests {
         let report = run_round(&state, &source, job, &pages_of(1)).await.unwrap();
         assert_eq!(report.progress["candidate_targets"], 2);
         assert_eq!(report.progress["candidate_targets_outside_fair_lane"], 1);
+    }
+
+    /// Channel 10 and thread 20 of account `9`; 20's parent is unknown, so
+    /// with any exclusion on record its scope is unknown and a round skips it
+    /// as withheld. A mention marks 20.
+    fn mentioned_thread_of_unknown_scope() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .begin_account_inventory("9", "g", "2026-01-01")
+            .unwrap();
+        let channels = [
+            Channel {
+                id: "10".into(),
+                guild_id: Some("40".into()),
+                kind: 0,
+                last_message_id: Some("900".into()),
+                ..Default::default()
+            },
+            Channel {
+                id: "20".into(),
+                guild_id: Some("40".into()),
+                parent_id: Some("99".into()),
+                kind: 11,
+                last_message_id: Some("800".into()),
+                ..Default::default()
+            },
+        ];
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("9", "g", &channels, "2026-01-01")
+            .unwrap();
+        store
+            .persist_account_exclusions("9", &["999".into()], &[], "2026-01-01")
+            .unwrap();
+        store
+            .mark_mentioned("9", "20", "850", "2026-01-01T00:00:00Z")
+            .unwrap();
+        store
+    }
+
+    fn unread_mentions(store: &Store) -> Value {
+        store
+            .account_discovery_checkpoint("9", "mentioned-v1")
+            .unwrap()
+            .map_or(Value::Null, |state| state["mentioned"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_target_skipped_as_withheld_loses_its_lead() {
+        let store = mentioned_thread_of_unknown_scope();
+        assert_eq!(unread_mentions(&store), json!({"20": "850"}));
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+        let source = RecordingSource(Mutex::new(vec![]));
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let report = run_round(&state, &source, job, &pages_of(1)).await.unwrap();
+        assert_eq!(report.progress["withheld_targets"], json!(["20"]));
+        assert_eq!(*source.0.lock().unwrap(), ["10"]);
+        assert_eq!(unread_mentions(&store), json!({}));
+    }
+
+    struct GoneThread(&'static str);
+    impl KnownGone for GoneThread {
+        fn gone(&self, target: &AccountTarget) -> Option<GoneReason> {
+            (target.channel_id == self.0).then_some(GoneReason::DeletedThread)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_target_a_live_session_proves_gone_loses_its_lead() {
+        let store = mentioned_thread_of_unknown_scope();
+        let state = SqliteAccountState {
+            known_gone: Some(Arc::new(GoneThread("20"))),
+            ..SqliteAccountState::new(JobCache::new(Arc::clone(&store)))
+        };
+        let schedule = state
+            .targets(
+                "9",
+                "2026-01-02T00:00:00Z",
+                &AccountScope::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(schedule.len(), 1);
+        assert_eq!(unread_mentions(&store), json!({}));
     }
 
     /// Reads the job's saved progress before each page.
