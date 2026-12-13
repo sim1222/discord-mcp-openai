@@ -535,9 +535,9 @@ enum ChannelSave {
 
 /// One channel's mentions, saved when the account's policy allows reading
 /// the channel, and its activity raised to the newest of them. That mention
-/// is recorded, so the channel's target leads the round's unseen targets,
-/// only when the cache did not already hold it: a poll that reads it again
-/// does not give the target its lead back.
+/// is recorded, so the round reads the channel's target first, only when the
+/// cache did not already hold it: a poll that reads it again does not give
+/// the target its lead back.
 fn save_channel_mentions(
     store: &Store,
     user: &str,

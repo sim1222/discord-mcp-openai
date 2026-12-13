@@ -644,7 +644,10 @@ scheduled from two lanes that alternate slot by slot:
   it keeps its share of the round unless the mentions outnumber the priority
   lane's share; then they take fair turns too, up to `max_targets`, for that
   round only. A mentioned target attempted within the last 15 minutes still
-  yields to every other due target.
+  yields to every other due target. Role, `@everyone` and `@here` mentions
+  count. As first deployed in revision 13, a mention took turns with DMs;
+  reading mentions before DMs (2026-12-13) changes the order only, so the
+  revision stays 13.
   - An unread mention is the newest mention of the account the mentions inbox
     poll saved in the target (one the cache did not already hold), while it
     is newer than both the newest message held and the activity a page

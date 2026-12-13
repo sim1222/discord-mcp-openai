@@ -704,8 +704,12 @@ and more mentioned targets waited a round each.
     the mentions.
 
   The fair lane loses turns only while more channels are newly mentioned
-  than half a round reads; the inbox poll's cap of 100 mentions a poll
-  bounds that.
+  than half a round reads. A poll runs before each round, so while more
+  than `max_targets` channels are newly mentioned per round, the fair lane
+  gets nothing for as long as that lasts. Role, `@everyone` and `@here`
+  mentions count as mentions (the poll reads with `roles=true` and
+  `everyone=true`), so an account in busy guilds fills the priority lane
+  with mentions more often than direct mentions alone would.
 - **Unchanged.** A mentioned target attempted in the last 15 minutes still
   comes last. A lead still ends after one page, a failure or a withheld
   skip. A round reads as many targets as before, so the request count does
@@ -730,8 +734,8 @@ and more mentioned targets waited a round each.
 
 | Where the new message is | What reads it | 30-minute schedule | 6-hour schedule |
 |---|---|---|---|
-| A mention of the account anywhere | The inbox poll before the round caches the mention; the round then reads one page of the channel before any other target, DMs included: **1 round** for up to `max_targets` mentioned channels (10 by default), the fair lane yielding the turns past the priority lane's 5 | next round, ≤ 30 min (unchanged) | next round, ≤ 6 h (unchanged) |
-| A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM; a round with mentions has fewer priority turns left for DMs | 3–3.5 h (unchanged) | 36–42 h (unchanged) |
+| A mention of the account anywhere | The inbox poll before the round caches the mention; the round then reads one page of the channel before any other target, DMs included, the fair lane yielding the turns past the priority lane's 5 | next round, ≤ 30 min, for every mentioned channel up to `max_targets` (was: 2 while DMs were due, the rest a round each later) | next round, ≤ 6 h, for every mentioned channel up to `max_targets` (was: as on the left) |
+| A DM active in the last 7 days (19 of 151) | Priority lane, about 3 DM turns a round, 6–7 rounds per DM. A round with mentions has fewer priority turns left: with 5 or more mentioned channels in a default round, DMs and other unseen activity get none that round | 3–3.5 h in rounds without mentions (unchanged) | 36–42 h in rounds without mentions (unchanged) |
 | A quieter DM | The next DM list (≤ 24 h) raises its activity; then the priority lane | ≤ about 24.5 h (unchanged) | ≤ about 30 h (unchanged) |
 | A guild channel already read | The next channel list raises its activity; then the priority lane, 2–3 unseen turns a round (fewer in a round with mentions) | ≥ 24 h plus the unseen backlog (unchanged) | ≥ 24–30 h plus the unseen backlog (unchanged) |
 | A guild channel never read | Fair lane, behind the never-attempted backlog | was ≤ 574 days (1.6 years), now ≤ **50 days** | was ≤ 19 years, now ≤ **600 days** |

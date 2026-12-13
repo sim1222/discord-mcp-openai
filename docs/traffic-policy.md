@@ -562,7 +562,13 @@ its known activity does not.
   "mentions first, up to the round's `max_targets`" and needs no other one:
   a round cut short by its deadline or budget has spent its requests on
   the mentions. The fair lane loses turns only while more channels are
-  newly mentioned than half a round reads.
+  newly mentioned than half a round reads; while more than `max_targets`
+  are newly mentioned per round, it gets none.
+- Role, `@everyone` and `@here` mentions count as mentions: the poll reads
+  the inbox with `roles=true` and `everyone=true` and marks every channel
+  it saves a new mention in. An account in busy guilds therefore fills
+  the priority lane with mentions more often than direct mentions alone
+  would.
 - A mentioned target attempted in the last 15 minutes still comes last, as
   every recent attempt does. A round reads a target once; only rounds
   closer than 15 minutes apart, or an attempt whose page neither saved nor
