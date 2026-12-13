@@ -240,6 +240,9 @@ How late a new message reaches the cache, by where it is posted:
 | A new thread | Its starter message on a parent page that is read anyway; forum and media posts stay invisible until archived, and with thread discovery off, after that too | as the parent, or never |
 | A mention of the account anywhere | Whatever reads the channel it is in | as the row above that matches |
 
+This table assumes a 30-minute schedule. §7.6 recomputes it after this
+branch for that schedule and for the observed one, about every 6 hours.
+
 **This is the largest correctness gap.** With the Gateway disabled,
 mentions in threads and in rarely read channels effectively never reach the
 cache unless someone calls a live tool on that channel.
@@ -488,10 +491,10 @@ now".
 
 - **The rule.** The fair lane leaves out **unfollowed threads**: public and
   announcement threads (types 11 and 10) that no round attempted, no reader
-  saved a page of, and the account's Gateway observations show no read state
-  or own thread membership for. Every other target keeps its place: channels
-  of every kind, DMs, group DMs, private threads (type 12), and threads read
-  before.
+  saved a page of, and the account's Gateway observations show neither an
+  acknowledged read state nor own thread membership for. Every other target
+  keeps its place: channels of every kind, DMs, group DMs, private threads
+  (type 12), and threads read before.
 - **Only the ranking changes.** No target is deleted and nothing is written.
   The ranking query decides each round, so a later READY or a saved page
   brings a thread back.
@@ -502,10 +505,12 @@ now".
   - The priority lane's "everything else" group, once DMs and unseen
     activity leave a turn free (they did not, on 2026-12-12: 19 active DMs
     for 5 priority turns).
-  - A round scoped by `channel_ids`: a lane with nothing left now lends its
-    turns to the other lane, so the named thread is read whichever lane
-    leads. Without that, a fair turn would find the fair lane empty and end
-    the round.
+  - A round whose fair lane runs out, typically one scoped by `channel_ids`:
+    a lane with nothing left now lends its turns to the other lane, so a
+    named thread is read whichever lane leads. Without that, a fair turn
+    would find the fair lane empty and end the round. A round scoped to a
+    small guild can spend its spare turns on that guild's unfollowed threads
+    the same way.
   - `read_thread`, `list_threads`, `start_sync` with `channel_ids`, and the
     live message tools are untouched. A page they save makes the thread read.
 - **Report.** The round's progress adds `candidate_targets_outside_fair_lane`
@@ -524,8 +529,9 @@ now".
   `gateway_read_states` holds only the rows a persistent session saved after
   its READY, and a newer full save deletes them.
 - Two signs are used, from both tables:
-  - a read state for the thread: the account acknowledged it at least once
-    ("has read");
+  - a read state with an ack position (`last_read_message_id` set): the
+    account acknowledged a message in the thread ("has read"). A read state
+    without one, which a mention alone may create, does not count;
   - READY listing the thread with the account's own `member`: the web client
     counts a thread as joined when `ThreadMemberStore.joinTimestamp` is set
     (module 863005, [browser-api-evidence.md](browser-api-evidence.md),
@@ -544,16 +550,27 @@ now".
   GET. A read-only count on the production database:
 
   ```sql
-  WITH followed(id) AS (
-    SELECT json_extract(e.value,'$.channel_id') FROM account_observations a,
-      json_each(a.observation_json,'$.read_states') e
-    UNION SELECT json_extract(e.value,'$.id') FROM account_observations a,
-      json_each(a.observation_json,'$.channels') e
-      WHERE json_type(e.value,'$.member')='object'
-    UNION SELECT channel_id FROM gateway_read_states)
-  SELECT t.kind, COUNT(*) FROM account_targets t
+  -- Never-attempted public and announcement threads, by what keeps them in
+  -- the fair lane. read_state_without_ack is shown but does not keep one.
+  WITH rs(id, acked) AS (
+    SELECT json_extract(e.value,'$.channel_id'),
+           json_extract(e.value,'$.last_read_message_id') IS NOT NULL
+    FROM account_observations a, json_each(a.observation_json,'$.read_states') e
+    UNION ALL SELECT channel_id,
+           json_extract(row_json,'$.last_read_message_id') IS NOT NULL
+    FROM gateway_read_states),
+  joined(id) AS (
+    SELECT json_extract(e.value,'$.id')
+    FROM account_observations a, json_each(a.observation_json,'$.channels') e
+    WHERE json_type(e.value,'$.member')='object')
+  SELECT t.kind, COUNT(*) AS never_attempted,
+    SUM(t.channel_id IN (SELECT id FROM rs WHERE acked)) AS read_state_acked,
+    SUM(t.channel_id IN (SELECT id FROM rs WHERE NOT acked)) AS read_state_without_ack,
+    SUM(t.channel_id IN (SELECT id FROM joined)) AS joined,
+    SUM(s.body_last_success_at IS NOT NULL OR s.last_synced_message_id IS NOT NULL
+        OR t.increment_after IS NOT NULL) AS page_saved
+  FROM account_targets t LEFT JOIN channel_sync s ON s.channel_id=t.channel_id
   WHERE t.kind IN (10,11) AND t.last_attempt_at IS NULL
-    AND t.channel_id IN (SELECT id FROM followed)
   GROUP BY t.kind;
   ```
 
@@ -568,7 +585,9 @@ now".
   2026-12-12/13), not every 30 minutes as §5 assumed. Both are shown.
 - **The arithmetic.** The default `max_targets=10` gives the fair lane about
   5 targets a round: 240 a day at 30 minutes, 20 a day at 6 hours. Counts
-  are production's on 2026-12-12, with no READY evidence assumed:
+  are production's on 2026-12-12. "After" assumes that no never-attempted
+  thread has READY evidence or a saved page; each one that has adds one
+  target to the fair lane:
 
 | | Before | After |
 |---|---|---|
@@ -610,8 +629,9 @@ now".
     attempt, a saved page, and a saved empty page;
   - `threads_the_gateway_shows_the_account_follows_stay_in_the_fair_lane`:
     a READY read state, a read state saved since, a READY thread with the
-    account's own member, each alone; a listed thread without a member and
-    another account's read state do not count;
+    account's own member, each alone; a listed thread without a member, a
+    read state without an ack position (in either table) and another
+    account's read state do not count;
   - `an_unreadable_observation_shows_nothing_followed_and_stops_nothing`;
   - `a_thread_found_in_a_starter_message_stays_out_of_the_fair_lane`: the
     ledger row and the starter message kept, the priority lane's tail;

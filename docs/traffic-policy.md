@@ -547,8 +547,9 @@ first leaves its turns to the other. Everything else follows.
 A DM without unseen activity and without a held message from the last 7
 days gets no priority turn; it waits for the fair lane. When the priority
 lane has nothing left to offer, its turns draw from the fair lane, and the
-other way round: the fair lane leaves unfollowed threads out (below), so a
-round whose scope holds only those draws them on the fair lane's turns too.
+other way round. The fair lane leaves unfollowed threads out (below), so it
+can run out first: in a round scoped to a few channels, or to unfollowed
+threads alone, its remaining turns go down the priority lane's order.
 
 - **Why DMs take turns.** With `DISCORD_GATEWAY_OBSERVATION=disabled`,
   nothing but the daily inventory refresh updates a DM's `last_message_id`; a
@@ -615,10 +616,11 @@ approved by the owner on 2026-12-13). An unfollowed thread is a public (type
   and no message is held. Rounds, `read_thread`, `start_sync` and the live
   message tools all save pages, an empty one included;
 - no sign in the account's Gateway observations that it follows the thread:
-  - no read state for it, neither in the saved READY observation
-    (`account_observations.observation_json`, `$.read_states`) nor in the
-    rows a persistent session saved since (`gateway_read_states`). A read
-    state means the account acknowledged the thread at some point;
+  - no read state with an ack position for it, neither in the saved READY
+    observation (`account_observations.observation_json`, `$.read_states`)
+    nor in the rows a persistent session saved since (`gateway_read_states`).
+    Such a read state means the account acknowledged a message there. A read
+    state without one, as a mention alone may leave, does not count;
   - READY did not list it with the account's own thread `member`
     (`$.channels[].member`).
 
@@ -632,8 +634,10 @@ implied), and every thread read before.
   and channels that turn unread; threads they never joined and never opened
   are not worth a request. Without them the fair lane holds about 13,800
   targets: 12,291 channels, DMs and private threads, 1,481 threads read
-  before, plus any thread a READY observation shows followed. The delays
-  before and after are in mcp-to-discord-traffic.md §7.6.
+  before, plus any never-attempted thread that a READY observation shows
+  followed or that `read_thread` or `start_sync` saved a page of (neither
+  count is known for production; mcp-to-discord-traffic.md §7.6 has the SQL).
+  The delays before and after are in the same section.
 - **Nothing is deleted.** The ranking query decides each round. A later
   READY that carries the thread's read state or membership, or a page saved
   by any reader, puts the thread back in the fair lane without a write.
@@ -647,9 +651,10 @@ implied), and every thread read before.
     takes fewer active DMs plus unseen targets than priority turns. On
     2026-12-12 production had 19 active DMs against 5 priority turns a
     round, so it did not happen at the default `max_targets`.
-  - A round scoped by `channel_ids` (or any scope that leaves only such
-    threads): the fair lane lends its turns, so the named thread is read
-    whichever lane leads.
+  - A round whose fair lane runs out, typically one scoped by `channel_ids`:
+    the fair lane lends its turns, so a named thread is read whichever lane
+    leads. A round scoped to a small guild can spend its spare turns on the
+    guild's unfollowed threads the same way.
   - The explicit tools: `read_thread`, `list_threads`, `start_sync` with
     `channel_ids`, and the live message tools. A page they save makes the
     thread read.

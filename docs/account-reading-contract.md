@@ -648,7 +648,9 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
     is within the last 7 days, which take turns by oldest attempt, since without the Gateway their known activity changes only
     with the inventory. Other DMs get no priority turn: the fair lane reads them.
     When the priority lane has no target left, its turns draw from the fair lane,
-    and the other way round.
+    and the other way round: a round whose fair lane runs out (a narrow scope,
+    such as `channel_ids` naming an unfollowed thread) spends its remaining
+    turns in the priority lane's order.
   - Unseen activity means a target already read whose known `last_message_id`
     is newer than both the newest message held (the larger of the target's
     `increment_after` and the channel's `last_synced_message_id`) and the
@@ -663,8 +665,9 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
   without **unfollowed threads** (since revision 13). An unfollowed thread is a
   public or announcement thread (type 11 or 10) that no round attempted, of
   which no page was saved by any reader, and for which the account's retained
-  Gateway observations hold neither a read state (the saved READY or rows saved
-  since) nor the account's own thread member (a thread READY listed). Private
+  Gateway observations hold neither a read state with an ack position (the saved
+  READY or rows saved since) nor the account's own thread member (a thread READY
+  listed). Private
   threads, channels, DMs and threads read before keep their place. Unfollowed
   threads stay in the ledger and in the priority lane, so they are read when
   they show unseen activity, when nothing ahead of them is left there, or when a

@@ -496,17 +496,19 @@ const CHECKED_ACTIVITY: &str = "checked(channel_id,through) AS (
     WHERE d.account_user_id=?1 AND d.scope_key='activity-checked-v1')";
 
 /// `followed(channel_id)`: channels the account's Gateway observations show it
-/// follows: those with a read state (it acknowledged them at some point), in
-/// the saved READY observation or in the rows saved since, and threads READY
-/// listed with the account's own thread member; `?1` binds the account.
+/// follows: those whose read state holds an ack position (it acknowledged a
+/// message there), in the saved READY observation or in the rows saved since,
+/// and threads READY listed with the account's own thread member; `?1` binds
+/// the account.
 const FOLLOWED_CHANNELS: &str = "followed(channel_id) AS (SELECT id FROM (
         SELECT json_extract(e.value,'$.channel_id') AS id FROM account_observations a,
             json_each(CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{}' END,'$.read_states') e
-        WHERE a.account_user_id=?1 AND e.type='object'
+        WHERE a.account_user_id=?1 AND e.type='object' AND json_extract(e.value,'$.last_read_message_id') IS NOT NULL
         UNION SELECT json_extract(e.value,'$.id') FROM account_observations a,
             json_each(CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{}' END,'$.channels') e
         WHERE a.account_user_id=?1 AND e.type='object' AND json_type(e.value,'$.member')='object'
-        UNION SELECT channel_id FROM gateway_read_states WHERE account_user_id=?1)
+        UNION SELECT channel_id FROM gateway_read_states WHERE account_user_id=?1
+            AND CASE WHEN json_valid(row_json) THEN json_extract(row_json,'$.last_read_message_id') END IS NOT NULL)
     WHERE typeof(id)='text')";
 
 const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
@@ -966,10 +968,10 @@ impl Store {
     ///   - Targets attempted within the last 15 minutes yield to all others.
     /// * Fair lane: never-attempted targets first, then the oldest attempts. It
     ///   leaves out unfollowed threads: public and announcement threads never
-    ///   attempted, with no page saved, and with no read state or own thread
-    ///   member in the account's Gateway observations. Only the priority lane
-    ///   holds them: they are drawn there when they show unseen activity, or
-    ///   once nothing ahead of them in that lane is left.
+    ///   attempted, with no page saved, and with neither an acknowledged read
+    ///   state nor an own thread member in the account's Gateway observations.
+    ///   Only the priority lane holds them: they are drawn there when they show
+    ///   unseen activity, or once nothing ahead of them in that lane is left.
     ///
     /// The leading lane flips with every recorded attempt, so even one-target rounds
     /// alternate and priority cannot starve quiet targets. A lane with nothing left
@@ -3131,6 +3133,8 @@ mod tests {
                 thread("23", 11, "10"),
                 thread("24", 11, "10"),
                 thread("25", 11, "10"),
+                thread("26", 11, "10"),
+                thread("27", 11, "10"),
             ],
         );
         let joined = Channel {
@@ -3142,20 +3146,25 @@ mod tests {
             ..thread("22", 10, "10")
         };
         // 20: a READY read state. 22: READY lists it with the account's own
-        // thread member; 23 only as a thread READY lists.
-        store
-            .save_account_observation(&ready(
-                "me",
-                "2026-02-01T00:00:00Z",
-                &["20"],
-                vec![joined, thread("23", 11, "10")],
-            ))
-            .unwrap();
-        // 21: a read state saved since READY, beside it.
+        // thread member; 23 only as a thread READY lists. 26: a READY read
+        // state without an ack position, as a mention alone leaves one.
+        let mut observation = ready(
+            "me",
+            "2026-02-01T00:00:00Z",
+            &["20", "26"],
+            vec![joined, thread("23", 11, "10")],
+        );
+        observation.read_states[1].last_read_message_id = None;
+        store.save_account_observation(&observation).unwrap();
+        // 21: a read state saved since READY, beside it; 27 without an ack position.
+        let unacked = ReadStateObservation {
+            last_read_message_id: None,
+            ..read_state("27", "2026-02-02T00:00:00Z")
+        };
         store
             .save_read_state_rows(
                 "me",
-                &[read_state("21", "2026-02-02T00:00:00Z")],
+                &[read_state("21", "2026-02-02T00:00:00Z"), unacked],
                 "2026-02-02T00:00:00Z",
             )
             .unwrap();

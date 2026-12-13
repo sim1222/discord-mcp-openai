@@ -153,8 +153,8 @@ _Avoid_: unread (that is the account's read state)
 
 **Unfollowed thread**:
 A public or announcement thread no reader has read, for which the account's
-retained Gateway observations hold neither a read state nor the account's
-own thread membership. The fair lane leaves it out; it stays a target, and is
+retained Gateway observations hold neither an acknowledged read state nor the
+account's own thread membership. The fair lane leaves it out; it stays a target, and is
 read when it shows **unseen activity** (such as a mention) or on request.
 _Avoid_: unjoined thread (membership is not asked for, only inferred), ignored thread
 
