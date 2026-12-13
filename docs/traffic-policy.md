@@ -278,7 +278,9 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   cached thread without its parent is neither looked up nor enrolled: its
   activity is only raised. Only a channel the cache lacks is looked up,
   which is also how its scope becomes known while any exclusion is on
-  record.
+  record; not one an exclusion, gap or block on it or a known ancestor
+  already withholds, since the save would withhold its mentions whatever
+  the lookup returned.
 - At most 5 channels are looked up per poll. Channels with the newest
   mentions go first. A lookup past the cap, or one the budget refuses, waits
   for the next poll. The mark stays below the waiting mentions, so the next

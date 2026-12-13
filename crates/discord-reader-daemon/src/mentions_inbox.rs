@@ -415,11 +415,12 @@ async fn save_mentions(
                     .is_some_and(|parent| excluded_channels.contains(parent))
         };
         let (owner, id) = (user.to_owned(), channel_id.to_owned());
-        let (known, targeted, withheld) = cache
+        let (known, targeted, excluded, withheld) = cache
             .read(move |store| {
                 Ok((
                     store.cached_channel(&id)?,
                     store.has_account_target(&owner, &id)?,
+                    store.target_sync_withheld(&owner, &id)?,
                     policy_withholds(store, &owner, &id)?,
                 ))
             })
@@ -429,10 +430,11 @@ async fn save_mentions(
             continue;
         }
         // Only a channel the cache lacks is looked up, which is how its scope
-        // becomes known. The cache enrolls a channel outside the ledger unless
-        // the policy withholds it; a cached thread without its parent is not
-        // enrolled, its activity only raised.
-        let needs_lookup = known.is_none();
+        // becomes known; not one an exclusion, gap or block already withholds.
+        // The cache enrolls a channel outside the ledger unless the policy
+        // withholds it; a cached thread without its parent is not enrolled,
+        // its activity only raised.
+        let needs_lookup = known.is_none() && !excluded;
         let enrollable = |channel: &Channel| {
             !targeted
                 && !withheld

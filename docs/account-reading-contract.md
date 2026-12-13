@@ -1294,7 +1294,8 @@ inbox".
 - Unknown channels, typically threads, are looked up and enrolled as
   targets, at most 5 per poll. A channel the cache holds but the ledger
   lacks is enrolled from the cache without a lookup; a cached thread whose
-  parent the cache lacks is not enrolled, and nothing cached is looked up.
+  parent the cache lacks is not enrolled, and nothing cached is looked up,
+  nor an uncached channel an exclusion, gap or block already withholds.
 - Excluded guilds and channels, and channels withheld by execution policy,
   are never saved.
 - The job's progress adds

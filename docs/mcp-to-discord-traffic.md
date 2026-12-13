@@ -423,7 +423,10 @@ Specified in [traffic-policy.md](traffic-policy.md), "Mentions inbox".
 - Unknown channels, typically threads, are looked up and enrolled, at most
   5 a poll. A thread the cache holds with its parent but the ledger lacks is
   enrolled without a lookup; a cached thread without its parent is only
-  raised, never looked up.
+  raised, never looked up. An uncached channel an exclusion, gap or block
+  already withholds is not looked up either; one whose scope is merely
+  unknown while any exclusion is on record still is, since the lookup is
+  what makes the scope known.
 - Exclusions and execution policy are honoured. Exclusion is decided by the
   channel's own guild, because a message may omit it.
 - Jobs scoped by `guild_ids` or `channel_ids` do not poll. The poll stops at
@@ -765,11 +768,11 @@ default round and the mention waited.
     (5 already-read channels with newer messages than the mention, a
     4-target round, priority lane leading and fair lane leading),
     `a_mention_in_a_cached_thread_outside_the_ledger_enrolls_it_without_a_lookup`,
-    `a_cached_thread_without_its_parent_is_looked_up`,
     `a_cached_thread_under_an_excluded_guild_or_parent_is_not_enrolled`,
     `a_cached_thread_without_its_guild_is_not_enrolled_under_its_parents_excluded_guild`,
     `a_cached_thread_without_its_parent_is_not_looked_up_and_only_raised`,
     `a_mention_the_cache_already_holds_is_not_marked_again`,
+    `an_uncached_channel_an_exclusion_already_withholds_is_not_looked_up`,
     `a_mentioned_target_skipped_as_withheld_loses_its_lead`,
     `a_mentioned_target_a_live_session_proves_gone_loses_its_lead`,
     `the_progress_during_a_round_reports_the_candidates_the_fair_lane_leaves_out`.

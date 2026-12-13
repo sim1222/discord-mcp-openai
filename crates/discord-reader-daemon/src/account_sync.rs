@@ -333,9 +333,9 @@ trait AccountSyncState: Send + Sync {
     async fn withheld(&self, _user: &str, _channel: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
-    /// The round skipped `channel` as withheld: its unread mention no longer
-    /// leads the priority lane.
-    async fn skipped_withheld(&self, _user: &str, _channel: &str) -> Result<(), StoreError> {
+    /// The round skipped `channels` as withheld: their unread mentions no
+    /// longer lead the priority lane.
+    async fn skipped_withheld(&self, _user: &str, _channels: &[String]) -> Result<(), StoreError> {
         Ok(())
     }
     async fn attempt(&self, user: &str, channel: &str, at: &str) -> Result<(), StoreError>;
@@ -460,8 +460,8 @@ impl AccountSyncState for SqliteAccountState {
             })
             .await
     }
-    async fn skipped_withheld(&self, user: &str, channel: &str) -> Result<(), StoreError> {
-        let (user, channels) = (user.to_owned(), [channel.to_owned()]);
+    async fn skipped_withheld(&self, user: &str, channels: &[String]) -> Result<(), StoreError> {
+        let (user, channels) = (user.to_owned(), channels.to_vec());
         self.cache
             .write(move |store| store.forget_mentions(&user, &channels, &now_iso()))
             .await
@@ -1060,9 +1060,6 @@ async fn run_round(
             .withheld(&job.account_user_id, &target.channel_id)
             .await?
         {
-            state
-                .skipped_withheld(&job.account_user_id, &target.channel_id)
-                .await?;
             withheld_targets.push(target.channel_id.clone());
             continue;
         }
@@ -1249,6 +1246,11 @@ async fn run_round(
         if job.status == "paused" {
             break;
         }
+    }
+    if !withheld_targets.is_empty() {
+        state
+            .skipped_withheld(&job.account_user_id, &withheld_targets)
+            .await?;
     }
     if state.cancelled(&job.job_id).await? {
         job.status = "cancelled".into();

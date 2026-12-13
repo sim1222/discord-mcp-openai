@@ -567,6 +567,28 @@ async fn a_cached_thread_without_its_parent_is_not_looked_up_and_only_raised() {
     assert!(!store.has_account_target(ME, "300").unwrap());
 }
 
+#[tokio::test]
+async fn an_uncached_channel_an_exclusion_already_withholds_is_not_looked_up() {
+    let store = store_with_channel();
+    // A ledger row places thread 300 in guild 100; the cache has no row.
+    let thread: Channel =
+        serde_json::from_value(json!({"id":"300","type":11,"guild_id":"100","parent_id":"200"}))
+            .unwrap();
+    store
+        .observe_account_targets(ME, "g", &[thread], "2026-12-01")
+        .unwrap();
+    store
+        .persist_account_exclusions(ME, &["100".into()], &[], "2026-12-01")
+        .unwrap();
+    let inbox = FakeInbox::with_pages(vec![vec![mention(900, "300", None)]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["withheld"], 1, "{report}");
+    assert!(!held(&store, 900));
+}
+
 #[test]
 fn a_mention_the_cache_already_holds_is_not_marked_again() {
     let store = store_with_channel();
