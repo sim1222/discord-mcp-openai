@@ -98,6 +98,35 @@ needs a change. Only two candidates exist:
    the cause is this account's state. If it dies, the cause is the daemon
    or the shared IP.
 
+## Step 1 result (2026-12-13)
+
+Step 1 ended on its first round. Token #6 was valid at 23:37:24, at its first
+REST request, and rejected 6 s later. The Gateway was never opened.
+
+- **REST alone kills a fresh token.** By §5 step 1, no Gateway work can help
+  until the REST side is fixed. "The smallest plan of all" (Gateway off for
+  good) is not viable as the daemon stands.
+- **H-H is unlikely.** #6 sat unused for 4 h 21 m and was alive at its first
+  request.
+- **The same timing every time.** A token dies 3–7 s after the daemon's
+  first contact, whatever that contact is:
+
+  | Token | First contact | Dead by |
+  |---|---|---|
+  | #4 | `GET /users/@me`, 200, 16:49:18 | IDENTIFY 4004, 16:49:25 (about 7 s) |
+  | #5 | IDENTIFY admitted, 17:38:42.7 | 4003, 17:38:46.1 (about 3.4 s) |
+  | #6 | `GET /users/@me`, 200, 23:37:24 | `GET /users/@me/guilds` 401, 23:37:30 (about 6 s) |
+
+  REST and the Gateway share one thing: rustls' TLS fingerprint, under the
+  browser profile's Edge claims. A token minted by Edge and then used,
+  seconds later, from a non-Chromium TLS stack fits H-B (or an H-A that
+  keys on the same signal). Still to confirm with the operator: whether the
+  everyday browser session runs on the same home IP and stays unaffected.
+  If it does, the account and the IP alone cannot be the cause.
+- **Next.** Step 2a (Chromium-consistent REST transport) is now the
+  candidate fix. Build it behind a flag before any new token. Test it with
+  T3, one token, with the Gateway kept disabled.
+
 ---
 
 ## 1. Facts and timeline
@@ -119,6 +148,9 @@ needs a change. Only two candidates exist:
 | 2026-12-12 17:38 | Token #5 (browser, persistent, op 40): READY at 45.931, close 4003 at 46.093, RESUME → op 9 `d:false` | [L] persistent-gateway.md §15 |
 | 2026-12-12 19:12 | Token #5 retry: 4004 at IDENTIFY | memory / coordinator |
 | 2026-12-12 19:16 | Token #6 installed, REST-only; **no request sent as of 19:41** | coordinator |
+| 2026-12-12 23:37:24 | Token #6's first request: a scheduled `get_capabilities` sends `GET /users/@me` (browser profile, Gateway disabled). It succeeds: no rejection is logged, and the process memoizes the identity | [L] production log |
+| 2026-12-12 23:37:30 | Token #6's second request, `GET /users/@me/guilds`, gets **401**. The daemon records `credential_rejected` and sends nothing more; later calls are answered from the cache | [L] production log |
+| 2026-12-13 | Operator: Settings → Devices shows older Edge/Linux sessions, none recent (checked after 23:37) | operator |
 
 Still unknown (asked, §5 step 0): whether the #4/#5 windows were open;
 whether the browser was logged out when #3–#5 died; whether those sessions
