@@ -19,7 +19,11 @@ results. `discord_guild_badge_count` remains null with
 `browser_aggregation_not_reproduced`.
 
 **Known targets receive initial pages and resumable history without activity-based
-starvation. Exhaustive account completion is not proven.** Discovery refreshes
+starvation, except unfollowed threads: account rounds read those when they
+show unseen activity (such as a mention), when a caller names them, or in a
+priority turn no other target takes (see "Account inventory interruption and
+round ordering"). Exhaustive account
+completion is not proven.** Discovery refreshes
 all returned guilds, DMs/group DMs and their channels. Guild enumeration pages until
 a confirmed short terminal page and records exhaustion or a remaining cursor;
 parent thread search lists archived threads only (the web client's form), advances
@@ -637,14 +641,18 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
   starting with a DM, so DMs and group DMs hold at most half of the lane's turns,
   rounded up, while unseen activity elsewhere waits. Whichever runs out first
   leaves its turns to the other. Then the most recent listed activity
-  (`last_message_id`, descending; unknown activity last), then the fair order as
-  a tie-break. Targets attempted within the last 15 minutes yield to every other
-  due target in this lane.
+  (`last_message_id`, descending; unknown activity last), with unfollowed
+  threads after every other target, then the fair order as a tie-break.
+  Targets attempted within the last 15 minutes yield to every other due target
+  in this lane.
   - DMs in this lane are those with unseen activity, which come first, and those
     whose newest held message (for a DM never read, its known `last_message_id`)
     is within the last 7 days, which take turns by oldest attempt, since without the Gateway their known activity changes only
     with the inventory. Other DMs get no priority turn: the fair lane reads them.
-    When the priority lane has no target left, its turns draw from the fair lane.
+    When the priority lane has no target left, its turns draw from the fair lane,
+    and the other way round: a round whose fair lane runs out (a narrow scope,
+    such as `channel_ids` naming an unfollowed thread) spends its remaining
+    turns in the priority lane's order.
   - Unseen activity means a target already read whose known `last_message_id`
     is newer than both the newest message held (the larger of the target's
     `increment_after` and the channel's `last_synced_message_id`) and the
@@ -652,9 +660,40 @@ Due account targets are scheduled from two lanes that alternate slot by slot:
     covers a `last_message_id` naming a deleted message. It is kept per account
     under the key `activity-checked-v1` in `account_discovery_checkpoints`; no
     schema change. An unreadable record is treated as empty and rebuilt.
-  - Never-read targets, such as threads found in starter messages, are not
-    unseen; the fair lane reads them first.
-- **Fair lane**: untouched targets first, then the oldest attempt sequence.
+  - A target with an unread mention leads the other unseen activity (since
+    revision 13). An unread mention is the newest mention of the account the
+    mentions inbox poll saved in the target (one the cache did not already
+    hold), while it is newer than both the newest message held and the
+    activity a page reaching the newest message looked for; it makes the
+    target unseen by itself. It is kept per account under the key
+    `mentioned-v1` in `account_discovery_checkpoints`; no schema change. A
+    round's page of the target drops it whether or not the page reaches the
+    mention, and so do a failed page, a skip as withheld and a live session
+    proving the target gone: the mention is read once, as one page of the
+    channel plus the message the poll cached. Every rewrite drops channels
+    no longer in the ledger or blocked. An unreadable record is treated as
+    empty. The mention still takes turns with DMs, so it is the round's
+    first or second priority turn.
+  - Never-read targets are not unseen, unless a Gateway session event or the
+    mentions inbox poll raised their activity. Never-read channels are left to
+    the fair lane, which reads them first; unfollowed threads are not in it.
+- **Fair lane**: untouched targets first, then the oldest attempt sequence,
+  without **unfollowed threads** (since revision 13). An unfollowed thread is a
+  public or announcement thread (type 11 or 10; forum and media posts are type
+  11) that no round attempted, and for
+  which the account's retained Gateway observations hold neither a read state
+  with an ack position (the saved READY or rows saved since) nor the account's
+  own thread member (a thread READY listed). A page saved by another reader
+  (`read_thread`, `start_sync`, a crawl) does not count. Private threads,
+  channels, DMs and threads a round attempted keep their place. Unfollowed
+  threads stay in the ledger and in the priority lane, so they are read when
+  they show unseen activity, when nothing ahead of them is left there, or when a
+  round's scope names them; a round's attempt then puts them in the fair lane.
+  `read_thread`, `list_threads` and `start_sync` are unaffected. No request
+  asks Discord about thread membership. The round's progress reports how many
+  candidates the fair lane left out as `candidate_targets_outside_fair_lane`,
+  while the round runs and when it ends; repeating rounds does not give them
+  an initial page.
 
 A target taken by one lane is skipped by the other. The turn passes to the other lane
 only after a target is attempted: a candidate withheld at execution time (for example,
@@ -1177,6 +1216,17 @@ make revision 13:
   identical read made within 10 s from memory, with `source: "cache"`,
   `stale: false`, `cache_reason: "answered_within_window"` and
   `answered_ms_ago`. Only `stale: true` marks a fallback.
+- The fair lane of `start_account_sync` leaves out unfollowed threads (see
+  "Account inventory interruption and round ordering"), and the round's
+  progress adds `candidate_targets_outside_fair_lane`, while the round runs
+  and in its final report. Known targets are no longer all promised a
+  background read, and the `start_account_sync` description no longer asks
+  for rounds until every known initial page is read; it names the field
+  instead. Unfollowed threads come last in the priority lane's remaining
+  group.
+- A target with an unread mention leads the priority lane's unseen activity
+  until a round reads one page of it, and a mention in a thread the cache
+  holds with its parent outside the ledger enrolls it without a lookup.
 
 ### Traffic policy switches
 
@@ -1188,7 +1238,7 @@ naming the variable. Startup logs `thread_discovery`, `mentions_inbox` and
 
 | Variable | Values | Default |
 |---|---|---|
-| `DISCORD_THREAD_DISCOVERY` | `off`: discovery never crawls thread search. `on`: it queues every text, announcement, forum and media channel's thread search | `off` |
+| `DISCORD_THREAD_DISCOVERY` | `off`: discovery never crawls thread search. `on`: it queues every text, announcement, forum and media channel's thread search. The threads it finds, forum and media posts above all, are unfollowed unless READY shows them followed, so rounds leave them out of the fair lane | `off` |
 | `DISCORD_INVENTORY_REFRESH_INTERVAL` | `<n>[s\|m\|h\|d]` (plain `<n>` is seconds), 1 s to 365 d | `24h` |
 | `DISCORD_MENTIONS_INBOX` | `on`: `start_account_sync` reads the mentions inbox before its round, at most once per 25 min. `off`: it never does | `on` |
 
@@ -1238,10 +1288,14 @@ scoped by `guild_ids` or `channel_ids`, reads none. The request shape,
 cadence and limits are in [traffic-policy.md](traffic-policy.md), "Mentions
 inbox".
 
-- New mentions are saved, and their channels' activity is raised, so the
-  same round reads those channels.
+- New mentions are saved, their channels' activity is raised and their
+  newest mention recorded as unread, so the same round reads one page of
+  each of those channels first among the unseen targets.
 - Unknown channels, typically threads, are looked up and enrolled as
-  targets, at most 5 per poll.
+  targets, at most 5 per poll. A channel the cache holds but the ledger
+  lacks is enrolled from the cache without a lookup; a cached thread whose
+  parent the cache lacks is not enrolled, and nothing cached is looked up,
+  nor an uncached channel an exclusion, gap or block already withholds.
 - Excluded guilds and channels, and channels withheld by execution policy,
   are never saved.
 - The job's progress adds

@@ -821,8 +821,8 @@ mod tests {
         };
         assert_eq!(
             first(&store).as_deref(),
-            Some("110"),
-            "the newest activity leads while nothing is unseen"
+            Some("100"),
+            "the newest activity leads while nothing is unseen, unfollowed thread 110 last"
         );
         session.apply(&AccountEvent::ChannelsUpserted(vec![channel(
             "101",

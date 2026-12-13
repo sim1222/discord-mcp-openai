@@ -147,9 +147,22 @@ _Avoid_: crawl (that is the thread-search crawl), scan
 **Unseen activity**:
 A target already read whose known last message is newer than both what is
 held and what a page reaching the newest message already looked for; or a
-never-read target where the **persistent session** saw a message newer than
-any such page. In the priority lane it takes turns with active DMs.
+never-read target where the **persistent session** or the mentions inbox poll
+saw a message newer than any such page; or a target with an unread mention
+(the newest mention the poll saved there, above both marks, until a round
+reads one page of the target), which comes first. In the priority lane it takes turns with active DMs.
 _Avoid_: unread (that is the account's read state)
+
+**Unfollowed thread**:
+A public or announcement thread (forum and media posts included) no account
+round has read, for which the
+account's retained Gateway observations hold neither an acknowledged read
+state nor the account's own thread membership. A page saved on request or by
+a crawl does not make it followed. The fair lane leaves it out; it stays a target, and is
+read when it shows **unseen activity** (such as a mention), when a round names
+it, on request, or in a priority turn every other target has left free; it
+comes last in the priority lane's remaining group.
+_Avoid_: unjoined thread (membership is not asked for, only inferred), ignored thread
 
 **Inventory**:
 What the account can see, as read from Discord's listings: its guilds, each

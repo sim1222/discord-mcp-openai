@@ -521,6 +521,141 @@ async fn a_mention_in_an_unknown_thread_is_looked_up_enrolled_and_due() {
     assert_eq!(recent["mentions"][0]["id"], "900", "{recent}");
 }
 
+/// Cache `thread` (kind 11 in guild `guild`) with `parent`, as `list_threads`
+/// or `get_channel` does, without enrolling it.
+fn cache_thread(store: &Store, thread: &str, guild: &str, parent: Option<&str>) {
+    let channel: Channel =
+        serde_json::from_value(json!({"id":thread,"type":11,"guild_id":guild,"parent_id":parent}))
+            .unwrap();
+    store.upsert_channel(&channel).unwrap();
+}
+
+#[tokio::test]
+async fn a_mention_in_a_cached_thread_outside_the_ledger_enrolls_it_without_a_lookup() {
+    let store = store_with_channel();
+    cache_thread(&store, "300", "100", Some("200"));
+    let inbox = FakeInbox::with_pages(vec![vec![
+        mention(901, "300", Some("100")),
+        mention(900, "200", Some("100")),
+    ]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["channels_enrolled"], 1, "{report}");
+    assert_eq!(report["channels_marked"], 2, "{report}");
+    let targets = due(&store);
+    let enrolled = target(&targets, "300").expect("enrolled");
+    assert_eq!(enrolled.parent_id.as_deref(), Some("200"));
+    assert_eq!(enrolled.kind, 11);
+    assert_eq!(targets[0].channel_id, "300", "first in the priority lane");
+}
+
+#[tokio::test]
+async fn a_cached_thread_without_its_parent_is_not_looked_up_and_only_raised() {
+    let store = store_with_channel();
+    cache_thread(&store, "300", "100", None);
+    let inbox = FakeInbox::with_pages(vec![vec![mention(900, "300", Some("100"))]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["channel_lookups"], 0, "{report}");
+    assert_eq!(report["channels_enrolled"], 0, "{report}");
+    assert_eq!(report["channels_marked"], 1, "{report}");
+    assert!(held(&store, 900));
+    assert!(!store.has_account_target(ME, "300").unwrap());
+}
+
+#[tokio::test]
+async fn an_uncached_channel_an_exclusion_already_withholds_is_not_looked_up() {
+    let store = store_with_channel();
+    // A ledger row places thread 300 in guild 100; the cache has no row.
+    let thread: Channel =
+        serde_json::from_value(json!({"id":"300","type":11,"guild_id":"100","parent_id":"200"}))
+            .unwrap();
+    store
+        .observe_account_targets(ME, "g", &[thread], "2026-12-01")
+        .unwrap();
+    store
+        .persist_account_exclusions(ME, &["100".into()], &[], "2026-12-01")
+        .unwrap();
+    let inbox = FakeInbox::with_pages(vec![vec![mention(900, "300", None)]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["withheld"], 1, "{report}");
+    assert!(!held(&store, 900));
+}
+
+#[test]
+fn a_mention_the_cache_already_holds_is_not_marked_again() {
+    let store = store_with_channel();
+    let unread = |store: &Store| {
+        store
+            .account_discovery_checkpoint(ME, "mentioned-v1")
+            .unwrap()
+            .map(|state| state["mentioned"].clone())
+    };
+    let page = [mention(900, "200", Some("100"))];
+    save_channel_mentions(&store, ME, "200", &page, "900").unwrap();
+    assert_eq!(unread(&store), Some(json!({"200": "900"})));
+    // A round reads one page of the channel.
+    store
+        .forget_mentions(ME, &["200".to_owned()], "2026-12-13T00:00:00Z")
+        .unwrap();
+    assert_eq!(unread(&store), Some(json!({})));
+    // A poll that reads the same mention again, its mark not moved.
+    save_channel_mentions(&store, ME, "200", &page, "900").unwrap();
+    assert_eq!(unread(&store), Some(json!({})));
+}
+
+#[tokio::test]
+async fn a_cached_thread_under_an_excluded_guild_or_parent_is_not_enrolled() {
+    let store = store_with_channel();
+    store
+        .persist_account_exclusions(ME, &["101".into()], &["250".into()], "2026-12-01")
+        .unwrap();
+    cache_thread(&store, "300", "100", Some("250"));
+    cache_thread(&store, "301", "101", Some("251"));
+    let inbox = FakeInbox::with_pages(vec![vec![
+        mention(901, "301", None),
+        mention(900, "300", None),
+    ]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["withheld"], 2, "{report}");
+    assert_eq!(report["channels_enrolled"], 0, "{report}");
+    assert!(!held(&store, 900) && !held(&store, 901));
+    for thread in ["300", "301"] {
+        assert!(!store.has_account_target(ME, thread).unwrap(), "{thread}");
+    }
+}
+
+#[tokio::test]
+async fn a_cached_thread_without_its_guild_is_not_enrolled_under_its_parents_excluded_guild() {
+    let store = store_with_channel();
+    store
+        .persist_account_exclusions(ME, &["100".into()], &[], "2026-12-01")
+        .unwrap();
+    // As a starter message's thread object leaves it: no guild.
+    let thread: Channel =
+        serde_json::from_value(json!({"id":"300","type":11,"parent_id":"200"})).unwrap();
+    store.upsert_channel(&thread).unwrap();
+    let inbox = FakeInbox::with_pages(vec![vec![mention(900, "300", None)]]);
+    let report = poll(&inbox, &JobCache::new(Arc::clone(&store)), ME, &policy())
+        .await
+        .unwrap();
+    assert!(inbox.looked_up.lock().unwrap().is_empty(), "{report}");
+    assert_eq!(report["withheld"], 1, "{report}");
+    assert_eq!(report["channels_enrolled"], 0, "{report}");
+    assert!(!held(&store, 900));
+    assert!(!store.has_account_target(ME, "300").unwrap());
+}
+
 #[tokio::test]
 async fn an_excluded_guilds_mentions_are_never_saved() {
     let store = store_with_channel();

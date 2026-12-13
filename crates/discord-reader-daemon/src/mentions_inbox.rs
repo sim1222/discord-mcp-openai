@@ -414,15 +414,47 @@ async fn save_mentions(
                     .as_ref()
                     .is_some_and(|parent| excluded_channels.contains(parent))
         };
-        let id = channel_id.to_owned();
-        let known = cache.read(move |store| store.cached_channel(&id)).await?;
+        let (owner, id) = (user.to_owned(), channel_id.to_owned());
+        let (known, targeted, excluded, withheld) = cache
+            .read(move |store| {
+                Ok((
+                    store.cached_channel(&id)?,
+                    store.has_account_target(&owner, &id)?,
+                    store.target_sync_withheld(&owner, &id)?,
+                    policy_withholds(store, &owner, &id)?,
+                ))
+            })
+            .await?;
         if known.as_ref().is_some_and(excludes) {
             outcome.withheld += messages.len();
             continue;
         }
+        // Only a channel the cache lacks is looked up, which is how its scope
+        // becomes known; not one an exclusion, gap or block already withholds.
+        // The cache enrolls a channel outside the ledger unless the policy
+        // withholds it; a cached thread without its parent is not enrolled,
+        // its activity only raised.
+        let needs_lookup = known.is_none() && !excluded;
+        let enrollable = |channel: &Channel| {
+            !targeted
+                && !withheld
+                && (!matches!(channel.kind, 10..=12) || channel.parent_id.is_some())
+        };
         // A lookup that may succeed later: mentions it leaves withheld wait.
         let mut lookup_may_succeed = false;
-        if known.is_none() {
+        if let Some(channel) = known.filter(enrollable) {
+            let owner = user.to_owned();
+            outcome.channels_enrolled += cache
+                .write(move |store| {
+                    store.observe_session_channels(
+                        &owner,
+                        &[channel],
+                        &discord_store::sqlite::now_iso(),
+                    )
+                })
+                .await?;
+        }
+        if needs_lookup {
             if !lookups_open || outcome.lookups >= policy.max_channel_lookups {
                 outcome
                     .deferred
@@ -488,13 +520,24 @@ async fn save_mentions(
     Ok(outcome)
 }
 
+/// Whether the account's policy withholds `channel`: an exclusion, gap or
+/// block on it or an ancestor, or, while any is on record, an unknown scope.
+fn policy_withholds(store: &Store, user: &str, channel: &str) -> Result<bool, StoreError> {
+    Ok(store.target_sync_withheld(user, channel)?
+        || (store.has_execution_restrictions()?
+            && !store.target_execution_scope_known(user, channel)?))
+}
+
 enum ChannelSave {
     Withheld(usize),
     Stored { count: usize, marked: bool },
 }
 
 /// One channel's mentions, saved when the account's policy allows reading
-/// the channel, and its activity raised to the newest of them.
+/// the channel, and its activity raised to the newest of them. That mention
+/// is recorded, so the channel's target leads the round's unseen targets,
+/// only when the cache did not already hold it: a poll that reads it again
+/// does not give the target its lead back.
 fn save_channel_mentions(
     store: &Store,
     user: &str,
@@ -502,18 +545,17 @@ fn save_channel_mentions(
     messages: &[Message],
     newest: &str,
 ) -> Result<ChannelSave, StoreError> {
-    let withheld = store.target_sync_withheld(user, channel)?
-        || (store.has_execution_restrictions()?
-            && !store.target_execution_scope_known(user, channel)?);
-    if withheld {
+    if policy_withholds(store, user, channel)? {
         return Ok(ChannelSave::Withheld(messages.len()));
     }
+    let unread = store.get_message(newest)?.is_none();
     store.insert_messages(messages)?;
-    let skipped = store.raise_channel_activity(
-        user,
-        &[(channel.to_owned(), newest.to_owned())],
-        &discord_store::sqlite::now_iso(),
-    )?;
+    let at = discord_store::sqlite::now_iso();
+    let skipped =
+        store.raise_channel_activity(user, &[(channel.to_owned(), newest.to_owned())], &at)?;
+    if skipped == 0 && unread {
+        store.mark_mentioned(user, channel, newest, &at)?;
+    }
     Ok(ChannelSave::Stored {
         count: messages.len(),
         marked: skipped == 0,

@@ -339,6 +339,7 @@ pub struct AccountSchedule {
     priority: std::vec::IntoIter<usize>,
     fair: std::vec::IntoIter<usize>,
     priority_turn: bool,
+    outside_fair_lane: usize,
 }
 
 impl AccountSchedule {
@@ -349,6 +350,7 @@ impl AccountSchedule {
         priority_first: bool,
     ) -> Self {
         Self {
+            outside_fair_lane: targets.len().saturating_sub(fair.len()),
             slots: targets.into_iter().map(Some).collect(),
             priority: priority.into_iter(),
             fair: fair.into_iter(),
@@ -366,17 +368,25 @@ impl AccountSchedule {
         self.slots.is_empty()
     }
 
+    /// Number of candidates the fair lane leaves out: unfollowed threads,
+    /// which only the priority lane holds.
+    pub fn outside_fair_lane(&self) -> usize {
+        self.outside_fair_lane
+    }
+
     /// Next undrawn target from the lane whose turn it is; the turn stays put.
+    /// A lane with nothing left lends the turn to the other one.
     pub fn next_in_turn(&mut self) -> Option<AccountTarget> {
         let slots = &mut self.slots;
-        if self.priority_turn {
-            if let Some(target) = self.priority.find_map(|index| slots[index].take()) {
-                return Some(target);
-            }
-        }
-        // The fair lane orders every target; once the priority lane, which leaves
-        // some to the fair lane, has none left, its turns draw from the fair lane.
-        self.fair.find_map(|index| slots[index].take())
+        // Neither lane holds every target: the priority lane leaves quiet DMs to
+        // the fair lane, and the fair lane leaves unfollowed threads to it.
+        let (lane, other) = if self.priority_turn {
+            (&mut self.priority, &mut self.fair)
+        } else {
+            (&mut self.fair, &mut self.priority)
+        };
+        lane.find_map(|index| slots[index].take())
+            .or_else(|| other.find_map(|index| slots[index].take()))
     }
 
     /// Give the next draw to the other lane.
@@ -408,9 +418,9 @@ impl Iterator for AccountSchedule {
 enum PriorityStanding {
     /// A direct message with unseen activity, or activity within the window.
     Dm,
-    /// Another target with unseen activity.
+    /// Another target with unseen activity, those with an unread mention first.
     Unseen,
-    /// Any other target, most recently active first.
+    /// Any other target, most recently active first, unfollowed threads last.
     Rest,
     /// Attempted within the last 15 minutes: after every other target.
     Recent,
@@ -435,10 +445,14 @@ struct RankedTarget {
     target: AccountTarget,
     fair_rank: i64,
     standing: PriorityStanding,
+    /// A public or announcement thread no round attempted, with no Gateway
+    /// sign that the account follows it; the fair lane leaves it out.
+    unfollowed: bool,
 }
 
 /// The priority lane over `ranked`, which is in priority order within each
-/// standing: direct messages and other unseen activity take turns, so direct
+/// standing (an unread mention first among the unseen): direct messages and
+/// other unseen activity take turns, so direct
 /// messages hold at most half of any prefix, rounded up, while other unseen
 /// activity waits. Whichever runs out first leaves its turns to the other;
 /// the rest and then recent attempts follow. Fair-only targets are left out.
@@ -471,16 +485,123 @@ const TARGET_COLUMNS: &str = "account_user_id,channel_id,guild_id,parent_id,kind
 /// generic account-scoped JSON store; it never collides with inventory scopes.
 const MENTIONS_INBOX_KEY: &str = "mentions-inbox-v1";
 
-/// Retained per-account key of [`CHECKED_ACTIVITY`] in the generic
-/// account-scoped JSON store; it never collides with inventory scopes.
+/// Retained per-account key of the checked activity in [`ACTIVITY_MARKS`],
+/// in the generic account-scoped JSON store; it never collides with
+/// inventory scopes.
 const CHECKED_ACTIVITY_KEY: &str = "activity-checked-v1";
 
-/// `checked(channel_id,through)`: per target, the known activity a page that
-/// reached the newest message has already looked for; `?1` binds the account.
-const CHECKED_ACTIVITY: &str = "checked(channel_id,through) AS (
-    SELECT j.key,CAST(j.value AS INTEGER) FROM account_discovery_checkpoints d,
-        json_each(CASE WHEN json_valid(d.state_json) THEN d.state_json ELSE '{}' END,'$.checked') j
-    WHERE d.account_user_id=?1 AND d.scope_key='activity-checked-v1')";
+/// Retained per-account key of the unread mentions in [`ACTIVITY_MARKS`], in
+/// the generic account-scoped JSON store; it never collides with inventory
+/// scopes.
+const MENTIONED_KEY: &str = "mentioned-v1";
+
+/// `marks(channel_id,through,mention)`: per target, the known activity a page
+/// that reached the newest message has already looked for (`through`), and
+/// the unread mention of the account the mentions inbox saved there
+/// (`mention`); 0 when absent; `?1` binds the account. One CTE keeps the
+/// ranking's join on it a keyed search: a second one made SQLite scan the
+/// first for every target.
+const ACTIVITY_MARKS: &str = "marks(channel_id,through,mention) AS (
+    SELECT key,MAX(through),MAX(mention) FROM (
+        SELECT j.key AS key,CAST(j.value AS INTEGER) AS through,0 AS mention FROM account_discovery_checkpoints d,
+            json_each(CASE WHEN json_valid(d.state_json) THEN d.state_json ELSE '{}' END,'$.checked') j
+            WHERE d.account_user_id=?1 AND d.scope_key='activity-checked-v1'
+        UNION ALL SELECT j.key,0,CAST(j.value AS INTEGER) FROM account_discovery_checkpoints d,
+            json_each(CASE WHEN json_valid(d.state_json) THEN d.state_json ELSE '{}' END,'$.mentioned') j
+            WHERE d.account_user_id=?1 AND d.scope_key='mentioned-v1')
+    GROUP BY key)";
+
+/// The unread mention per target, as [`ACTIVITY_MARKS`] reads it; an unreadable
+/// record reads as none, which only lets its mentions rank as other activity.
+fn retained_mentions(
+    conn: &rusqlite::Connection,
+    user: &str,
+) -> Result<serde_json::Map<String, Value>, StoreError> {
+    let retained: Option<String> = conn
+        .query_row(
+            "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key=?2",
+            params![user, MENTIONED_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mentioned = retained
+        .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
+        .and_then(|mut state| state.get_mut("mentioned").map(Value::take));
+    Ok(match mentioned {
+        Some(Value::Object(mentioned)) => mentioned,
+        _ => serde_json::Map::new(),
+    })
+}
+
+/// Whether `channel` is a target of `user` a round may still read: in the
+/// ledger and not blocked.
+fn mentionable_target(
+    conn: &rusqlite::Connection,
+    user: &str,
+    channel: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM account_targets WHERE account_user_id=?1 AND channel_id=?2 AND history_status!='blocked')",
+    )?
+    .query_row(params![user, channel], |row| row.get(0))?)
+}
+
+/// Write the unread mentions back, keeping only those of targets a round
+/// may still read.
+fn retain_mentions(
+    conn: &rusqlite::Connection,
+    user: &str,
+    mentioned: serde_json::Map<String, Value>,
+    at: &str,
+) -> Result<(), StoreError> {
+    let mut kept = serde_json::Map::new();
+    for (channel, message) in mentioned {
+        if mentionable_target(conn, user, &channel)? {
+            kept.insert(channel, message);
+        }
+    }
+    let state = serde_json::json!({ "mentioned": kept });
+    conn.execute(
+        "INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(account_user_id,scope_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at",
+        params![user, MENTIONED_KEY, state.to_string(), at],
+    )?;
+    Ok(())
+}
+
+/// Drop the unread mentions of `channels`; writes nothing when none of them
+/// has one.
+fn drop_mentions<S: AsRef<str>>(
+    conn: &rusqlite::Connection,
+    user: &str,
+    channels: &[S],
+    at: &str,
+) -> Result<(), StoreError> {
+    let mut mentioned = retained_mentions(conn, user)?;
+    let before = mentioned.len();
+    for channel in channels {
+        mentioned.remove(channel.as_ref());
+    }
+    if mentioned.len() == before {
+        return Ok(());
+    }
+    retain_mentions(conn, user, mentioned, at)
+}
+
+/// `followed(channel_id)`: channels the account's Gateway observations show it
+/// follows: those whose read state holds an ack position (it acknowledged a
+/// message there), in the saved READY observation or in the rows saved since,
+/// and threads READY listed with the account's own thread member; `?1` binds
+/// the account.
+const FOLLOWED_CHANNELS: &str = "followed(channel_id) AS (SELECT id FROM (
+        SELECT json_extract(e.value,'$.channel_id') AS id FROM account_observations a,
+            json_each(CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{}' END,'$.read_states') e
+        WHERE a.account_user_id=?1 AND e.type='object' AND json_extract(e.value,'$.last_read_message_id') IS NOT NULL
+        UNION SELECT json_extract(e.value,'$.id') FROM account_observations a,
+            json_each(CASE WHEN json_valid(a.observation_json) THEN a.observation_json ELSE '{}' END,'$.channels') e
+        WHERE a.account_user_id=?1 AND e.type='object' AND json_type(e.value,'$.member')='object'
+        UNION SELECT channel_id FROM gateway_read_states WHERE account_user_id=?1
+            AND CASE WHEN json_valid(row_json) THEN json_extract(row_json,'$.last_read_message_id') END IS NOT NULL)
+    WHERE typeof(id)='text')";
 
 const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,parent_id) AS (
     SELECT t.channel_id,t.channel_id,COALESCE(t.guild_id,c.guild_id),COALESCE(t.parent_id,c.parent_id) FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id WHERE t.account_user_id=?1
@@ -489,6 +610,48 @@ const WITHHELD_ACCOUNT_TARGETS: &str = "WITH RECURSIVE lineage(root,id,guild_id,
     EXISTS(SELECT 1 FROM account_exclusions e WHERE e.account_user_id=?1 AND ((e.id_kind='channel' AND e.id=l.id) OR (e.id_kind='guild' AND e.id=l.guild_id)))
     OR EXISTS(SELECT 1 FROM account_gaps g WHERE g.account_user_id=?1 AND g.channel_id=l.id AND g.resolved_at IS NULL AND (g.layer='orchestration_approval' OR g.status IN ('excluded','cancelled')))
     OR EXISTS(SELECT 1 FROM account_targets t WHERE t.account_user_id=?1 AND t.channel_id=l.id AND t.history_status='blocked')) ";
+
+/// The ranking of [`Store::ranked_due_account_targets`]: `?1` binds the
+/// account, `?2` the ranking time and `?3` the direct-message active window in
+/// seconds. A snowflake's top bits are milliseconds since the Discord epoch
+/// (2015). A direct message's activity is its newest held message, or its
+/// known one if none is held yet.
+fn ranking_query() -> String {
+    format!(
+        "{WITHHELD_ACCOUNT_TARGETS}, {ACTIVITY_MARKS}, {FOLLOWED_CHANNELS}, due AS (
+            SELECT t.*,COALESCE(c.last_message_id,s.last_message_id) AS known_id,
+                COALESCE(CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER),0) AS known,
+                MAX(COALESCE(CAST(t.increment_after AS INTEGER),0),COALESCE(CAST(s.last_synced_message_id AS INTEGER),0)) AS held,
+                COALESCE(k.through,0) AS checked_through,
+                COALESCE(CAST(g.last_message_id AS INTEGER),0) AS observed,
+                COALESCE(k.mention,0) AS mention
+            FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id
+            LEFT JOIN channel_sync s ON s.channel_id=t.channel_id
+            LEFT JOIN marks k ON k.channel_id=t.channel_id
+            LEFT JOIN gateway_channel_activity g ON g.account_user_id=t.account_user_id AND g.channel_id=t.channel_id
+            WHERE t.account_user_id=?1 AND t.history_status!='blocked'
+                AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=t.channel_id)
+                AND (t.next_check_at IS NULL OR t.next_check_at<=?2)),
+         classified AS (SELECT *,(held>0 AND known>MAX(held,checked_through)) OR (held=0 AND observed>checked_through) OR mentioned AS unseen,
+                kind IN (1,3) AS dm,
+                COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0) AS recent,
+                COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active,
+                kind IN (10,11) AND last_attempt_at IS NULL
+                    AND channel_id NOT IN (SELECT channel_id FROM followed) AS unfollowed
+            FROM (SELECT *,CASE WHEN held>0 THEN held ELSE known END AS activity,
+                mention>MAX(held,checked_through) AS mentioned FROM due))
+         SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id),known_id,
+            CASE WHEN dm AND NOT (unseen OR active) THEN 4 WHEN recent THEN 3 WHEN dm THEN 0 WHEN unseen THEN 1 ELSE 2 END,
+            unfollowed
+         FROM classified
+         ORDER BY recent,NOT dm,unseen DESC,mentioned DESC,
+            CASE WHEN dm AND NOT unseen THEN last_attempt_at IS NOT NULL END,
+            CASE WHEN dm AND NOT unseen THEN attempt_sequence END,
+            NOT unseen AND unfollowed,
+            known_id IS NULL,known DESC,
+            last_attempt_at IS NOT NULL,attempt_sequence,channel_id"
+    )
+}
 
 impl Store {
     /// Detect retained execution restrictions before requiring an account identity lookup.
@@ -537,6 +700,15 @@ impl Store {
         OR EXISTS(SELECT 1 FROM account_gaps g JOIN lineage l ON l.id=g.channel_id WHERE g.account_user_id=?1 AND g.resolved_at IS NULL AND (g.layer='orchestration_approval' OR g.status IN ('excluded','cancelled'))) OR EXISTS(SELECT 1 FROM account_targets t JOIN lineage l ON l.id=t.channel_id WHERE t.account_user_id=?1 AND t.history_status='blocked')",params![user,channel],|r|r.get(0))?)
     }
 
+    /// Whether `channel` is in `user`'s target ledger.
+    pub fn has_account_target(&self, user: &str, channel: &str) -> Result<bool, StoreError> {
+        Ok(self.reader()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_targets WHERE account_user_id=?1 AND channel_id=?2)",
+            params![user, channel],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Load resumable discovery work for one account and immutable scope policy.
     pub fn account_discovery_checkpoint(
         &self,
@@ -558,14 +730,16 @@ impl Store {
         user: &str,
     ) -> Result<Vec<String>, StoreError> {
         let conn = self.reader()?;
-        // The retained activity checks hold no blocks, and may be rebuilt when corrupt.
+        // The retained activity checks and mentions hold no blocks, and may be rebuilt when corrupt.
         let mut stmt = conn.prepare(
-            "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key!=?2",
+            "SELECT state_json FROM account_discovery_checkpoints WHERE account_user_id=?1 AND scope_key NOT IN (?2,?3)",
         )?;
         let mut blocked = std::collections::BTreeSet::new();
-        for encoded in stmt.query_map(params![user, CHECKED_ACTIVITY_KEY], |row| {
-            row.get::<_, String>(0)
-        })? {
+        for encoded in stmt
+            .query_map(params![user, CHECKED_ACTIVITY_KEY, MENTIONED_KEY], |row| {
+                row.get::<_, String>(0)
+            })?
+        {
             let state: Value = serde_json::from_str(&encoded?)
                 .map_err(|_| StoreError::Data("invalid retained discovery checkpoint".into()))?;
             let state = state.as_object().ok_or_else(|| {
@@ -620,6 +794,52 @@ impl Store {
             ));
         }
         self.save_account_discovery_checkpoint(user, MENTIONS_INBOX_KEY, state, at)
+    }
+
+    /// Record that the mentions inbox saved `message`, which mentions `user`,
+    /// in `channel`: the channel's target then ranks first among the priority
+    /// lane's unseen targets, until a round reads one page of it, fails it or
+    /// skips it as withheld (see [`Store::forget_mentions`]), or a read holds
+    /// the mention. Only a target a round may read is marked; an older
+    /// mention than the one recorded changes nothing. Rewriting the record
+    /// drops the mentions of channels no longer in the ledger or blocked.
+    pub fn mark_mentioned(
+        &self,
+        user: &str,
+        channel: &str,
+        message: &str,
+        at: &str,
+    ) -> Result<(), StoreError> {
+        let id = |value: Option<&str>| value.and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        let conn = self.writer()?;
+        let tx = conn.unchecked_transaction()?;
+        if !mentionable_target(&tx, user, channel)? {
+            return Ok(());
+        }
+        let mut mentioned = retained_mentions(&tx, user)?;
+        if id(Some(message)) <= id(mentioned.get(channel).and_then(Value::as_str)) {
+            return Ok(());
+        }
+        mentioned.insert(channel.to_owned(), Value::String(message.to_owned()));
+        retain_mentions(&tx, user, mentioned, at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// End the lead of `channels`' unread mentions: a round skipped them as
+    /// withheld, or a live source proves them gone. Their messages stay
+    /// cached; a page and a failure end the lead by themselves.
+    pub fn forget_mentions(
+        &self,
+        user: &str,
+        channels: &[String],
+        at: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.writer()?;
+        let tx = conn.unchecked_transaction()?;
+        drop_mentions(&tx, user, channels, at)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Retain explicit exclusions across future discovery and synchronization rounds.
@@ -927,21 +1147,36 @@ impl Store {
     ///   - Unseen activity: a target already read whose known last message is
     ///     newer than both the newest message held and the activity a page
     ///     reaching the newest message looked for. A target never read counts as
-    ///     unseen only when a Gateway session event reported activity on it above
-    ///     the activity a page already looked for; other never-read targets are
-    ///     left to the fair lane's never-attempted-first order.
+    ///     unseen only when a Gateway session event (or the mentions inbox poll)
+    ///     reported activity on it above the activity a page already looked for;
+    ///     other never-read targets are left to the fair lane's
+    ///     never-attempted-first order.
+    ///   - Mentions: a target holding a mention the mentions inbox saved (see
+    ///     [`Store::mark_mentioned`]) above both the newest message held and the
+    ///     activity a page reaching the newest message looked for is unseen, and
+    ///     leads the other unseen targets. It still takes turns with direct
+    ///     messages, and an attempt within the last 15 minutes still yields.
     ///   - Direct messages: unseen ones lead, then those whose newest held message
     ///     (known last message, if none is held yet) is within `dm_active_window`
     ///     of `at`, by oldest attempt, because their known activity may not change
     ///     between inventory listings. Other direct messages get no priority turn
     ///     and wait for the fair lane.
     ///   - Targets attempted within the last 15 minutes yield to all others.
-    /// * Fair lane: never-attempted targets first, then the oldest attempts.
+    ///   - Among the most recently active, unfollowed threads (below) come last.
+    /// * Fair lane: never-attempted targets first, then the oldest attempts. It
+    ///   leaves out unfollowed threads: public and announcement threads no
+    ///   round attempted, with neither an acknowledged read state nor an own
+    ///   thread member in the account's Gateway observations. A page saved on
+    ///   request or by a crawl does not count as following.
+    ///   Only the priority lane holds them: they are drawn there when they show
+    ///   unseen activity, or once nothing ahead of them in that lane is left;
+    ///   an attempt then brings them into the fair lane.
     ///
     /// The leading lane flips with every recorded attempt, so even one-target rounds
-    /// alternate and priority cannot starve quiet targets. `include` is applied before
-    /// the lanes are built, so a caller's scope does not skew the alternation; it runs
-    /// without the store lock held. Blocked and withheld targets are never due.
+    /// alternate and priority cannot starve quiet targets. A lane with nothing left
+    /// lends its turns to the other. `include` is applied before the lanes are
+    /// built, so a caller's scope does not skew the alternation; it runs without the
+    /// store lock held. Blocked and withheld targets are never due.
     pub fn due_account_schedule(
         &self,
         user: &str,
@@ -955,7 +1190,9 @@ impl Store {
             .filter(|item| include(&item.target))
             .collect();
         let priority = priority_order(&ranked);
-        let mut fair: Vec<usize> = (0..ranked.len()).collect();
+        let mut fair: Vec<usize> = (0..ranked.len())
+            .filter(|&index| !ranked[index].unfollowed)
+            .collect();
         fair.sort_by_key(|&index| ranked[index].fair_rank);
         let targets = ranked.into_iter().map(|item| item.target).collect();
         Ok(AccountSchedule::new(
@@ -981,37 +1218,7 @@ impl Store {
             |row| row.get(0),
         )?;
         let window = i64::try_from(dm_active_window.as_secs()).unwrap_or(i64::MAX);
-        // A snowflake's top bits are milliseconds since the Discord epoch (2015). A
-        // direct message's activity is its newest held message, or its known one if
-        // none is held yet.
-        let mut stmt = conn.prepare(&format!(
-            "{WITHHELD_ACCOUNT_TARGETS}, {CHECKED_ACTIVITY}, due AS (
-                SELECT t.*,COALESCE(c.last_message_id,s.last_message_id) AS known_id,
-                    COALESCE(CAST(COALESCE(c.last_message_id,s.last_message_id) AS INTEGER),0) AS known,
-                    MAX(COALESCE(CAST(t.increment_after AS INTEGER),0),COALESCE(CAST(s.last_synced_message_id AS INTEGER),0)) AS held,
-                    COALESCE(k.through,0) AS checked_through,
-                    COALESCE(CAST(g.last_message_id AS INTEGER),0) AS observed
-                FROM account_targets t LEFT JOIN channels c ON c.id=t.channel_id
-                LEFT JOIN channel_sync s ON s.channel_id=t.channel_id
-                LEFT JOIN checked k ON k.channel_id=t.channel_id
-                LEFT JOIN gateway_channel_activity g ON g.account_user_id=t.account_user_id AND g.channel_id=t.channel_id
-                WHERE t.account_user_id=?1 AND t.history_status!='blocked'
-                    AND NOT EXISTS(SELECT 1 FROM withheld w WHERE w.root=t.channel_id)
-                    AND (t.next_check_at IS NULL OR t.next_check_at<=?2)),
-             classified AS (SELECT *,(held>0 AND known>MAX(held,checked_through)) OR (held=0 AND observed>checked_through) AS unseen,
-                    kind IN (1,3) AS dm,
-                    COALESCE(last_attempt_at>strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-15 minutes'),0) AS recent,
-                    COALESCE(activity>0 AND (activity>>22)+1420070400000>=(CAST(strftime('%s',?2) AS INTEGER)-?3)*1000,0) AS active
-                FROM (SELECT *,CASE WHEN held>0 THEN held ELSE known END AS activity FROM due))
-             SELECT {TARGET_COLUMNS},ROW_NUMBER() OVER (ORDER BY last_attempt_at IS NOT NULL,attempt_sequence,channel_id),known_id,
-                CASE WHEN dm AND NOT (unseen OR active) THEN 4 WHEN recent THEN 3 WHEN dm THEN 0 WHEN unseen THEN 1 ELSE 2 END
-             FROM classified
-             ORDER BY recent,NOT dm,unseen DESC,
-                CASE WHEN dm AND NOT unseen THEN last_attempt_at IS NOT NULL END,
-                CASE WHEN dm AND NOT unseen THEN attempt_sequence END,
-                known_id IS NULL,known DESC,
-                last_attempt_at IS NOT NULL,attempt_sequence,channel_id"
-        ))?;
+        let mut stmt = conn.prepare(&ranking_query())?;
         let ranked = stmt
             .query_map(params![user, at, window], |row| {
                 let mut target = target(row)?;
@@ -1020,6 +1227,7 @@ impl Store {
                     target,
                     fair_rank: row.get(TARGET_COLUMN_COUNT)?,
                     standing: PriorityStanding::from_code(row.get(TARGET_COLUMN_COUNT + 2)?),
+                    unfollowed: row.get(TARGET_COLUMN_COUNT + 3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1105,6 +1313,7 @@ impl Store {
             return Err(StoreError::Data("account page target missing".into()));
         }
         settle_checked_activity(&tx, user, channel, checkpoint)?;
+        drop_mentions(&tx, user, &[channel], &checkpoint.checked_at)?;
         tx.execute("UPDATE account_gaps SET resolved_at=?3 WHERE account_user_id=?1 AND channel_id=?2 AND resolved_at IS NULL AND layer!='orchestration_approval' AND status!='excluded'", params![user,channel,checkpoint.checked_at])?;
         tx.commit()?;
         Ok(())
@@ -1152,6 +1361,7 @@ impl Store {
             }
         };
         tx.execute("INSERT INTO account_gaps(account_user_id,channel_id,layer,status,reason,observed_at,last_success_at,last_success_cursor,error_json) SELECT ?1,?2,?3,?4,?5,?6,COALESCE((SELECT body_last_success_at FROM channel_sync WHERE channel_id=?2),last_checked_at),COALESCE(increment_after,(SELECT last_synced_message_id FROM channel_sync WHERE channel_id=?2)),?7 FROM account_targets WHERE account_user_id=?1 AND channel_id=?2", params![user,channel,layer,if blocked {"denied"}else{"failed"},error["code"].as_str().unwrap_or("unknown"),at,error.to_string()])?;
+        drop_mentions(&tx, user, &[channel], at)?;
         tx.commit()?;
         Ok(())
     }
@@ -1207,7 +1417,8 @@ pub(crate) fn enroll_target(
 mod tests {
     use super::*;
     use crate::sqlite::Store;
-    use discord_api::types::Channel;
+    use discord_api::account_observation::{AccountObservation, ReadStateObservation};
+    use discord_api::types::{Channel, ThreadMember};
 
     fn channel(id: &str) -> Channel {
         serde_json::from_value(serde_json::json!({"id":id,"type":0,"guild_id":"42"})).unwrap()
@@ -2950,6 +3161,697 @@ mod tests {
         schedule.pass_turn();
         assert_eq!(schedule.next_in_turn().unwrap().channel_id, "40");
         assert!(schedule.next_in_turn().is_none());
+    }
+
+    /// The fair lane at `at`, in order.
+    fn fair_ids(store: &Store, at: &str) -> Vec<String> {
+        let schedule = store
+            .due_account_schedule("me", at, ANY_TIME, |_| true)
+            .unwrap();
+        schedule
+            .fair
+            .clone()
+            .map(|index| schedule.slots[index].as_ref().unwrap().channel_id.clone())
+            .collect()
+    }
+
+    fn thread(id: &str, kind: i32, parent: &str) -> Channel {
+        Channel {
+            parent_id: Some(parent.into()),
+            ..listed(id, Some("42"), kind, Some("900"))
+        }
+    }
+
+    fn enroll(store: &Store, at: &str, targets: &[Channel]) {
+        store.begin_account_inventory("me", "g", at).unwrap();
+        for channel in targets {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .observe_account_targets("me", "g", targets, at)
+            .unwrap();
+    }
+
+    #[test]
+    fn never_read_public_threads_nobody_follows_are_left_out_of_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                listed("11", Some("42"), 2, None),
+                listed("12", Some("42"), 5, None),
+                listed("13", Some("42"), 13, None),
+                listed("14", None, 1, None),
+                listed("15", None, 3, None),
+                thread("20", 11, "10"),
+                thread("21", 10, "12"),
+                thread("22", 12, "10"),
+            ],
+        );
+        // Text, voice, announcement, stage, DM, group DM and the private thread.
+        assert_eq!(
+            fair_ids(&store, at),
+            ["10", "11", "12", "13", "14", "15", "22"]
+        );
+        // Out of the fair lane, not out of the ledger or the round's candidates.
+        assert_eq!(store.account_targets("me").unwrap().len(), 9);
+        let schedule = store
+            .due_account_schedule("me", at, ANY_TIME, |_| true)
+            .unwrap();
+        assert_eq!(schedule.len(), 9);
+        assert_eq!(schedule.outside_fair_lane(), 2);
+    }
+
+    #[test]
+    fn a_rounds_attempt_keeps_a_thread_in_the_fair_lane_and_a_saved_page_alone_does_not() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+                Channel {
+                    last_message_id: Some("600".into()),
+                    ..thread("21", 11, "10")
+                },
+                thread("22", 10, "10"),
+                thread("23", 11, "10"),
+            ],
+        );
+        // 20 by an account round; 21 and 22 on request (`read_thread`,
+        // `start_sync`), which save a page, empty or not. A bulk crawl saves
+        // pages too, so a saved page says nothing about following.
+        store
+            .record_account_attempt("me", "20", "2026-02-01T00:00:00Z")
+            .unwrap();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "600", "channel_id": "21", "author": {"id": "8"},
+            "content": "x", "timestamp": "2026-02-01T00:00:00Z"
+        }))
+        .unwrap();
+        store
+            .save_body_page("21", &[message], None, "2026-02-01T00:00:00Z", false)
+            .unwrap();
+        store
+            .save_body_page("22", &[], None, "2026-02-01T00:00:00Z", false)
+            .unwrap();
+        assert_eq!(fair_ids(&store, at), ["10", "20"]);
+        // A mention brings one read on request back through the priority lane.
+        assert_ne!(priority_ids(&store, at, DM_ACTIVE_WINDOW)[0], "21");
+        store
+            .raise_channel_activity("me", &[("21".into(), "950".into())], at)
+            .unwrap();
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW)[0], "21");
+        assert_eq!(fair_ids(&store, at), ["10", "20"]);
+    }
+
+    fn read_state(id: &str, at: &str) -> ReadStateObservation {
+        ReadStateObservation {
+            channel_id: id.into(),
+            last_read_message_id: Some("1".into()),
+            discord_mention_count: Some(0),
+            observed_at: at.into(),
+            version: None,
+            availability: "available".into(),
+            reason: None,
+        }
+    }
+
+    fn ready(user: &str, at: &str, read: &[&str], channels: Vec<Channel>) -> AccountObservation {
+        AccountObservation {
+            account_user_id: user.into(),
+            observed_at: at.into(),
+            version: None,
+            partial: false,
+            read_states: read.iter().map(|id| read_state(id, at)).collect(),
+            channels,
+            inventory_complete: false,
+            inventory_errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn threads_the_gateway_shows_the_account_follows_stay_in_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+                thread("21", 11, "10"),
+                thread("22", 10, "10"),
+                thread("23", 11, "10"),
+                thread("24", 11, "10"),
+                thread("25", 11, "10"),
+                thread("26", 11, "10"),
+                thread("27", 11, "10"),
+            ],
+        );
+        let joined = Channel {
+            member: Some(ThreadMember {
+                user_id: Some("me".into()),
+                join_timestamp: Some("2026-01-01T00:00:00Z".into()),
+                ..ThreadMember::default()
+            }),
+            ..thread("22", 10, "10")
+        };
+        // 20: a READY read state. 22: READY lists it with the account's own
+        // thread member; 23 only as a thread READY lists. 26: a READY read
+        // state without an ack position, as a mention alone leaves one.
+        let mut observation = ready(
+            "me",
+            "2026-02-01T00:00:00Z",
+            &["20", "26"],
+            vec![joined, thread("23", 11, "10")],
+        );
+        observation.read_states[1].last_read_message_id = None;
+        store.save_account_observation(&observation).unwrap();
+        // 21: a read state saved since READY, beside it; 27 without an ack position.
+        let unacked = ReadStateObservation {
+            last_read_message_id: None,
+            ..read_state("27", "2026-02-02T00:00:00Z")
+        };
+        store
+            .save_read_state_rows(
+                "me",
+                &[read_state("21", "2026-02-02T00:00:00Z"), unacked],
+                "2026-02-02T00:00:00Z",
+            )
+            .unwrap();
+        // 24: another account's read state.
+        store
+            .save_account_observation(&ready("other", "2026-02-01T00:00:00Z", &["24"], vec![]))
+            .unwrap();
+        assert_eq!(fair_ids(&store, at), ["10", "20", "21", "22"]);
+    }
+
+    #[test]
+    fn an_unreadable_observation_shows_nothing_followed_and_stops_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+            ],
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_observations(account_user_id,observed_at,observation_json) VALUES('me',?1,'not json')",
+                [at],
+            )
+            .unwrap();
+        assert_eq!(fair_ids(&store, at), ["10"]);
+    }
+
+    #[test]
+    fn a_thread_found_in_a_starter_message_stays_out_of_the_fair_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(&store, at, &[listed("100", Some("42"), 0, Some("600"))]);
+        let starter: Message = serde_json::from_value(serde_json::json!({
+            "id": "550", "channel_id": "100",
+            "author": {"id": "7", "username": "alice"},
+            "content": "starts a thread", "timestamp": "2026-01-01T00:00:00.000000+00:00",
+            "thread": {"id": "700", "type": 11, "parent_id": "100", "last_message_id": "990"},
+        }))
+        .unwrap();
+        store
+            .save_account_page(
+                "me",
+                "100",
+                &[starter],
+                &TargetCheckpoint {
+                    backfill_before: Some("550".into()),
+                    increment_after: Some("600".into()),
+                    checked_at: "2026-02-01T00:00:00Z".into(),
+                    next_check_at: None,
+                    history_status: "partial".into(),
+                    next_direction: "incremental".into(),
+                    page_interval: None,
+                    activity_checked_through: None,
+                },
+            )
+            .unwrap();
+        assert!(store
+            .account_targets("me")
+            .unwrap()
+            .iter()
+            .any(|target| target.channel_id == "700"));
+        assert!(store.get_message("550").unwrap().is_some());
+        assert_eq!(fair_ids(&store, at), ["100"]);
+        // Without unseen activity, it follows every other target of the priority lane.
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW), ["100", "700"]);
+    }
+
+    #[test]
+    fn an_unfollowed_thread_with_unseen_activity_is_drawn_in_the_next_round_at_either_parity() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        let mut targets = vec![thread("20", 11, "10")];
+        targets.extend((30..40).map(|id| listed(&id.to_string(), Some("42"), 0, Some("990"))));
+        enroll(&store, at, &targets);
+        // The mentions inbox poll raised it.
+        store
+            .raise_channel_activity("me", &[("20".into(), "950".into())], at)
+            .unwrap();
+        assert!(!fair_ids(&store, at).contains(&"20".to_owned()));
+        let first_two = |store: &Store| -> Vec<String> {
+            store
+                .due_account_schedule("me", at, ANY_TIME, |_| true)
+                .unwrap()
+                .take(2)
+                .map(|target| target.channel_id)
+                .collect()
+        };
+        assert_eq!(first_two(&store), ["20", "30"]);
+        store
+            .record_account_attempt("me", "39", "2026-02-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(first_two(&store), ["30", "20"]);
+    }
+
+    #[test]
+    fn a_lane_with_nothing_left_lends_its_turn_to_the_other() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+            ],
+        );
+        // A round scoped to the thread alone, as `channel_ids` asks.
+        let scoped = |store: &Store| -> Vec<String> {
+            store
+                .due_account_schedule("me", at, ANY_TIME, |target| target.channel_id == "20")
+                .unwrap()
+                .map(|target| target.channel_id)
+                .collect()
+        };
+        assert_eq!(scoped(&store), ["20"], "a priority turn");
+        store
+            .record_account_attempt("me", "10", "2026-02-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            scoped(&store),
+            ["20"],
+            "a fair turn the fair lane cannot use"
+        );
+    }
+
+    #[test]
+    fn a_thread_a_free_priority_turn_or_a_lent_turn_reads_joins_the_fair_lane() {
+        for fair_leads in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let at = "2026-03-01T00:00:00Z";
+            enroll(
+                &store,
+                at,
+                &[
+                    listed("10", Some("42"), 0, Some("500")),
+                    thread("20", 11, "10"),
+                ],
+            );
+            if fair_leads {
+                store
+                    .record_account_attempt("me", "10", "2026-02-01T00:00:00Z")
+                    .unwrap();
+            }
+            assert_eq!(fair_ids(&store, at), ["10"]);
+            // Priority leading, the fair lane lends its turn; fair leading,
+            // the priority lane's next turn reaches the thread.
+            let drawn: Vec<String> = store
+                .due_account_schedule("me", at, ANY_TIME, |_| true)
+                .unwrap()
+                .take(2)
+                .map(|target| target.channel_id)
+                .collect();
+            assert_eq!(drawn, ["10", "20"], "fair leads: {fair_leads}");
+            for channel in &drawn {
+                store
+                    .record_account_attempt("me", channel, "2026-02-02T00:00:00Z")
+                    .unwrap();
+            }
+            let mut fair = fair_ids(&store, at);
+            fair.sort();
+            assert_eq!(fair, ["10", "20"], "fair leads: {fair_leads}");
+        }
+    }
+
+    #[test]
+    fn unfollowed_threads_follow_every_other_target_in_the_rest_of_the_priority_lane() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                listed("30", Some("42"), 0, None),
+                thread("20", 11, "10"),
+                Channel {
+                    last_message_id: Some("800".into()),
+                    ..thread("21", 11, "10")
+                },
+                thread("22", 10, "10"),
+                Channel {
+                    last_message_id: Some("950".into()),
+                    ..thread("23", 12, "10")
+                },
+            ],
+        );
+        store
+            .record_account_attempt("me", "21", "2026-02-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW),
+            ["23", "21", "10", "30", "20", "22"]
+        );
+    }
+
+    #[test]
+    fn the_ranking_reaches_each_targets_activity_marks_by_key() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.reader().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", ranking_query()))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params!["me", "2026-03-01T00:00:00Z", 0], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        // A full scan per target cost about 5 ms per entry at 139,000 targets.
+        assert!(
+            !plan.lines().any(|line| line.starts_with("SCAN k")),
+            "{plan}"
+        );
+        assert!(
+            plan.lines().any(|line| line.starts_with("SEARCH k")),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn a_mention_leads_the_other_unseen_targets_until_a_round_reads_one_page() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        // Five channels read through 500 hold newer messages; a thread no
+        // round read and a channel read through 500 are mentioned below.
+        let mut targets: Vec<Channel> = (10..15)
+            .map(|id| listed(&id.to_string(), Some("42"), 0, Some("990")))
+            .collect();
+        targets.push(Channel {
+            last_message_id: None,
+            ..thread("20", 11, "10")
+        });
+        targets.push(listed("30", Some("42"), 0, Some("500")));
+        enroll(&store, at, &targets);
+        for id in ["10", "11", "12", "13", "14", "30"] {
+            hold_through(&store, id, "500");
+        }
+        let activity = [("20", "600"), ("30", "700")];
+        for (channel, message) in activity {
+            store
+                .raise_channel_activity("me", &[(channel.into(), message.into())], at)
+                .unwrap();
+        }
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..5],
+            ["10", "11", "12", "13", "14"],
+            "activity alone ranks by its age"
+        );
+        for (channel, message) in activity {
+            store.mark_mentioned("me", channel, message, at).unwrap();
+        }
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..3],
+            ["30", "20", "10"]
+        );
+        let read = |channel: &str, held: Option<&str>, checked: Option<&str>| {
+            store
+                .save_account_page(
+                    "me",
+                    channel,
+                    &[],
+                    &TargetCheckpoint {
+                        backfill_before: None,
+                        increment_after: held.map(Into::into),
+                        checked_at: "2026-02-01T00:00:00Z".into(),
+                        next_check_at: None,
+                        history_status: "partial".into(),
+                        next_direction: "incremental".into(),
+                        page_interval: None,
+                        activity_checked_through: checked.map(Into::into),
+                    },
+                )
+                .unwrap();
+        };
+        let retained = |store: &Store| {
+            store
+                .account_discovery_checkpoint("me", MENTIONED_KEY)
+                .unwrap()
+                .unwrap()
+        };
+        // One page short of the mention ends its lead; the channel still has
+        // unseen activity, ranked by its age.
+        read("30", Some("650"), None);
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..7],
+            ["20", "10", "11", "12", "13", "14", "30"]
+        );
+        assert_eq!(
+            retained(&store),
+            serde_json::json!({"mentioned":{"20":"600"}})
+        );
+        // An empty page (no history permission, or the mention deleted)
+        // records the known activity as checked: nothing is unseen there.
+        read("20", None, Some("600"));
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..6],
+            ["10", "11", "12", "13", "14", "30"]
+        );
+        assert_eq!(retained(&store), serde_json::json!({"mentioned":{}}));
+        assert!(store
+            .account_discovery_blocked_operations("me")
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Channels 10..15 read through 500 with newer messages (990), and
+    /// channels 30..34 read through 500, of which 30, 31 and 33 the mentions
+    /// inbox raised to 700 and marked.
+    fn mentioned_beside_competing_activity(store: &Store, at: &str) {
+        let mut targets: Vec<Channel> = (10..15)
+            .map(|id| listed(&id.to_string(), Some("42"), 0, Some("990")))
+            .collect();
+        targets.extend((30..34).map(|id| listed(&id.to_string(), Some("42"), 0, Some("500"))));
+        enroll(store, at, &targets);
+        for target in &targets {
+            hold_through(store, &target.id, "500");
+        }
+        for channel in ["30", "31", "33"] {
+            store
+                .raise_channel_activity("me", &[(channel.into(), "700".into())], at)
+                .unwrap();
+            store.mark_mentioned("me", channel, "700", at).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_page_ends_a_mentions_lead_and_leaves_the_target_unseen() {
+        let store = Store::open_in_memory().unwrap();
+        mentioned_beside_competing_activity(&store, "2026-03-01T00:00:00Z");
+        let failed_at = "2026-03-01T00:00:00Z";
+        store
+            .fail_account_target(
+                "me",
+                "30",
+                failed_at,
+                &serde_json::json!({"http_status": 502, "code": "upstream", "retryable": true}),
+            )
+            .unwrap();
+        // Past the retry delay and the recent-attempt window.
+        let later = "2026-03-01T01:00:00Z";
+        let lane = priority_ids(&store, later, DM_ACTIVE_WINDOW);
+        assert_eq!(lane[..2], ["31", "33"]);
+        let position = |id: &str| lane.iter().position(|item| item == id).unwrap();
+        assert!(position("30") > position("14"), "{lane:?}");
+        assert!(position("30") < position("32"), "still unseen: {lane:?}");
+        assert_eq!(
+            store
+                .account_discovery_checkpoint("me", MENTIONED_KEY)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"mentioned":{"31":"700","33":"700"}})
+        );
+    }
+
+    #[test]
+    fn rewriting_the_mentions_keeps_only_ledger_targets_not_blocked() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        mentioned_beside_competing_activity(&store, at);
+        // A channel outside the ledger is never marked.
+        store
+            .upsert_channel(&listed("40", Some("42"), 0, Some("500")))
+            .unwrap();
+        store.mark_mentioned("me", "40", "700", at).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE account_targets SET history_status='blocked' WHERE channel_id='31';
+                 DELETE FROM account_targets WHERE channel_id='33';",
+            )
+            .unwrap();
+        store.mark_mentioned("me", "31", "800", at).unwrap();
+        store.mark_mentioned("me", "32", "700", at).unwrap();
+        assert_eq!(
+            store
+                .account_discovery_checkpoint("me", MENTIONED_KEY)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"mentioned":{"30":"700","32":"700"}})
+        );
+        // Forgetting a channel rewrites the record the same way.
+        store.forget_mentions("me", &["32".to_owned()], at).unwrap();
+        assert_eq!(
+            store
+                .account_discovery_checkpoint("me", MENTIONED_KEY)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"mentioned":{"30":"700"}})
+        );
+    }
+
+    #[test]
+    fn a_mention_alone_puts_its_target_among_the_unseen() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        let mut targets: Vec<Channel> = (10..15)
+            .map(|id| listed(&id.to_string(), Some("42"), 0, Some("990")))
+            .collect();
+        targets.push(thread("20", 11, "10"));
+        targets.push(listed("30", Some("42"), 0, Some("900")));
+        enroll(&store, at, &targets);
+        for id in ["10", "11", "12", "13", "14"] {
+            hold_through(&store, id, "500");
+        }
+        hold_through(&store, "30", "900");
+        // Neither is unseen: 20 has no observed activity, 30 holds its newest.
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[5..],
+            ["30", "20"]
+        );
+        // An older mention, or one already held, changes nothing.
+        store.mark_mentioned("me", "30", "800", at).unwrap();
+        store.mark_mentioned("me", "30", "900", at).unwrap();
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[5..],
+            ["30", "20"]
+        );
+        store.mark_mentioned("me", "20", "950", at).unwrap();
+        store.mark_mentioned("me", "30", "950", at).unwrap();
+        store.mark_mentioned("me", "30", "940", at).unwrap();
+        let (_, ranked) = store
+            .ranked_due_account_targets("me", at, DM_ACTIVE_WINDOW)
+            .unwrap();
+        let standing = |id: &str| {
+            ranked
+                .iter()
+                .find(|item| item.target.channel_id == id)
+                .unwrap()
+                .standing
+        };
+        assert_eq!(standing("20"), PriorityStanding::Unseen);
+        assert_eq!(standing("30"), PriorityStanding::Unseen);
+        assert_eq!(
+            store
+                .account_discovery_checkpoint("me", MENTIONED_KEY)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"mentioned":{"20":"950","30":"950"}})
+        );
+        assert_eq!(
+            priority_ids(&store, at, DM_ACTIVE_WINDOW)[..3],
+            ["20", "30", "10"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_mention_record_is_rebuilt_and_ranks_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("990")),
+                listed("30", Some("42"), 0, Some("900")),
+            ],
+        );
+        for garbled in ["not json", r#"{"mentioned":"30"}"#] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO account_discovery_checkpoints(account_user_id,scope_key,state_json,updated_at) VALUES('me',?1,?2,?3)
+                     ON CONFLICT(account_user_id,scope_key) DO UPDATE SET state_json=excluded.state_json",
+                    params![MENTIONED_KEY, garbled, at],
+                )
+                .unwrap();
+            assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW), ["10", "30"]);
+            assert!(store
+                .account_discovery_blocked_operations("me")
+                .unwrap()
+                .is_empty());
+        }
+        store.mark_mentioned("me", "30", "950", at).unwrap();
+        assert_eq!(priority_ids(&store, at, DM_ACTIVE_WINDOW), ["30", "10"]);
+    }
+
+    #[test]
+    fn an_unreadable_gateway_read_state_shows_nothing_followed_and_stops_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        let at = "2026-03-01T00:00:00Z";
+        enroll(
+            &store,
+            at,
+            &[
+                listed("10", Some("42"), 0, Some("500")),
+                thread("20", 11, "10"),
+                thread("21", 11, "10"),
+            ],
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO gateway_read_states(account_user_id,channel_id,observed_at,row_json) VALUES('me','20',?1,'not json'),('me','21',?1,'{\"last_read_message_id\":\"5\"}')",
+                [at],
+            )
+            .unwrap();
+        assert_eq!(fair_ids(&store, at), ["10", "21"]);
     }
 
     #[test]

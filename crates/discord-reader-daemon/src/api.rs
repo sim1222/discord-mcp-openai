@@ -3459,6 +3459,189 @@ pub(crate) mod tests {
             .any(|line| line.contains("/users/@me/mentions")));
     }
 
+    #[tokio::test]
+    async fn a_mention_in_a_thread_nobody_follows_is_read_in_the_same_round() {
+        let scheduled = scheduled_discord();
+        let mock = spawn_routed_mock(Arc::new(move |line: String| {
+            if line.contains("/users/@me/mentions") {
+                return Box::pin(async {
+                    (
+                        200,
+                        r#"[{"id":"5000","channel_id":"700","guild_id":"10","author":{"id":"8","username":"bob"},"content":"<@7> hi","timestamp":"2026-12-13T00:00:00.000000+00:00","mentions":[{"id":"7","username":"alice"}]}]"#
+                            .to_string(),
+                    )
+                });
+            }
+            if line.contains("/channels/700 ") {
+                return Box::pin(async {
+                    (
+                        200,
+                        r#"{"id":"700","type":11,"guild_id":"10","parent_id":"100","name":"t"}"#
+                            .to_string(),
+                    )
+                });
+            }
+            scheduled(line)
+        }))
+        .await;
+        let (api, store) = api_for(&mock.base);
+        let api = inbox_on(api);
+        // Ten text channels never read, and threads nobody follows, never read.
+        let channels: Vec<Channel> = (100..110)
+            .map(|id| Channel {
+                id: id.to_string(),
+                guild_id: Some("10".into()),
+                kind: 0,
+                last_message_id: Some("4000".into()),
+                ..Default::default()
+            })
+            .chain((800..810).map(|id| Channel {
+                id: id.to_string(),
+                guild_id: Some("10".into()),
+                parent_id: Some("100".into()),
+                kind: 11,
+                last_message_id: Some("4500".into()),
+                ..Default::default()
+            }))
+            .collect();
+        for channel in &channels {
+            store.upsert_channel(channel).unwrap();
+        }
+        store
+            .begin_account_inventory("7", "g", "2026-12-01T00:00:00Z")
+            .unwrap();
+        store
+            .observe_account_targets("7", "g", &channels, "2026-12-01T00:00:00Z")
+            .unwrap();
+        api.get_capabilities().await.unwrap();
+        let report = settled_account_sync(
+            &api,
+            AccountSyncParams {
+                max_duration_seconds: Some(600),
+                max_targets: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        let progress = &report["progress"];
+        assert_eq!(
+            progress["mentions_inbox"]["channels_enrolled"], 1,
+            "{report}"
+        );
+        assert_eq!(progress["attempted"], 2, "{report}");
+        assert_eq!(progress["candidate_targets"], 21, "{report}");
+        assert_eq!(
+            progress["candidate_targets_outside_fair_lane"], 11,
+            "{report}"
+        );
+        let requests: Vec<String> = std::mem::take(&mut *mock.requests.lock().unwrap());
+        let pages: Vec<&String> = requests
+            .iter()
+            .filter(|line| line.contains("/messages"))
+            .collect();
+        assert_eq!(pages.len(), 2, "{requests:?}");
+        assert!(
+            pages
+                .iter()
+                .any(|line| line.contains("/channels/700/messages")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mention_is_read_in_the_same_round_ahead_of_competing_unseen_channels() {
+        for fair_leads in [false, true] {
+            let scheduled = scheduled_discord();
+            let mock = spawn_routed_mock(Arc::new(move |line: String| {
+                if line.contains("/users/@me/mentions") {
+                    return Box::pin(async {
+                        (
+                            200,
+                            r#"[{"id":"5000","channel_id":"700","guild_id":"10","author":{"id":"8","username":"bob"},"content":"<@7> hi","timestamp":"2026-12-13T00:00:00.000000+00:00","mentions":[{"id":"7","username":"alice"}]}]"#
+                                .to_string(),
+                        )
+                    });
+                }
+                if line.contains("/channels/700 ") {
+                    return Box::pin(async {
+                        (
+                            200,
+                            r#"{"id":"700","type":11,"guild_id":"10","parent_id":"100","name":"t"}"#
+                                .to_string(),
+                        )
+                    });
+                }
+                scheduled(line)
+            }))
+            .await;
+            let (api, store) = api_for(&mock.base);
+            let api = inbox_on(api);
+            // Ten text channels never read, and five read through 3000 that
+            // hold newer messages than the mention: unseen activity that
+            // ranked ahead of the mention by its age.
+            let quiet = (100..110).map(|id| (id, "4000"));
+            let competing = (120..125).map(|id| (id, "6000"));
+            let channels: Vec<Channel> = quiet
+                .chain(competing)
+                .map(|(id, last)| Channel {
+                    id: id.to_string(),
+                    guild_id: Some("10".into()),
+                    kind: 0,
+                    last_message_id: Some(last.into()),
+                    ..Default::default()
+                })
+                .collect();
+            for channel in &channels {
+                store.upsert_channel(channel).unwrap();
+            }
+            store
+                .begin_account_inventory("7", "g", "2026-12-01T00:00:00Z")
+                .unwrap();
+            store
+                .observe_account_targets("7", "g", &channels, "2026-12-01T00:00:00Z")
+                .unwrap();
+            for id in 120..125 {
+                store
+                    .record_coverage(
+                        &id.to_string(),
+                        "2000",
+                        "3000",
+                        "2026-12-01T00:00:00Z",
+                        false,
+                    )
+                    .unwrap();
+            }
+            if fair_leads {
+                store
+                    .record_account_attempt("7", "109", "2026-12-01T00:00:00Z")
+                    .unwrap();
+            }
+            api.get_capabilities().await.unwrap();
+            let report = settled_account_sync(
+                &api,
+                AccountSyncParams {
+                    max_duration_seconds: Some(600),
+                    max_targets: Some(4),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(report["progress"]["attempted"], 4, "{report}");
+            let requests: Vec<String> = std::mem::take(&mut *mock.requests.lock().unwrap());
+            let pages: Vec<&String> = requests
+                .iter()
+                .filter(|line| line.contains("/messages"))
+                .collect();
+            assert_eq!(pages.len(), 4, "{requests:?}");
+            assert!(
+                pages
+                    .iter()
+                    .any(|line| line.contains("/channels/700/messages")),
+                "fair leads: {fair_leads}: {requests:?}"
+            );
+        }
+    }
+
     /// [`scheduled_discord`] with a mentions inbox that answers an empty
     /// page after `delay`.
     fn scheduled_discord_with_inbox(delay: std::time::Duration) -> Route {

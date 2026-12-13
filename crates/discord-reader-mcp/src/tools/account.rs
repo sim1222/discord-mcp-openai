@@ -132,8 +132,13 @@ impl DiscordReaderTools {
     }
 
     /// Run one bounded fair account synchronization round with persisted checkpoints.
-    /// Untouched quiet channels precede attempted targets. Repeat until known initial pages are obtained;
-    /// further rounds backfill older pages and poll new messages. Empty pages do not prove history permission.
+    /// Untouched quiet channels precede attempted targets; later rounds backfill older pages and poll
+    /// new messages. Empty pages do not prove history permission. A target with an unread mention
+    /// leads the other unseen activity. Public threads no round has read and the account shows no
+    /// sign of following get no fair turn (a page read on request does not count; progress
+    /// candidate_targets_outside_fair_lane counts them): a round reads them when a mention or other
+    /// activity marks them, when channel_ids names them, or in a priority turn no other target takes,
+    /// so repeated rounds need not give each of them an initial page.
     /// Refresh discovers current guilds, DMs and channels, at most once per inventory refresh interval;
     /// it crawls thread-search pages only when the operator sets DISCORD_THREAD_DISCOVERY=on
     /// (get_capabilities reports traffic_policy). list_threads still reads one channel's threads on demand.

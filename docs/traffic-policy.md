@@ -151,9 +151,14 @@ pauses, and the next round continues from its checkpoint.
   listings that may be days old, and the refresh gate would then skip the
   inventory for a whole interval. The restart keeps retained failures and
   blocks, and costs one inventory cycle.
-- Thread targets already in the ledger stay targets. The message round can
-  still read them.
-- New thread targets still arrive without the crawl:
+- Thread targets already in the ledger stay targets. Most are public
+  threads no round attempted, forum and media posts included (they are
+  type 11 threads), so they are unfollowed threads outside the fair lane:
+  the message round reads one only when a mention or other activity marks
+  it, when `channel_ids` names it, or in a priority turn no other target
+  takes (see "Fair lane, now").
+- New thread targets still arrive without the crawl. Unless READY shows the
+  account following one, a new public thread is unfollowed too:
   - **Gateway READY** (when `DISCORD_GATEWAY_OBSERVATION` is `on_demand` or
     `persistent`) lists the active threads it sees. The persistent session
     also enrolls threads it learns of from `THREAD_CREATE` and
@@ -168,13 +173,18 @@ pauses, and the next round continues from its checkpoint.
 **`on`:** discovery queues a thread-search crawl for every text,
 announcement, forum and media channel it lists, as it did before. One page
 is now one request, because the parent channel metadata comes from the
-cache (next section).
+cache (next section). Most threads the crawl finds, forum and media posts
+above all, stay out of the rounds' fair lane: a thread it finds is
+unfollowed unless READY shows the account following it, so the message
+round reads it only when a mention or other activity marks it, when
+`channel_ids` names it, or in a priority turn no other target takes.
 
 A cycle that has not finished one interval after it started starts over
 (see "Unfinished cycles" below). The default discovery budget allows 33
 requests per round. With a 30-minute schedule that is about 1,600 requests a
-day. A crawl that needs more than that within one interval therefore never
-reaches its last parents: each day it starts over from the guild list. Use
+day, spent mostly on threads the rounds leave out of the fair lane. A crawl
+that needs more than that within one interval therefore never reaches its
+last parents: each day it starts over from the guild list. Use
 `on` only for short crawls, or with a longer interval.
 
 The switch is deliberately not the scope's `include_threads`. That flag is
@@ -256,12 +266,21 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
 
 - New mentions, those above the mark, are saved as messages, channel by
   channel.
-- Each channel's activity is raised to its newest mention. The round's
-  priority lane then reads that channel in the same round, because the poll
-  runs first.
+- Each channel's activity is raised to its newest mention, and that
+  mention is recorded as unread (`mentioned-v1`, see "Mentions first"). The
+  round's priority lane then reads one page of that channel first among the
+  unseen targets, in the same round, because the poll runs first.
 - A channel the cache does not know, typically a thread, is looked up
   through `ChannelDirectory` (`GET /channels/{id}`, background priority).
   The channel is then enrolled as an account target.
+- A channel the cache holds but the ledger lacks (a thread `list_threads` or
+  `get_channel` cached) is enrolled from the cache, without a request. A
+  cached thread without its parent is neither looked up nor enrolled: its
+  activity is only raised. Only a channel the cache lacks is looked up,
+  which is also how its scope becomes known while any exclusion is on
+  record; not one an exclusion, gap or block on it or a known ancestor
+  already withholds, since the save would withhold its mentions whatever
+  the lookup returned.
 - At most 5 channels are looked up per poll. Channels with the newest
   mentions go first. A lookup past the cap, or one the budget refuses, waits
   for the next poll. The mark stays below the waiting mentions, so the next
@@ -271,8 +290,8 @@ GET /api/v9/users/@me/mentions?before={oldest mention read}&limit=25&roles=true&
   are counted in `withheld`.
   - The channel's own guild and parent decide, because a message may omit
     its guild.
-  - A looked-up channel in an excluded guild, or under an excluded parent,
-    is not enrolled.
+  - A looked-up or cached channel in an excluded guild, or under an excluded
+    parent, is not enrolled.
   - While any exclusion is on record, a channel whose scope is unknown is
     withheld. When its lookup failed retryably (a 5xx or a timeout), its
     mentions wait for the next poll instead, and the mark stays below them.
@@ -536,8 +555,13 @@ last. The others fall into three groups:
   - the activity a page that reached the newest message already looked for
     (below).
 
-  Newest known activity first.
-- **Everything else,** newest known activity first.
+  A target with an **unread mention** comes first, then newest known
+  activity first. An unread mention is the newest mention of the account the
+  mentions inbox poll saved in the target, while it is newer than both marks
+  above and no round has read a page of the target since (below). It makes
+  the target unseen even when its known activity does not.
+- **Everything else,** newest known activity first, with **unfollowed
+  threads** (below) after every other target.
 
 The lane alternates the first two groups, starting with a DM: DM, unseen,
 DM, unseen, and so on. DMs therefore hold at most half of the lane's turns,
@@ -546,7 +570,10 @@ first leaves its turns to the other. Everything else follows.
 
 A DM without unseen activity and without a held message from the last 7
 days gets no priority turn; it waits for the fair lane. When the priority
-lane has nothing left to offer, its turns draw from the fair lane.
+lane has nothing left to offer, its turns draw from the fair lane, and the
+other way round. The fair lane leaves unfollowed threads out (below), so it
+can run out first: in a round scoped to a few channels, or to unfollowed
+threads alone, its remaining turns go down the priority lane's order.
 
 - **Why DMs take turns.** With `DISCORD_GATEWAY_OBSERVATION=disabled`,
   nothing but the daily inventory refresh updates a DM's `last_message_id`; a
@@ -573,10 +600,53 @@ lane has nothing left to offer, its turns draw from the fair lane.
   so two DMs can follow each other there. A candidate the round rejects (for
   example a withheld one) is replaced by the next in the lane's order, which
   may also be a DM.
-- **Never-read targets** do not count as unseen. That includes threads found
-  in starter messages, many of them archived. They are left to the fair
-  lane's never-attempted-first order, so they cannot crowd DMs or active
-  channels out of the priority lane.
+- **Mentions first.** Without it, a mentioned target competed by age with
+  every other unseen target: when the same job's inventory refresh showed
+  newer messages in 4 channels already read, they took the 2 unseen turns
+  of a default round and the mention waited rounds.
+  - The record is a per-account JSON map, channel to newest saved mention
+    id, under the key `mentioned-v1` in `account_discovery_checkpoints`; no
+    schema change. The poll writes it when it saves a channel's mentions
+    and raises the channel's activity (`Store::mark_mentioned`), for a
+    ledger target that is not blocked.
+  - **One read, not more.** The owner's rule: a mention must not hold the
+    head of the lane, or cost requests, beyond reading it once. The poll
+    already caches the mention message itself, so "read in the same round"
+    means one page of the channel plus that cached message, not a page that
+    reaches the mention. A round's page of the target ends the lead whether
+    or not it reaches the mention; so does a failed page (a 5xx, a timeout, a
+    403 without a resource code, an invalid page), a skip as withheld, and a
+    live session proving the target gone. The target then ranks as ordinary
+    unseen activity while its known activity is above what is held, and the
+    message stays cached. A poll that reads the same mention again (its mark
+    not moved) does not mark it again: only a mention the cache did not
+    already hold is marked.
+  - The ranking query also compares it with the target's held cursor and
+    checked activity, so a mention read on request ends its lead at once.
+  - Every rewrite of the map drops channels no longer in the ledger or
+    blocked, so it holds only mentions no round has read yet.
+  - The ranking reads `activity-checked-v1` and `mentioned-v1` through one
+    CTE, `marks`, joined by key. With one CTE for each, SQLite scanned the
+    checked activity for every target: 10.5 s instead of 1.5 s at 139,439
+    targets and 2,000 checked entries (release build, in memory). A test
+    pins the keyed search. The plan holds without `sqlite_stat1`; production
+    has not been checked with `EXPLAIN QUERY PLAN`.
+  - `gateway_channel_activity` could not serve: the Gateway writes it for any
+    message, so it cannot tell a mention from other activity.
+  - An unreadable map is treated as empty and rebuilt by the next mention;
+    its mentions then rank as other unseen activity.
+  - The mention still takes turns with DMs: it is the first or second
+    priority turn of the round, so a round with at least 2 priority turns
+    (`max_targets` 3 or more when the priority lane leads, 4 or more when
+    the fair lane leads) reads it. With DMs due, a default round's 5 priority
+    turns give unseen activity 2; more mentioned targets than that wait a
+    round each. A target attempted in the last 15 minutes still comes last.
+- **Never-read targets** do not count as unseen, unless a Gateway event or
+  the mentions inbox poll raised their activity, or it saved a mention
+  there. They fall into "everything else", so they cannot crowd DMs or
+  active channels out of the priority lane. Never-read channels are left to the fair lane's never-attempted-first
+  order; unfollowed threads, including threads found in starter messages, are
+  not in the fair lane at all (below).
 - **Phantom activity.** Discord's `last_message_id` may name a deleted
   message, which no page will ever return.
   - A page that reached the newest message records the target's known
@@ -598,8 +668,87 @@ lane has nothing left to offer, its turns draw from the fair lane.
     record, such a target led the lane every round with the same empty
     `after=` request.
 
-**Fair lane:** unchanged. Never-attempted targets come first, then the
-oldest attempt, so quiet targets are not starved.
+**Fair lane, before:** every due target. Never-attempted targets come
+first, then the oldest attempt, so quiet targets are not starved.
+
+**Fair lane, now:** the same order, without **unfollowed threads**
+(proposal 2 of [mcp-to-discord-traffic.md](mcp-to-discord-traffic.md) §5,
+approved by the owner on 2026-12-13). An unfollowed thread is a public (type
+11) or announcement (type 10) thread with all of these. Forum and media posts
+are type 11 threads, so the rule covers them too:
+
+- no round ever attempted it (`account_targets.last_attempt_at` is null);
+- no sign in the account's Gateway observations that it follows the thread:
+  - no read state with an ack position for it, neither in the saved READY
+    observation (`account_observations.observation_json`, `$.read_states`)
+    nor in the rows a persistent session saved since (`gateway_read_states`).
+    Such a read state means the account acknowledged a message there. A read
+    state without one, as a mention alone may leave, does not count;
+  - READY did not list it with the account's own thread `member`
+    (`$.channels[].member`).
+
+Everything else keeps its place: text, voice, announcement and stage
+channels, DMs, group DMs, private threads (type 12, where membership is
+implied), and every thread a round attempted, forum and media posts
+included.
+
+A page saved by another reader (`read_thread`, `start_sync`, the live
+message tools, a bulk crawl) does not count by itself. On 2026-12-13
+production held such a page for 29,503 public and 21 announcement threads
+no round had attempted, almost all from the bulk thread crawl of
+2026-11-26/27, not from the owner following them. Keeping them would have
+tripled the fair lane.
+
+- **Why.** On 2026-12-12 production held 139,439 targets. 125,667 of them
+  were public or announcement threads never attempted, so the fair lane's
+  cycle, about 5 targets a round, was over a year. The owner reads mentions
+  and channels that turn unread; threads they never joined and never opened
+  are not worth a request. Without them the fair lane holds about 13,800
+  targets: 12,291 channels, DMs and private threads, 1,481 threads a round
+  attempted, and the 16–30 public threads the saved READY shows followed
+  (production, 2026-12-13; mcp-to-discord-traffic.md §7.6 has the query).
+  The delays before and after are in the same section.
+- **Nothing is deleted.** The ranking query decides each round. A later
+  READY that carries the thread's read state or membership, or a round's
+  attempt, puts the thread back in the fair lane without a write.
+- **What still reads an unfollowed thread:**
+  - The priority lane, when the thread shows unseen activity. The mentions
+    inbox poll raises a mentioned thread's activity and records the mention,
+    so it leads the unseen targets and the same round reads one page of it.
+    It enrolls a thread the ledger lacks: one it looks up because the cache
+    lacks it, or one the cache already holds with its parent (from
+    `list_threads` or `get_channel`), without a request. After that the thread has been attempted and is in the fair
+    lane.
+  - The priority lane's "everything else" group, where unfollowed threads
+    come after every other target. A priority turn reaches one only when
+    DMs, unseen activity and every other due target are taken, which in a
+    full round of about 13,800 other targets does not happen. Ranked by
+    known activity among the channels, as first built, a free turn could
+    draw a thread there, and its attempt would put it in the fair lane for
+    good: the exclusion would have worn away.
+  - A round whose fair lane runs out, typically one scoped by `channel_ids`:
+    the fair lane lends its turns, so a named thread is read whichever lane
+    leads. A round scoped to a small guild can spend its spare turns on the
+    guild's unfollowed threads the same way.
+  - The explicit tools: `read_thread`, `list_threads`, `start_sync` with
+    `channel_ids`, and the live message tools. A page they save does not
+    put the thread in the fair lane; a later mention brings it back through
+    the priority lane.
+- **No membership request.** Nothing asks Discord whether the account joined
+  a thread: no `GET /channels/{id}/thread-members/@me`, no per-thread
+  `GET /channels/{id}`. With the Gateway disabled, the only evidence is the
+  last READY observation saved, which does not change until the next READY.
+- **Report.** The round's progress carries `candidate_targets_outside_fair_lane`,
+  how many of `candidate_targets` the fair lane left out, while the round
+  runs and in its final report. The `start_account_sync` description no
+  longer asks for rounds until every target has an initial page, since
+  these never get one by design. The log line
+  `account sync round finished` carries it as `outside_fair_lane`.
+- **Cost.** No request. The ranking query builds the followed set once per
+  round: about 0.1 s of 1.5 s at 139,439 targets and 12,000 read states
+  (release build, in memory, re-measured on 2026-12-13 with the `marks`
+  CTE: 1.48–1.50 s with 0, 2,000 or 10,000 checked-activity entries and 100
+  mentions; 1.39 s without the followed set).
 
 **Default budgets:**
 
