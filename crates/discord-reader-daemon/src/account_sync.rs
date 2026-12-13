@@ -3084,6 +3084,77 @@ pub(crate) mod tests {
         assert_eq!(unread_mentions(&store), json!({}));
     }
 
+    #[tokio::test]
+    async fn a_round_reads_every_mention_before_any_dm_and_keeps_the_fair_lanes_share() {
+        for fair_leads in [false, true] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            store
+                .begin_account_inventory("9", "g", "2026-01-01")
+                .unwrap();
+            let active = crate::scoped_sync::snowflake_at(Utc::now() - Duration::hours(1));
+            let channel = |id: &str, guild: Option<&str>, last: Option<&str>| Channel {
+                id: id.into(),
+                guild_id: guild.map(Into::into),
+                kind: if guild.is_none() { 1 } else { 0 },
+                last_message_id: last.map(Into::into),
+                ..Default::default()
+            };
+            // Quiet channels lead the fair lane; two DMs active within the
+            // hour; three mentioned channels; one with unseen activity.
+            let mut channels: Vec<Channel> = (1001..1006)
+                .map(|id| channel(&id.to_string(), Some("40"), None))
+                .collect();
+            for id in ["2001", "2002"] {
+                channels.push(channel(id, None, Some(&active.to_string())));
+            }
+            for id in ["3001", "3002", "3003", "4001", "9001"] {
+                channels.push(channel(id, Some("40"), Some("500")));
+            }
+            for channel in &channels {
+                store.upsert_channel(channel).unwrap();
+            }
+            store
+                .observe_account_targets("9", "g", &channels, "2026-01-01")
+                .unwrap();
+            let at = "2026-01-01T00:00:00Z";
+            for id in ["3001", "3002", "3003"] {
+                store.mark_mentioned("9", id, "700", at).unwrap();
+            }
+            store
+                .raise_channel_activity("9", &[("4001".into(), "990".into())], at)
+                .unwrap();
+            if fair_leads {
+                store.record_account_attempt("9", "9001", at).unwrap();
+            }
+            let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+            let source = RecordingSource(Mutex::new(vec![]));
+            let mut job = job();
+            job.account_user_id = "9".into();
+            let options = AccountSyncOptions {
+                max_targets: 10,
+                ..pages_of(1)
+            };
+            run_round(&state, &source, job, &options).await.unwrap();
+            // The fair lane takes the turns the mentions used, then the lanes
+            // alternate from the round's leader.
+            let expected = if fair_leads {
+                [
+                    "3001", "3002", "3003", "1001", "1002", "1003", "1004", "2001", "1005", "4001",
+                ]
+            } else {
+                [
+                    "3001", "3002", "3003", "1001", "1002", "1003", "2001", "1004", "4001", "1005",
+                ]
+            };
+            assert_eq!(
+                *source.0.lock().unwrap(),
+                expected,
+                "fair leads: {fair_leads}"
+            );
+            assert_eq!(unread_mentions(&store), json!({}));
+        }
+    }
+
     /// Reads the job's saved progress before each page.
     struct ProgressReadingSource {
         store: Arc<Store>,
