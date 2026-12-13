@@ -1207,7 +1207,7 @@ async fn run_round(
             }
         }
         job.updated_at = now_iso();
-        job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
+        job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":"running","selected_targets":selected,"candidate_targets":candidates,"candidate_targets_outside_fair_lane":outside_fair_lane,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"complete":false});
         state.progress(&job).await?;
         if attempted % PROGRESS_LOG_TARGETS == 0 {
             tracing::info!(
@@ -1239,8 +1239,7 @@ async fn run_round(
         .into();
     }
     job.updated_at = now_iso();
-    job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":candidates,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
-    job.progress["candidate_targets_outside_fair_lane"] = json!(outside_fair_lane);
+    job.progress = json!({"job_id":job.job_id,"scope":"account","account_user_id":job.account_user_id,"generation":job.generation,"as_of":job.updated_at,"status":job.status,"selected_targets":selected,"candidate_targets":candidates,"candidate_targets_outside_fair_lane":outside_fair_lane,"attempted":attempted,"synced":saved,"messages_saved":messages_saved,"failures":failures.iter().take(20).map(failure_summary).collect::<Vec<_>>(),"failures_total":failures.len(),"failures_omitted":failures.len().saturating_sub(20),"cancel_reason":if job.status=="cancelled"{Some("cancellation_requested")}else{None},"resume_cursor":{"account_user_id":job.account_user_id,"generation":job.generation,"source":"persisted_target_checkpoints"},"complete":false});
     job.progress["withheld_count"] = json!(withheld_targets.len());
     job.progress["withheld_targets"] = json!(withheld_targets.iter().take(20).collect::<Vec<_>>());
     job.progress["withheld_omitted"] = json!(withheld_targets.len().saturating_sub(20));
@@ -2967,6 +2966,50 @@ pub(crate) mod tests {
         let report = run_round(&state, &source, job, &pages_of(1)).await.unwrap();
         assert_eq!(report.progress["candidate_targets"], 2);
         assert_eq!(report.progress["candidate_targets_outside_fair_lane"], 1);
+    }
+
+    /// Reads the job's saved progress before each page.
+    struct ProgressReadingSource {
+        store: Arc<Store>,
+        seen: Mutex<Vec<Value>>,
+    }
+    #[async_trait::async_trait]
+    impl AccountSource for ProgressReadingSource {
+        async fn page(&self, _: &AccountTarget, _: u8) -> Result<Vec<Message>, PageError> {
+            let job = self.store.account_job("j").unwrap();
+            self.seen
+                .lock()
+                .unwrap()
+                .push(job.map_or(Value::Null, |job| job.progress));
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn the_progress_during_a_round_reports_the_candidates_the_fair_lane_leaves_out() {
+        let store = text_channel_and_unfollowed_thread();
+        let state = SqliteAccountState::new(JobCache::new(Arc::clone(&store)));
+        let source = ProgressReadingSource {
+            store: Arc::clone(&store),
+            seen: Mutex::new(vec![]),
+        };
+        let mut job = job();
+        job.account_user_id = "9".into();
+        let options = AccountSyncOptions {
+            max_targets: 2,
+            ..pages_of(1)
+        };
+        run_round(&state, &source, job, &options).await.unwrap();
+        let seen = source.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let running = &seen[1];
+        assert_eq!(running["status"], "running", "{running}");
+        assert_eq!(running["attempted"], 1, "{running}");
+        assert_eq!(running["candidate_targets"], 2, "{running}");
+        assert_eq!(
+            running["candidate_targets_outside_fair_lane"], 1,
+            "{running}"
+        );
     }
 
     #[tokio::test]
