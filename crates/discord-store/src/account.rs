@@ -3850,40 +3850,47 @@ mod tests {
 
     #[test]
     fn mentions_beyond_the_priority_lanes_share_take_the_fair_lanes_turns() {
-        for fair_leads in [false, true] {
+        for priority_leads in [false, true] {
             let store = Store::open_in_memory().unwrap();
             let at = "2026-03-01T00:00:00Z";
-            // Quiet channels lead the fair lane; seven channels read through
-            // 500 are mentioned.
+            // Quiet channels lead the fair lane. Channel 20, attempted long ago
+            // and holding unseen activity, leads the priority lane after the
+            // mentions and comes last in the fair lane. Seven channels read
+            // through 500 are mentioned.
             let mut targets: Vec<Channel> = (10..15)
                 .map(|id| listed(&id.to_string(), Some("42"), 0, None))
                 .collect();
+            targets.push(listed("20", Some("42"), 0, Some("990")));
             targets.extend((31..38).map(|id| listed(&id.to_string(), Some("42"), 0, Some("500"))));
             targets.push(listed("90", Some("42"), 0, None));
             enroll(&store, at, &targets);
+            hold_through(&store, "20", "500");
             for id in 31..38 {
                 let id = id.to_string();
                 hold_through(&store, &id, "500");
                 store.mark_mentioned("me", &id, "700", at).unwrap();
             }
-            if fair_leads {
-                store
-                    .record_account_attempt("me", "90", "2026-02-01T00:00:00Z")
-                    .unwrap();
+            let long_ago = "2026-02-01T00:00:00Z";
+            store.record_account_attempt("me", "20", long_ago).unwrap();
+            if priority_leads {
+                store.record_account_attempt("me", "90", long_ago).unwrap();
             }
             let schedule = || {
                 store
                     .due_account_schedule("me", at, DM_ACTIVE_WINDOW, |_| true)
                     .unwrap()
             };
-            let drawn: Vec<_> = schedule()
-                .take(10)
-                .map(|target| target.channel_id)
-                .collect();
+            let ids = |schedule: AccountSchedule, count: usize| -> Vec<String> {
+                schedule
+                    .take(count)
+                    .map(|target| target.channel_id)
+                    .collect()
+            };
+            // The turns past the priority lane's share go to the fair lane.
             assert_eq!(
-                drawn,
+                ids(schedule(), 10),
                 ["31", "32", "33", "34", "35", "36", "37", "10", "11", "12"],
-                "fair leads: {fair_leads}"
+                "priority leads: {priority_leads}"
             );
             let mut rejecting = schedule();
             assert_eq!(rejecting.next_in_turn().unwrap().channel_id, "31");
@@ -3891,6 +3898,42 @@ mod tests {
                 rejecting.next_in_turn().unwrap().channel_id,
                 "32",
                 "a rejected mention is replaced by the next mention"
+            );
+
+            // A round of 5 reads one page of 31..35; 36 and 37 keep their
+            // lead, then the fair lane takes back the 2 turns they use and
+            // the lanes alternate from the next round's leader.
+            for id in 31..36 {
+                let id = id.to_string();
+                store.record_account_attempt("me", &id, at).unwrap();
+                store
+                    .save_account_page(
+                        "me",
+                        &id,
+                        &[],
+                        &TargetCheckpoint {
+                            backfill_before: None,
+                            increment_after: Some("500".into()),
+                            checked_at: at.into(),
+                            next_check_at: None,
+                            history_status: "partial".into(),
+                            next_direction: "incremental".into(),
+                            page_interval: None,
+                            activity_checked_through: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            let next_leader_is_priority = !priority_leads;
+            let expected = if next_leader_is_priority {
+                ["36", "37", "10", "11", "20", "12"]
+            } else {
+                ["36", "37", "10", "11", "12", "20"]
+            };
+            assert_eq!(
+                ids(schedule(), 6),
+                expected,
+                "priority leads: {priority_leads}"
             );
         }
     }

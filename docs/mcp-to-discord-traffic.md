@@ -694,7 +694,9 @@ and more mentioned targets waited a round each.
   reads the 3 mentions as its first 3 targets and still gives the fair lane
   5 turns, at either parity.
 - **When mentions alone fill the priority lane.** More mentions than the
-  priority lane's share of the round (5 of a default round) take fair turns
+  priority lane's share of the round (ceil(`max_targets`/2) when the
+  priority lane leads, floor(`max_targets`/2) when the fair lane leads; 5
+  of a default round) take fair turns
   too, up to `max_targets`: the fair lane gets what they leave, 3 with 7
   mentions and none with 10 or more. Chosen as the least surprising rule:
   - it is "mentions first, up to `max_targets`" with nothing added;
@@ -819,11 +821,18 @@ and more mentioned targets waited a round each.
     `a_round_reads_every_mention_before_any_dm_and_keeps_the_fair_lanes_share`
     (2 active DMs, 3 mentioned channels, one with unseen activity, a
     10-target round; the mentions are its first 3 reads and the fair lane
-    gets 5, at either parity);
+    gets 5, at either parity),
+    `mentions_beyond_max_targets_fill_the_round_and_lead_the_next` (12
+    mentions, two 10-target rounds: the first reads 10 mentions, the 2 it
+    did not reach keep their lead and open the second, then the fair lane
+    takes back their 2 turns, at either parity);
   - `discord-store`:
     `mentions_beyond_the_priority_lanes_share_take_the_fair_lanes_turns`
-    (7 mentions in a round of 10 leave the fair lane 3, at either parity; a
-    rejected mention is replaced by the next one),
+    (7 mentions in a round of 10 leave the fair lane 3, at either parity,
+    with an unseen target that heads the priority lane and trails the fair
+    lane, so the turns past the share are seen to go to the fair lane; a
+    rejected mention is replaced by the next one; after a round of 5, the 2
+    mentions it did not reach lead the next one),
     `a_mentioned_dm_ranks_with_the_mentions_and_a_recent_attempt_still_yields`.
 
 ## 8. Gaps left, and why

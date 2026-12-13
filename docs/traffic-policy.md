@@ -553,10 +553,12 @@ its known activity does not.
   A default round (`max_targets=10`) with 3 mentions and 2 active DMs due
   reads the 3 mentions as its first 3 targets, then 3 fair targets, then
   the lanes alternate: the fair lane still gets 5 turns, at either parity.
-- **When the mentions outnumber the priority lane's share** (5 of a default
-  round; 4 or 5 of an odd `max_targets` by parity), they take fair turns
-  too, up to `max_targets`, and the fair lane gets the turns they leave: 3
-  with 7 mentions, none with 10 or more. This holds for that round only:
+- **When the mentions outnumber the priority lane's share** of a round of
+  `n = max_targets` targets (ceil(n/2) when the priority lane leads,
+  floor(n/2) when the fair lane leads: 5 of a default round, 13 or 12 at
+  the ceiling of 25), they take fair turns too, up to `max_targets`, and
+  the fair lane gets the turns they leave: 3 with 7 mentions, none with 10
+  or more. This holds for that round only:
   each mention leads until one page of it, so the next round's fair lane
   has its share back unless new mentions arrive. The rule follows from
   "mentions first, up to the round's `max_targets`" and needs no other one:
@@ -746,13 +748,14 @@ tripled the fair lane.
   READY that carries the thread's read state or membership, or a round's
   attempt, puts the thread back in the fair lane without a write.
 - **What still reads an unfollowed thread:**
-  - The priority lane, when the thread shows unseen activity. The mentions
-    inbox poll raises a mentioned thread's activity and records the mention,
-    so it leads the unseen targets and the same round reads one page of it.
+  - A mention. The mentions inbox poll raises a mentioned thread's activity
+    and records the mention, so the same round reads one page of it before
+    every other target, DMs included ("Mentions, before both lanes").
     It enrolls a thread the ledger lacks: one it looks up because the cache
     lacks it, or one the cache already holds with its parent (from
-    `list_threads` or `get_channel`), without a request. After that the thread has been attempted and is in the fair
-    lane.
+    `list_threads` or `get_channel`), without a request. After that the
+    thread has been attempted and is in the fair lane.
+  - The priority lane, when the thread shows other unseen activity.
   - The priority lane's "everything else" group, where unfollowed threads
     come after every other target. A priority turn reaches one only when
     DMs, unseen activity and every other due target are taken, which in a
