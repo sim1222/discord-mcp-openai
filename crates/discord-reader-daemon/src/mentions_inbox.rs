@@ -92,16 +92,6 @@ impl InboxPage {
     }
 }
 
-/// Messages that each carry a `mentions` field.
-impl From<Vec<Message>> for InboxPage {
-    fn from(messages: Vec<Message>) -> Self {
-        Self {
-            messages,
-            without_mentions_field: 0,
-        }
-    }
-}
-
 /// Where mentions and unknown channels' metadata come from.
 #[async_trait::async_trait]
 pub(crate) trait MentionsSource: Send + Sync {

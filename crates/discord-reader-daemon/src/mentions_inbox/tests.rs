@@ -21,6 +21,16 @@ fn page(newest: u64, count: u64, channel: &str) -> Vec<Message> {
         .collect()
 }
 
+/// Messages that each carry a `mentions` field.
+impl From<Vec<Message>> for InboxPage {
+    fn from(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            without_mentions_field: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FakeInbox {
     pages: Mutex<VecDeque<Result<InboxPage, MentionsPageError>>>,
@@ -769,7 +779,12 @@ fn raw_page(newest: u64, count: u64, with_mentions_field: bool) -> Value {
 fn a_page_counts_its_messages_without_a_mentions_field() {
     let page = |raw: Value| InboxPage::parse(raw).unwrap().without_mentions_field;
     assert_eq!(page(raw_page(500, 3, false)), 3);
-    assert_eq!(page(raw_page(500, 3, true)), 0, "an empty array is a field");
+    assert_eq!(page(raw_page(500, 3, true)), 0);
+    let mut empty = raw_page(500, 3, true);
+    for message in empty.as_array_mut().unwrap() {
+        message["mentions"] = json!([]);
+    }
+    assert_eq!(page(empty), 0, "an empty array is a field");
     let mut mixed = raw_page(500, 2, true);
     mixed
         .as_array_mut()
