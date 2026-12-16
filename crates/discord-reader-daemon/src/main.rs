@@ -15,9 +15,12 @@ use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Dur
 
 use anyhow::Context;
 use discord_api::gateway_session::SessionConfig;
+#[cfg(feature = "chromium-transport")]
+use discord_api::{AcceptLanguage, ChromiumTransportConfig, CookieSeed};
 use discord_api::{
-    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, LaunchIds, RequestBudget,
-    RequestBudgetConfig, Token, TokenKind,
+    BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, DiscordClientConfig,
+    HttpTransportConfig, HttpTransportKind, LaunchIds, RequestBudget, RequestBudgetConfig, Token,
+    TokenKind, HTTP_TRANSPORT_ENV,
 };
 use discord_reader_daemon::gateway_holds::{run_holds_command, HoldsCommand, OperatorHold};
 use discord_reader_daemon::{
@@ -42,6 +45,8 @@ const CLIENT_BUILD_NUMBER_ENV: &str = "DISCORD_CLIENT_BUILD_NUMBER";
 const BROWSER_USER_AGENT_ENV: &str = "DISCORD_BROWSER_USER_AGENT";
 const CLIENT_LOCALE_ENV: &str = "DISCORD_CLIENT_LOCALE";
 const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
+const ACCEPT_LANGUAGE_ENV: &str = "DISCORD_ACCEPT_LANGUAGE";
+const COOKIES_FILE_ENV: &str = "DISCORD_COOKIES_FILE";
 const GATEWAY_OBSERVATION_ENV: &str = "DISCORD_GATEWAY_OBSERVATION";
 const THREAD_DISCOVERY_ENV: &str = "DISCORD_THREAD_DISCOVERY";
 const INVENTORY_REFRESH_INTERVAL_ENV: &str = "DISCORD_INVENTORY_REFRESH_INTERVAL";
@@ -114,6 +119,12 @@ fn usage() -> String {
            {BROWSER_USER_AGENT_ENV}    browser: Edge or Chrome on Linux User-Agent (default: Edge 159)\n\
            {CLIENT_LOCALE_ENV}         browser: locale (default: {DEFAULT_CLIENT_LOCALE})\n\
            {CLIENT_TIMEZONE_ENV}       browser: IANA time zone (default: {DEFAULT_CLIENT_TIMEZONE})\n\
+         \n\
+         HTTP transport:\n\
+           {HTTP_TRANSPORT_ENV}       rustls (default) or chromium (requires browser profile,\n\
+                                       gateway disabled, and chromium-transport build feature)\n\
+           {ACCEPT_LANGUAGE_ENV}      chromium: explicit Accept-Language header override\n\
+           {COOKIES_FILE_ENV}         chromium: optional secret file seeding discord.com cookies\n\
          \n\
          Gateway:\n\
            {GATEWAY_OBSERVATION_ENV}   on_demand (default; also `enabled`): get_read_state(refresh=true)\n\
@@ -236,13 +247,16 @@ fn load_credential() -> anyhow::Result<(String, &'static str)> {
 
 /// Transport crates whose debug/trace output can carry Gateway frames (the
 /// Identify payload holds the token), request headers or response bodies.
-const TRANSPORT_LOG_CAPS: [(&str, Level); 6] = [
+const TRANSPORT_LOG_CAPS: [(&str, Level); 9] = [
     ("tungstenite", Level::WARN),
     ("tokio_tungstenite", Level::WARN),
     ("hyper", Level::WARN),
     ("hyper_util", Level::WARN),
     ("h2", Level::WARN),
     ("reqwest", Level::WARN),
+    ("wreq", Level::WARN),
+    ("wreq_proto", Level::WARN),
+    ("http2", Level::WARN),
 ];
 
 /// `RUST_LOG` filter (default `info`), capped by [`TRANSPORT_LOG_CAPS`].
@@ -447,10 +461,83 @@ fn refresh_interval(value: &str) -> Option<Duration> {
         .then(|| Duration::from_secs(seconds))
 }
 
+/// The HTTP transport stack the environment selects, validated against the
+/// active client profile, Gateway mode, and compiled feature set.
+fn http_transport(
+    env: impl Fn(&str) -> Option<String>,
+    profile: &ClientProfile,
+    gateway: GatewayMode,
+) -> anyhow::Result<HttpTransportConfig> {
+    let setting = |name: &str| {
+        env(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let kind = HttpTransportKind::from_env_value(setting(HTTP_TRANSPORT_ENV).as_deref())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    match kind {
+        HttpTransportKind::Rustls => {
+            if setting(COOKIES_FILE_ENV).is_some() {
+                anyhow::bail!("{COOKIES_FILE_ENV} requires {HTTP_TRANSPORT_ENV}=chromium");
+            }
+            if setting(ACCEPT_LANGUAGE_ENV).is_some() {
+                anyhow::bail!(
+                    "{ACCEPT_LANGUAGE_ENV} requires {HTTP_TRANSPORT_ENV}=chromium and {CLIENT_PROFILE_ENV}=browser"
+                );
+            }
+            Ok(HttpTransportConfig::Rustls)
+        }
+        HttpTransportKind::Chromium => {
+            anyhow::ensure!(
+                matches!(profile, ClientProfile::Browser(_)),
+                "{HTTP_TRANSPORT_ENV}=chromium requires {CLIENT_PROFILE_ENV}=browser"
+            );
+            anyhow::ensure!(
+                gateway == GatewayMode::Disabled,
+                "{HTTP_TRANSPORT_ENV}=chromium requires {GATEWAY_OBSERVATION_ENV}=disabled"
+            );
+            #[cfg(not(feature = "chromium-transport"))]
+            {
+                anyhow::bail!(
+                    "{HTTP_TRANSPORT_ENV}=chromium requires building with the `chromium-transport` feature"
+                );
+            }
+            #[cfg(feature = "chromium-transport")]
+            {
+                let accept_language = match env(ACCEPT_LANGUAGE_ENV).filter(|v| !v.is_empty()) {
+                    None => None,
+                    Some(raw) => Some(AcceptLanguage::parse(&raw).map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid {ACCEPT_LANGUAGE_ENV}: must be non-empty ASCII without control characters"
+                        )
+                    })?),
+                };
+                let cookie_seed = match setting(COOKIES_FILE_ENV) {
+                    None => None,
+                    Some(path) => {
+                        let raw = std::fs::read_to_string(&path)
+                            .map_err(|_| anyhow::anyhow!("failed to read {COOKIES_FILE_ENV}"))?;
+                        let seed = CookieSeed::parse(&raw).map_err(|_| {
+                            anyhow::anyhow!("invalid {COOKIES_FILE_ENV}: malformed cookie seed")
+                        })?;
+                        Some(seed)
+                    }
+                };
+                Ok(HttpTransportConfig::Chromium(ChromiumTransportConfig {
+                    accept_language,
+                    cookie_seed,
+                }))
+            }
+        }
+    }
+}
+
 /// Everything the daemon runs with, except the credential itself.
 struct RuntimeConfig {
     token_kind: TokenKind,
     client_profile: ClientProfile,
+    http_transport: HttpTransportConfig,
     credential_source: &'static str,
     max_concurrent_requests: usize,
     gateway_observation: GatewayMode,
@@ -459,10 +546,16 @@ struct RuntimeConfig {
 }
 
 fn log_startup(options: &Options, config: &RuntimeConfig) {
+    let cookies_seeded = matches!(
+        &config.http_transport,
+        HttpTransportConfig::Chromium(c) if c.cookie_seed.is_some()
+    );
     info!(
         version = env!("CARGO_PKG_VERSION"),
         token_kind = ?config.token_kind,
         client_profile = config.client_profile.name(),
+        http_transport = config.http_transport.kind().name(),
+        cookies_seeded,
         credential_source = config.credential_source,
         max_concurrent_requests = config.max_concurrent_requests,
         gateway_observation = config.gateway_observation.name(),
@@ -573,16 +666,17 @@ fn discord_client(
     config: &RuntimeConfig,
     ledger: Arc<StoreSessionLedger>,
 ) -> anyhow::Result<DiscordClient> {
-    Ok(DiscordClient::with_options(
-        token,
+    let client_config = DiscordClientConfig::new(
         config.token_kind,
         discord_api::endpoints::API_BASE.to_string(),
         config.max_concurrent_requests,
     )
-    .and_then(|client| client.with_client_profile(config.client_profile.clone()))
-    .map_err(|e| anyhow::anyhow!(e.to_string()))?
-    .with_hold_ledger(ledger as _)
-    .with_request_budget(RequestBudget::new(REQUEST_BUDGET)))
+    .with_profile(config.client_profile.clone())
+    .with_transport(config.http_transport.clone());
+    Ok(DiscordClient::from_config(token, client_config)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .with_hold_ledger(ledger as _)
+        .with_request_budget(RequestBudget::new(REQUEST_BUDGET)))
 }
 
 async fn run(options: Options) -> anyhow::Result<()> {
@@ -598,9 +692,17 @@ async fn run(options: Options) -> anyhow::Result<()> {
         "bot" => TokenKind::Bot,
         _ => TokenKind::User,
     };
+    let client_profile = client_profile(|name| std::env::var(name).ok(), token_kind)?;
+    let gateway_observation = gateway_observation(|name| std::env::var(name).ok(), token_kind)?;
+    let http_transport = http_transport(
+        |name| std::env::var(name).ok(),
+        &client_profile,
+        gateway_observation,
+    )?;
     let config = RuntimeConfig {
         token_kind,
-        client_profile: client_profile(|name| std::env::var(name).ok(), token_kind)?,
+        client_profile,
+        http_transport,
         credential_source,
         // The rate limiter admits at least one request at a time.
         max_concurrent_requests: std::env::var("DISCORD_MAX_CONCURRENT_REQUESTS")
@@ -608,7 +710,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(4usize)
             .max(1),
-        gateway_observation: gateway_observation(|name| std::env::var(name).ok(), token_kind)?,
+        gateway_observation,
         traffic: traffic_policy(|name| std::env::var(name).ok())?,
         server: rpc::ServerConfig {
             rpc_deadline: rpc_deadline(std::env::var(RPC_DEADLINE_ENV).ok().as_deref()),
@@ -754,6 +856,7 @@ mod tests {
             "tungstenite=trace,tokio_tungstenite=trace",
             "tungstenite::protocol=trace,tungstenite::protocol::frame=trace,trace",
             "hyper=trace,h2=trace,reqwest=trace,hyper_util=trace",
+            "wreq=trace,wreq::client=trace,wreq_proto=trace,wreq_proto::h2=trace,http2=trace,http2::frame=trace",
         ];
         let capped: Vec<Logs> = variants.iter().map(|_| Logs::default()).collect();
         let control = Logs::default();
@@ -790,6 +893,9 @@ mod tests {
         tracing::trace!(target: "hyper_util::client::legacy", "authorization: {FAKE_HEADER}");
         tracing::trace!(target: "h2::frame", "authorization: {FAKE_HEADER}");
         tracing::trace!(target: "reqwest::connect", "authorization: {FAKE_HEADER}");
+        tracing::trace!(target: "wreq::client", "authorization: {FAKE_HEADER}");
+        tracing::trace!(target: "wreq_proto::h2", "cookie: {FAKE_HEADER}");
+        tracing::trace!(target: "http2::frame", "authorization: {FAKE_HEADER}");
 
         let control = control.text();
         assert!(
@@ -939,6 +1045,7 @@ mod tests {
                 &RuntimeConfig {
                     token_kind: TokenKind::User,
                     client_profile: ClientProfile::Reader,
+                    http_transport: HttpTransportConfig::Rustls,
                     credential_source,
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayMode::OnDemand,
@@ -1129,6 +1236,7 @@ mod tests {
                 &RuntimeConfig {
                     token_kind: TokenKind::User,
                     client_profile: profile,
+                    http_transport: HttpTransportConfig::Rustls,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayMode::OnDemand,
@@ -1236,6 +1344,7 @@ mod tests {
                     &RuntimeConfig {
                         token_kind: TokenKind::User,
                         client_profile: ClientProfile::Reader,
+                        http_transport: HttpTransportConfig::Rustls,
                         credential_source: "token-file",
                         max_concurrent_requests: 4,
                         gateway_observation: setting,
@@ -1278,6 +1387,7 @@ mod tests {
         let config = RuntimeConfig {
             token_kind: TokenKind::User,
             client_profile: ClientProfile::Reader,
+            http_transport: HttpTransportConfig::Rustls,
             credential_source: "env",
             max_concurrent_requests: 4,
             gateway_observation: GatewayMode::Disabled,
@@ -1380,6 +1490,7 @@ mod tests {
                 &RuntimeConfig {
                     token_kind: TokenKind::User,
                     client_profile: ClientProfile::Reader,
+                    http_transport: HttpTransportConfig::Rustls,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayMode::OnDemand,
@@ -1398,5 +1509,178 @@ mod tests {
             logs.contains("inventory_refresh_interval_secs=3600"),
             "{logs}"
         );
+    }
+
+    #[test]
+    fn http_transport_defaults_to_rustls_and_rejects_misconfiguration() {
+        let browser = ClientProfile::Browser(browser_fingerprint(&[]));
+        assert_eq!(
+            http_transport(env(&[]), &ClientProfile::Reader, GatewayMode::OnDemand).unwrap(),
+            HttpTransportConfig::Rustls
+        );
+        assert_eq!(
+            http_transport(
+                env(&[("DISCORD_HTTP_TRANSPORT", " RUSTLS ")]),
+                &browser,
+                GatewayMode::Disabled
+            )
+            .unwrap(),
+            HttpTransportConfig::Rustls
+        );
+
+        // Invalid transport fails naming variable without echoing raw input.
+        let err = http_transport(
+            env(&[("DISCORD_HTTP_TRANSPORT", "SENTINEL_TRANSPORT")]),
+            &browser,
+            GatewayMode::Disabled,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("DISCORD_HTTP_TRANSPORT"), "{err}");
+        assert!(!err.contains("SENTINEL"), "{err}");
+
+        // DISCORD_COOKIES_FILE and DISCORD_ACCEPT_LANGUAGE are rejected on rustls.
+        let err = http_transport(
+            env(&[("DISCORD_COOKIES_FILE", "/tmp/cookies")]),
+            &browser,
+            GatewayMode::Disabled,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("DISCORD_COOKIES_FILE"), "{err}");
+        let err = http_transport(
+            env(&[("DISCORD_ACCEPT_LANGUAGE", "ja,en-US;q=0.9")]),
+            &browser,
+            GatewayMode::Disabled,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("DISCORD_ACCEPT_LANGUAGE"), "{err}");
+
+        // Chromium requires browser profile and gateway disabled.
+        let err = http_transport(
+            env(&[("DISCORD_HTTP_TRANSPORT", "chromium")]),
+            &ClientProfile::Reader,
+            GatewayMode::Disabled,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("DISCORD_CLIENT_PROFILE"), "{err}");
+
+        for mode in [GatewayMode::OnDemand, GatewayMode::Persistent] {
+            let err = http_transport(
+                env(&[("DISCORD_HTTP_TRANSPORT", "chromium")]),
+                &browser,
+                mode,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("DISCORD_GATEWAY_OBSERVATION"), "{err}");
+        }
+
+        #[cfg(not(feature = "chromium-transport"))]
+        {
+            let err = http_transport(
+                env(&[("DISCORD_HTTP_TRANSPORT", "chromium")]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("chromium-transport"), "{err}");
+        }
+
+        #[cfg(feature = "chromium-transport")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let good_path = dir.path().join("cookies");
+            const COOKIE_SECRET: &str = "COOKIE_SECRET_SENTINEL_12345";
+            std::fs::write(&good_path, format!("__dcfduid={COOKIE_SECRET}\n")).unwrap();
+            let cfg = http_transport(
+                env(&[
+                    ("DISCORD_HTTP_TRANSPORT", "chromium"),
+                    ("DISCORD_ACCEPT_LANGUAGE", "ja,en-US;q=0.9,en;q=0.8"),
+                    ("DISCORD_COOKIES_FILE", good_path.to_str().unwrap()),
+                ]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap();
+            match &cfg {
+                HttpTransportConfig::Chromium(c) => {
+                    assert_eq!(
+                        c.accept_language.as_ref().map(|a| a.as_str()),
+                        Some("ja,en-US;q=0.9,en;q=0.8")
+                    );
+                    assert_eq!(c.cookie_seed.as_ref().map(|s| s.len()), Some(1));
+                }
+                other => panic!("expected Chromium config, got {other:?}"),
+            }
+
+            // Startup logs report transport and cookies_seeded without leaking cookie values.
+            let logs = CapturedLogs::capture(|| {
+                log_startup(
+                    &parse_args_from(std::iter::empty()).unwrap(),
+                    &RuntimeConfig {
+                        token_kind: TokenKind::User,
+                        client_profile: browser.clone(),
+                        http_transport: cfg,
+                        credential_source: "token-file",
+                        max_concurrent_requests: 4,
+                        gateway_observation: GatewayMode::Disabled,
+                        traffic: TrafficPolicy::default(),
+                        server: rpc::ServerConfig::default(),
+                    },
+                );
+            });
+            assert!(logs.contains("http_transport=\"chromium\""), "{logs}");
+            assert!(logs.contains("cookies_seeded=true"), "{logs}");
+            assert!(!logs.contains(COOKIE_SECRET), "{logs}");
+            assert!(!logs.contains("__dcfduid"), "{logs}");
+
+            // Malformed cookie file fails without printing contents.
+            let bad_path = dir.path().join("bad_cookies");
+            std::fs::write(&bad_path, format!("not_a_cookie_{COOKIE_SECRET}")).unwrap();
+            let err = http_transport(
+                env(&[
+                    ("DISCORD_HTTP_TRANSPORT", "chromium"),
+                    ("DISCORD_COOKIES_FILE", bad_path.to_str().unwrap()),
+                ]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("DISCORD_COOKIES_FILE"), "{err}");
+            assert!(!err.contains(COOKIE_SECRET), "{err}");
+
+            // Unreadable cookie file fails naming only the variable.
+            let missing = dir.path().join("does_not_exist");
+            let err = http_transport(
+                env(&[
+                    ("DISCORD_HTTP_TRANSPORT", "chromium"),
+                    ("DISCORD_COOKIES_FILE", missing.to_str().unwrap()),
+                ]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("DISCORD_COOKIES_FILE"), "{err}");
+
+            // Control characters in Accept-Language fail without leaking sentinel.
+            let err = http_transport(
+                env(&[
+                    ("DISCORD_HTTP_TRANSPORT", "chromium"),
+                    ("DISCORD_ACCEPT_LANGUAGE", "ja\r\nX-Evil: SENTINEL"),
+                ]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("DISCORD_ACCEPT_LANGUAGE"), "{err}");
+            assert!(!err.contains("SENTINEL"), "{err}");
+        }
     }
 }

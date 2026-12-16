@@ -22,6 +22,9 @@ and inferred.
 | `DISCORD_BROWSER_USER_AGENT` | browser | The browser User-Agent: the reduced Edge or Chrome on Linux form (see below). Other browsers and platforms are refused. | Edge 159 on Linux |
 | `DISCORD_CLIENT_LOCALE` | browser | A Discord UI locale code such as `ja`, `en-US` or `zh-TW`. It is sent unchanged as `X-Discord-Locale` and `system_locale`, and it drives `Accept-Language`. Only the language-tag shape is checked, not whether Discord offers that locale. | `en-US` |
 | `DISCORD_CLIENT_TIMEZONE` | browser | An IANA time zone name such as `Asia/Tokyo`. | `UTC` |
+| `DISCORD_HTTP_TRANSPORT` | both | REST HTTP/TLS stack: `rustls` (default) or `chromium` (opt-in BoringSSL + HTTP/2 emulation; requires `--features chromium-transport`, `DISCORD_CLIENT_PROFILE=browser`, and `DISCORD_GATEWAY_OBSERVATION=disabled`; see [chromium-transport.md](chromium-transport.md)). | `rustls` |
+| `DISCORD_ACCEPT_LANGUAGE` | browser (`chromium`) | Optional explicit `Accept-Language` header override (for example `ja,en-US;q=0.9,en;q=0.8`). Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile. | derived from locale |
+| `DISCORD_COOKIES_FILE` | browser (`chromium`) | Optional path to a `0400` secret file seeding the in-memory `discord.com` cookie jar at startup. Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile; refused on `rustls`. | unset (empty jar) |
 
 The daemon parses these variables. The `discord-api` crate never reads the
 environment.

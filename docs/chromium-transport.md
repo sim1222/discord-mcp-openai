@@ -24,7 +24,7 @@ Tokens #4, #5 and #6 each died 3–7 s after the daemon's first contact with Dis
 **Phase 1 recommendations:**
 
 1. **Library:** **`wreq` 0.16.5 + `wreq-util` 0.2.1** (Apache-2.0, in-process Rust over BoringSSL via `btls` 0.5.6, MSRV 1.98 matching `rust:1.98.1-bookworm`). Measured against `tls.peet.ws` and `tls.browserleaks.com`, our spike matches the owner's browser capture on `ja3n_hash` (`8e19337e7524d2573be54efb2b0784c9`), Akamai HTTP/2 fingerprint (`1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`), H2 HEADERS priority (`weight=256, exclusive=1`), cipher list (15 + GREASE), extension set (16 + 2 GREASE, permuted), `X25519MLKEM768` key share, `brotli` cert compression, ALPS (`0x44cd`), and ECH GREASE (`0xfe0d`, 208 B). It still differs on `signature_algorithms (13)` (omitting GREASE and ML-DSA `0x0904–0x0906`), JA4 part `c` (`d8a2da3f94cd` vs `806a8c22fdea`), and `peetprint_hash`. Retain the locked crates.io versions for Phase 2a; do not pre-build an unreleased Rust 1.100 / git-patch stack up front (§1.2).
-2. **Cookies:** **Live in-memory cookie jar (`wreq` `cookies` + `cookies-psl`) as the baseline (Option (a)), with optional atomic off-path persistence and optional operator-chosen seed (Option (b)) only if its lifecycle, deletion, and credential-generation fencing invariants (§4.3) are implemented and verified first.** Avoid importing raw browser session material by default.
+2. **Cookies:** **Phase 2a ships an in-memory `SensitiveFencedCookieStore` (`wreq` `cookies` + `cookies-psl`) as the baseline (Option (a)), with optional `DISCORD_COOKIES_FILE` startup seeding (Option (b)).** On-disk cookie persistence is intentionally deferred to a dedicated follow-up with full fault-injection recovery tests (§4.3). Avoid importing raw browser session material by default.
 3. **Gateway WebSocket:** **Phase 2b (deferred until REST stability is established).** Require `DISCORD_GATEWAY_OBSERVATION=disabled` whenever `DISCORD_HTTP_TRANSPORT=chromium` is active until Phase 2b lands.
 4. **Rollout flag:** Gate behind `DISCORD_HTTP_TRANSPORT=rustls|chromium` (default stays `rustls`) and opt-in Cargo feature `chromium-transport` (default off in Phase 1; zero production change).
 
@@ -43,7 +43,7 @@ Tokens #4, #5 and #6 each died 3–7 s after the daemon's first contact with Dis
 | **Rust MSRV** | **1.98** (matches `docker/discord-reader.Dockerfile`'s `rust:1.98.1-bookworm`; higher than workspace `1.88`) [L/S] | **1.100** (bumped in commit `6ebb3cec`, 2026-11-27) [S] | N/A (external runtime) | 1.85+ (requires patching workspace `rustls`, `reqwest`, `h2`) [S] |
 | **Newest Chrome / Edge emulation** | `Chrome149` / `Edge148` (all 132–149 share `v132` TLS/H2: ML-KEM, ALPS `0x44cd`, ECH GREASE, brotli cert compression) [S/M] | `Chrome157` / `Edge148` (adds `mldsa44/65/87` + `grease_sigalgs_enabled` + `chromium-roots` `trust_anchors`) [S] | `chrome154` (macOS, ML-DSA + `trust_anchors`, H3); newest Edge is `edge101` (Win10) [S] | Chrome 131–136-era profiles; no ALPS `0x44cd`, no ECH GREASE, no brotli cert compression, no ML-DSA [S] |
 | **HTTP/2 fingerprint control** | Configurable `Http2Options` (`SettingsOrder`, `PseudoOrder`, `headers_stream_dependency`, `OrigHeaderMap`) [M] | Same + `http2` 0.5.x | Preset browser profiles [S] | Approximate (patched `h2`) |
-| **Decompression (`gzip/deflate/br/zstd`)** | Built-in features (`gzip`, `deflate`, `brotli`, `zstd`), verified on loopback [M] | Built-in | Built-in | Built-in |
+| **Decompression (`gzip/deflate/br/zstd`)** | Built-in features (`gzip`, `deflate`, `brotli`, `zstd`); all four codecs verified on loopback [M] | Built-in | Built-in | Built-in |
 | **Cookie jar** | Built-in (`cookies`, `cookies-psl`) [M] | Built-in | Built-in (`AsyncSession`) | Built-in |
 | **WebSocket over same TLS** | Built-in (`ws` feature, HTTP/1.1 & H2 Extended CONNECT) [S] | Moved to `wreq-util` `ws` feature (`tokio-tungstenite` 0.30) [S] | Built-in (`AsyncWebSocket`, used by `discord.py-self`) [S] | None |
 | **Security & ops fit** | Preserves single-binary daemon, GET-only enforcement, redacted `Token`, `read_only: true` container [L] | Requires git patches + Rust 1.100 bump until crates.io release | Adds Python/C runtime, IPC boundary, second credential-touching process or FFI surface | `[patch.crates-io]` mutates the default `rustls` path too |
@@ -148,7 +148,7 @@ For regular headers, Chromium's `HttpRequestHeaders` preserves insertion order a
 | 12 | `sec-fetch-mode` | `cors` | `[L]` Fetch metadata / `[S]` dpys |
 | 13 | `sec-fetch-dest` | `empty` | `[L]` Fetch metadata / `[S]` dpys |
 | 14 | `referer` | `https://discord.com/channels/@me` *(constant approximation; real browser tracks navigated route)* | `[S]` dpys/djs, `[I]` constant vs current URL |
-| 15 | `accept-encoding` | `gzip, deflate, br, zstd` *(decoded by `wreq` features; actual `gzip`, `br`, `zstd` decoding verified on loopback)* | `[M]` owner capture & loopback tests |
+| 15 | `accept-encoding` | `gzip, deflate, br, zstd` *(decoded by `wreq` features; actual `gzip`, `deflate`, `br`, `zstd` decoding verified on loopback)* | `[M]` owner capture & loopback tests |
 | 16 | `accept-language` | `ja,en-US;q=0.9,en;q=0.8` *(via optional `DISCORD_ACCEPT_LANGUAGE` override; `client_profile.rs` alone produces bare `ja`)* | `[M]` owner capture; `[I]` browser language list |
 | 17 | `cookie` | Injected by `wreq` cookie jar when cookies exist for host (multiple separate H2 `cookie` fields per RFC 9113 §8.2.3; marked sensitive, never logged) | `[L]` RFC 6265 / RFC 9113, `[M]` loopback H1 & H2 tests |
 | 18 | `priority` | `u=1, i` *(inferred Chromium default for `fetch()`/XHR; navigation uses `u=0, i` as seen in owner's capture)* | `[S]` djs / Chromium `net/http`, `[I]` uncaptured on Discord XHR |
@@ -165,7 +165,7 @@ For regular headers, Chromium's `HttpRequestHeaders` preserves insertion order a
 
 - **What is verified in-process on loopback (HTTP/1.1 and HTTP/2):**
   - Pre-populating `OrigHeaderMap` with every slot in `CHROMIUM_FETCH_HEADER_ORDER` places synthetic `authorization` at slot #4 and `cookie` (single merged header in H1; multiple separate `cookie` fields in H2) at slot #17 **strictly before** `priority` at slot #18, with a single `accept-encoding` and zero `origin` headers (`crates/discord-api/src/transport.rs`, tests `chromium_spike_http1_preserves_complete_wire_order_across_two_requests` and `chromium_spike_http2_preserves_complete_wire_order_and_repeated_cookies`).
-  - Actual response decompression is verified on loopback for `gzip`, `br`, and `zstd` (`chromium_spike_decodes_gzip_brotli_and_zstd_responses`), plus bounded decoded-byte rejection for plain and gzip-compressed over-limit payloads (`spike_enforces_decoded_response_size_cap_including_compressed_bodies`).
+  - Actual response decompression is verified on loopback for all four advertised codecs (`gzip`, `deflate`, `br`, `zstd`, in `chromium_spike_decodes_gzip_deflate_brotli_and_zstd_responses`), plus exact-boundary decoded-byte rejection for both plain and `< 1 KiB` gzip-compressed payloads (`262,144` bytes accepted, `262,145` bytes rejected with `ResponseTooLarge`).
   - Default spike mode (`--with-discord-headers` omitted) is verified to emit **zero** Discord headers, **zero** launch identifiers, and **zero** Discord `Referer` on both `rustls` and `chromium`.
 - **What is NOT verified by §2.2 / §3.3:**
   - The earlier `tls.peet.ws` capture used Edge 148, build `693686`, explicit `Accept-Language: ja,en-US;q=0.9,en;q=0.8`, constant `Referer`, inferred `Priority: u=1, i`, and carried neither `Authorization` nor `Cookie`.
@@ -190,10 +190,10 @@ Cookie scoping `[L, RFC 6265]`: `discord.com` cookies are sent only to `discord.
 
 ### 4.2 Options Compared
 
-#### Option (a): Daemon-Managed Live Cookie Jar (Recommended Baseline)
-- Enable `wreq`'s `CookieStore` (`cookies` + `cookies-psl`) starting empty for a new token, automatically storing and returning `Set-Cookie` headers received from `discord.com`.
-- Optionally allow a single unauthenticated warm-up (`GET https://discord.com/app`, no `Authorization`) when the jar is empty so `__dcfduid`/`__sdcfduid`/`_cfuvid` exist before the first authorized REST call.
-- **Pros:** Self-contained; no manual copying of `HttpOnly` browser session material; respects server-issued expiry, `HostOnly`, `Path`, `Secure`, and deletion (`Max-Age=0`) attributes naturally.
+#### Option (a): Daemon-Managed In-Memory Cookie Jar (Phase 2a Baseline)
+- Enable `wreq`'s `CookieStore` (`cookies` + `cookies-psl`) wrapped in `SensitiveFencedCookieStore`, starting empty for a new token and automatically storing and returning `Set-Cookie` headers received from `discord.com` during the process lifetime.
+- Phase 2a does **not** perform any unauthenticated startup warm-up request (such as `GET /app`); requests remain strictly driven by normal allowlisted GET endpoints.
+- **Pros:** Self-contained; no extra unauthenticated traffic; no manual copying of `HttpOnly` browser session material; respects server-issued expiry, `HostOnly`, `Path`, `Secure`, and deletion (`Max-Age=0`) attributes naturally.
 - **Cons:** Creates a distinct `__dcfduid`/`__sdcfduid` from the login browser `[I]` and cannot solve interactive Cloudflare challenges if one is issued.
 
 #### Option (b): Optional Import from a Secret File Next to the Token
@@ -205,27 +205,23 @@ Cookie scoping `[L, RFC 6265]`: `discord.com` cookies are sent only to `discord.
   - **Resurrection / cross-token bleed hazard:** Re-reading a static seed file on restart can **resurrect cookies deleted by Discord** or **bleed cookies from an old session into a newly rotated token** unless strict seed-hash and credential-generation fencing (§4.3) are enforced.
   - **`cf_clearance` uncertainty:** Because Discord's Challenge Passage lifetime, renewal, and validation rules are unknown, importing `cf_clearance` provides no guaranteed window and cannot prove why a later request succeeded or failed.
 
-### 4.3 Required Cookie Store Lifecycle & Persistence Invariants (Phase 2a)
+### 4.3 Cookie Store Lifecycle Invariants (Phase 2a In-Memory vs. Deferred Disk Persistence)
 
-Before any cookie persistence or seed import is wired into `discord-reader-daemon`, Phase 2a must enforce all of the following invariants:
+Phase 2a ships an **in-memory `SensitiveFencedCookieStore` + optional `DISCORD_COOKIES_FILE` startup seed** and enforces the following invariants today:
 
-1. **Zero blocking I/O on the synchronous status path:** In locked `wreq 0.16.5`, `wreq/src/client/layer/client.rs:333–343` invokes `CookieStore::set_cookies` **synchronously and infallibly before returning the response status** (even on HTTP 401/429!). A blocking disk write inside `set_cookies` could stall or prevent prompt 401 rejection. Therefore:
-   - `CookieStore::set_cookies` updates **only an in-memory jar** under a non-blocking lock, and signals a background serialized persistence task (e.g. via `tokio::sync::watch` / bounded channel) that never blocks response return.
-2. **Credential-generation fencing & rejection purge:** `main.rs` hashes only the startup token once (`main.rs:590–592`), while Gateway READY can rotate the active token in memory (`credential.rs:193–212`).
-   - Tag the cookie jar and persisted snapshot with `(token_fingerprint, credential_generation)`.
-   - On `401` credential rejection or token rotation, bump/invalidate the jar generation and purge persisted cookies immediately; any delayed in-flight response from an older generation is **fenced off** and cannot write back into the jar or persistence file.
-3. **Seed-file precedence (if Option (b) is enabled):**
-   - Persist only non-session (explicitly dated, unexpired) cookies plus the SHA-256 hash of any applied seed file and the active `token_fingerprint`.
-   - On restart with the **same** `token_fingerprint`, load the persisted jar and **never re-import** an unchanged seed file (preventing resurrection of deleted/rotated cookies).
-   - On restart with a **new** `token_fingerprint`, discard the previous persisted jar before applying any new seed. Session-only cookies expire on process exit.
-4. **Private atomic storage & path safety:**
-   - Persist to a fixed filename inside the trusted daemon-only `/data` directory (no arbitrary user-supplied paths; reject symlinks and check directory ownership/mode), writing to a sibling temp file with mode `0600`, `fsync`, and atomic `rename`.
-   - Handle disk-full and corrupt-file conditions gracefully (log warning without cookie content, fall back to clean in-memory jar; never crash or block rejection).
-   - *(Note: using SQLite instead would require equivalent protections across WAL files, backups, and migrations, so a dedicated atomic `0600` file in `/data` is preferred.)*
-5. **Sensitive header & logging hygiene:**
-   - `wreq::cookie::Jar` returns ordinary `HeaderValue`s (including multiple separate `cookie` headers in H2, `wreq/src/cookie/jar.rs:419–453`). Mark every constructed `Cookie` `HeaderValue` as `set_sensitive(true)` in any custom `CookieStore` wrapper, wrap seed values in a redacted type, and never log `Cookie` or `Set-Cookie`.
-   - Add the actual locked tracing targets — `("wreq", Level::WARN)`, `("wreq_proto", Level::WARN)`, `("http2", Level::WARN)` — to `TRANSPORT_LOG_CAPS` in `crates/discord-reader-daemon/src/main.rs` (§8.2).
-6. **TDD requirements for Phase 2a cookie store:** Test concurrent token rotation fencing, 401 purge, restart precedence (deleted cookie stays deleted), seed-hash deduplication, disk-full write failure, and corrupt file recovery on loopback.
+1. **Zero blocking I/O on the synchronous status path:** In locked `wreq 0.16.5`, `wreq/src/client/layer/client.rs:333–343` invokes `CookieStore::set_cookies` **synchronously and infallibly before returning the response status** (even on HTTP 401/429!). Because `SensitiveFencedCookieStore` is purely in-memory, `set_cookies` never performs disk I/O and can never stall or mask prompt 401 rejection.
+2. **Credential-generation fencing & rejection purge:** `SensitiveFencedCookieStore` hooks into `CredentialState::reject` (on HTTP `401` / Gateway `4004`) and `CredentialState::rotate`:
+   - Every in-flight request records its credential generation on entry and clears it on drop.
+   - On `401` credential rejection (before any body read), the store marks itself terminally purged and swaps in an empty `Jar`; any delayed response is dropped by `set_cookies` and `cookies()` returns `None`.
+   - On credential rotation, the store advances its generation and replaces the inner `Jar`; while any older-generation request remains in flight, late `Set-Cookie` writes are fenced off so old-session cookies cannot repopulate the new credential's jar.
+3. **Optional `DISCORD_COOKIES_FILE` startup seed (Option (b)):**
+   - Parsed once at startup into a redacted `CookieSeed` (`Debug`/`Display` → `[REDACTED]`, rejecting CR/LF/control chars and malformed pairs without echoing values) and rejected cleanly if `DISCORD_HTTP_TRANSPORT=rustls`.
+   - Because Phase 2a does not persist cookies across restarts, operators choosing `DISCORD_COOKIES_FILE` must keep the file synchronized with the active token and remove or replace it whenever the token is replaced.
+4. **Sensitive header & logging hygiene:**
+   - `wreq::cookie::Jar` returns ordinary `HeaderValue`s (including multiple separate `cookie` headers in H2, `wreq/src/cookie/jar.rs:419–453`). `SensitiveFencedCookieStore::cookies` marks every emitted `Cookie` `HeaderValue` with `set_sensitive(true)` before returning it, and `RateLimitHeaders` never copies `Set-Cookie` into ordinary strings.
+   - The actual locked tracing targets — `("wreq", Level::WARN)`, `("wreq_proto", Level::WARN)`, `("http2", Level::WARN)` — are added to `TRANSPORT_LOG_CAPS` in `crates/discord-reader-daemon/src/main.rs` (§8.2) with nested `RUST_LOG` unit tests.
+
+**Deferred to a dedicated follow-up (on-disk cookie persistence):** Persisting non-session cookies to disk is deliberately deferred out of Phase 2a so it can ship with full fault-injection recovery tests. That follow-up must keep disk writes completely off `set_cookies` (serialized background writer), persist only non-session unexpired cookies tagged with `(token_fingerprint, seed_sha256)` to a fixed `0600` atomic file in `/data` (rejecting symlinks and never re-importing an unchanged seed file over newer persisted state), and test restart precedence (deleted cookie stays deleted), disk-full failures, and corrupt-file recovery.
 
 ---
 
@@ -233,7 +229,7 @@ Before any cookie persistence or seed import is wired into `discord-reader-daemo
 
 - **Idle pooling (`pool_max_idle_per_host(1)`, `pool_idle_timeout(90s)`):** Limits cached idle connections to one per host so steady-state traffic reuses a single HTTP/2 connection instead of opening new TCP+TLS handshakes.
   - **Caveat:** `pool_max_idle_per_host(1)` is an **idle-pool cap, not a connection semaphore**. If multiple requests arrive simultaneously on a cold pool before the first TLS+H2 handshake completes, `wreq` can open more than one concurrent connection. Phase 2a should either serialize the initial cold handshake (or test cold concurrent starts against a local H2 server to measure and bound connection count).
-- **Implicit retries disabled (`retry::Policy::never()`):** Locked `wreq 0.16.5` defaults to up to **2 automatic protocol NACK retries** (`wreq/src/retry.rs:189–197`) plus reused-connection recovery (`wreq/src/client/layer/client.rs:218,826`). The spike explicitly sets `.retry(wreq::retry::Policy::never())` so wire retries cannot occur silently behind `RequestBudget` and `RateLimiter`. Phase 2a must keep `.retry(wreq::retry::Policy::never())`, document any remaining reused-connection recovery at the HTTP pool layer, and distinguish **logical admissions** (`RequestBudget` / `ClientMetrics`) from **wire attempts** in tests and diagnostics.
+- **Retry policy disabled (`retry::Policy::never()`):** Locked `wreq 0.16.5` defaults to up to **2 automatic protocol NACK retries** (`wreq/src/retry.rs:189–197`). Both the spike and `ChromiumTransport` explicitly set `.retry(wreq::retry::Policy::never())` to disable that retry layer. Note the exact scope: `wreq`'s client layer (`wreq/src/client/layer/client.rs:218,826`) separately retains unstarted-request reused-connection recovery when a pooled connection closes before transmission; logical admissions (`RequestBudget` / `ClientMetrics`) remain distinct from low-level socket recovery.
 - **Request timeout:** Keep the existing 30 s per-attempt timeout (`client.rs:789`).
 - **Existing upper-layer controls remain unchanged:** `DiscordClient::in_flight` coalescing, `RequestBudget` (burst 10, 15/min, 180/h, background reserves 3 / 30), `RateLimiter` (`DISCORD_MAX_CONCURRENT_REQUESTS`, default 4), and fail-closed `401` credential rejection all sit above `RestTransport`.
 
@@ -367,7 +363,7 @@ All verification below uses zero credentials and zero Discord contact:
    env -u RUSTC_WRAPPER cargo clippy --all-targets
    env -u RUSTC_WRAPPER cargo clippy --all-targets --features chromium-transport
    ```
-2. **Closed-allowlist echo comparison (optional manual check against public echo endpoints; spike refuses every other host and disables redirects):**
+2. **Closed-allowlist echo comparison (optional manual check against public echo endpoints; spike disables ambient proxies via `no_proxy()`, disables redirects, refuses every non-allowlisted host, and accepts only numeric loopback `127.0.0.1`/`[::1]` in loopback tests):**
    ```sh
    # TrackMe / peet.ws schema (outputs http_version, ja4, ja4_r, peetprint_hash, akamai_fingerprint, akamai_hash, h2_priority, h2_header_names):
    env -u RUSTC_WRAPPER cargo run -p discord-api --features chromium-transport \
@@ -399,17 +395,17 @@ All verification below uses zero credentials and zero Discord contact:
 
 > **Gate:** Do **not** execute any live Discord test until Phase 2a is implemented, reviewed, verified against synthetic credentials + fake clock + loopback servers, and explicitly approved by the operator. Spend at most **one** token.
 
-### Pre-flight (Zero Token)
-1. **Resolve §2.1 / §2.3:** Capture `https://tls.peet.ws/api/all` (public IP stripped) from the exact InPrivate Edge Linux window used for Discord login to confirm its `User-Agent`, `Sec-CH-UA`, `Sec-CH-UA-Platform`, `Accept-Language`, and check whether `X-Discord-TC` appears on Discord REST calls. (Note: `client_profile.rs` accepts only reduced Linux Edge/Chrome UAs; resolve any Windows/extension discrepancy before proceeding.)
+### Pre-flight (Before Minting a Token)
+1. **Resolve §2.1 / §2.3 (unauthenticated echo check):** Capture `https://tls.peet.ws/api/all` (public IP stripped) from an InPrivate Edge Linux window to confirm its `User-Agent`, `Sec-CH-UA`, `Sec-CH-UA-Platform`, and `Accept-Language`. (Note: `client_profile.rs` accepts only reduced Linux Edge/Chrome UAs; resolve any Windows/extension discrepancy before proceeding. Checking whether `X-Discord-TC` appears on Discord REST calls requires inspecting an authenticated browser session during step 5, not zero-token preflight.)
 2. **Refresh build number:** Confirm current `"BUILD_NUMBER"` and set `DISCORD_CLIENT_BUILD_NUMBER`.
-3. **Inspect holds (do not clear blindly):** `gateway-holds` (`crates/discord-reader-daemon/src/main.rs:635–648`, `session_ledger.rs:155–175`) records a `credential_rejected` hold that gates **Gateway IDENTIFY admission**; startup only logs a warning about it and does **not** block daemon startup or REST calls after restart. Do not routinely clear safety holds — leave Gateway disabled during T3, and only clear a hold explicitly if re-enabling Gateway later with a verified fresh token.
+3. **Inspect holds (do not clear blindly):** `gateway-holds` (`crates/discord-reader-daemon/src/main.rs`, `session_ledger.rs`) records a `credential_rejected` hold that gates **Gateway IDENTIFY admission**; startup only logs a warning about it and does **not** block daemon startup or REST calls after restart. Do not routinely clear safety holds — leave Gateway disabled during T3, and only clear a hold explicitly if re-enabling Gateway later with a verified fresh token.
 4. **Pause all scheduled RPC callers** so no automated request fires during the quiet period.
 
 ### Token Acquisition (Aligned with `docs/token-revocation-research.md`)
 5. **Fresh InPrivate Edge window on the same home IP, closed before the daemon starts.**
    - *Why closed, not kept open:* [token-revocation-research.md](token-revocation-research.md) §5 T3 specifies a closed InPrivate window; leaving a second active Edge window open independently emits traffic and alters session state, confounding observations and introducing the concurrent-use risk reported in `dpys #930`. (Note that `#930` is anecdotal and token #3 died with its window closed, so concurrent use alone does not explain every incident.)
-   - Wait until the app finishes loading (past READY) before copying the token from a post-READY request's `Authorization` header into `secrets/discord_token` (`chmod 0400`), then close the InPrivate window cleanly (do **not** click Log Out).
-   - **Cookies:** Under the recommended Option (a) baseline, start with an empty daemon cookie jar (or optional unauthenticated `/app` warm-up). If the operator explicitly chooses Option (b), copy the `discord.com` cookies from the same window into `secrets/discord_cookies` (`chmod 0400`) under §4.3's seed-hash and generation-fencing rules — noting that Cloudflare's Challenge Passage lifetime and validation behavior on Discord are unknown, so imported cookies cannot prove `cf_clearance` validity or expiry.
+   - Wait until the app finishes loading (past READY) before copying the token from a post-READY request's `Authorization` header into `secrets/discord_token` (`chmod 0400`), noting whether `X-Discord-TC` was present on that request, then close the InPrivate window cleanly (do **not** click Log Out).
+   - **Cookies:** Under the Phase 2a Option (a) baseline, start with an empty in-memory daemon cookie jar (no unauthenticated warm-up request). If the operator explicitly chooses Option (b), copy the `discord.com` cookies from the same window into `secrets/discord_cookies` (`chmod 0400`) and pass `DISCORD_COOKIES_FILE` — noting that Phase 2a does not persist cookies to disk, the seed file must be updated or removed if the token changes, and Cloudflare's Challenge Passage lifetime and validation behavior on Discord are unknown, so imported cookies cannot prove `cf_clearance` validity or expiry.
 
 ### Controlled REST-Only Probe
 6. Start `discord-reader` built with `CARGO_FEATURES=chromium-transport` and:
@@ -418,12 +414,12 @@ All verification below uses zero credentials and zero Discord contact:
    - `DISCORD_GATEWAY_OBSERVATION=disabled`
    - `DISCORD_THREAD_DISCOVERY=off`
    - Matching `DISCORD_BROWSER_USER_AGENT`, `DISCORD_CLIENT_BUILD_NUMBER`, `DISCORD_CLIENT_LOCALE`, `DISCORD_CLIENT_TIMEZONE`, `DISCORD_ACCEPT_LANGUAGE`.
-7. Confirm startup logs show `client_profile="browser"`, `http_transport="chromium"`, `gateway_observation="disabled"` — and zero credential or cookie values.
+7. Confirm startup logs show `client_profile="browser"`, `http_transport="chromium"`, `gateway_observation="disabled"`, `cookies_seeded=false|true` — and zero credential or cookie values.
 8. **Quiet period:** Wait **60 minutes** after login (matching [token-revocation-research.md](token-revocation-research.md) §5 T3) before sending the first daemon request.
 9. **Two-request probe past the 3–7 s window:**
-   - **Request 1:** Call `get_capabilities` (triggers `GET /users/@me` on cold identity). Because `get_capabilities` (`api.rs:635–669,2335–2355,2439`) memoizes identity and can return **RPC success carrying `identity_error`** on rejection or budget refusal, verify an actual live upstream 200 by checking **both** daemon logs (`dispatching read-only discord request` with no error/401) **and** a non-null `identity` with `identity_error: null`.
+   - **Request 1:** Call `get_capabilities` (triggers `GET /users/@me` on cold identity). Because `get_capabilities` (`api.rs:635–669,2335–2355,2431–2440`) memoizes identity and can return **RPC success carrying `identity_error`** on rejection or budget refusal, verify an actual live upstream 200 by checking **both** daemon logs (`discord answered` with `route="/users/@me"` and `status=200`, zero 401/error) **and** a non-null `authenticated_user_id` with `identity_error: null`.
    - Wait **30 seconds** (past the 3–7 s failure window observed on tokens #4–#6).
-   - **Request 2:** Call `list_guilds` (`api.rs:1443–1453`, which performs a live `GET /users/@me/guilds` read) and verify live 200 in logs and non-error RPC output.
+   - **Request 2:** Call `list_guilds` (`api.rs:1443–1453`, which performs a live `GET /users/@me/guilds` read) and verify `discord answered` (`route="/users/@me/guilds"`, `status=200`) in daemon logs and non-error RPC output.
 10. **Stop condition:** **Stop immediately on the first HTTP `401`.** (The in-process latch blocks subsequent dispatches; note it cannot recall an already-dispatched request and does not block REST after a daemon restart, so stop the container if a 401 occurs.) Do **not** retry or mint another token.
     - Keep interpretation disciplined: a single 401 (or a Devices entry) cannot by itself distinguish per-context refusal from full revocation or attribute causation to one TLS field (such as ML-DSA sigalgs).
 11. **Success criterion:** Both probe requests succeed with verified live 200s, and the token survives **≥ 7 days** of low-volume REST-only traffic with zero 401s before considering Phase 2b (Gateway WebSocket) or changing the default transport.
@@ -434,5 +430,5 @@ All verification below uses zero credentials and zero Discord contact:
 
 | Phase | Scope | Files Touched | Estimated Size |
 |---|---|---|---|
-| **Phase 2a (REST Transport + Cookie Store + Daemon Wiring)** | Unified `DiscordClientConfig` constructor; `pub(crate) trait RestTransport` (`RustlsTransport` + `ChromiumTransport`, lazy body, bounded decoded-byte error reading on all error paths, `retry::Policy::never()`); in-memory + serialized off-path atomic `0600` cookie persistence with generation fencing & rejection purge; `DISCORD_HTTP_TRANSPORT`, `DISCORD_ACCEPT_LANGUAGE`, `DISCORD_GATEWAY_OBSERVATION=disabled` guard, `TRANSPORT_LOG_CAPS` (`wreq`, `wreq_proto`, `http2`) + sentinel tests; full `client.rs` parity regression suite on both backends | `crates/discord-api/src/{transport.rs,client.rs,client_profile.rs,lib.rs}`, `crates/discord-reader-daemon/src/main.rs`, `docker/{discord-reader.Dockerfile,entrypoint-reader.sh}`, `docker-compose.yaml`, `docs/client-profile.md` | **Medium** (~600–900 LOC impl + tests; 1–2 focused sessions) |
+| **Phase 2a (REST Transport + In-Memory Cookie Store + Daemon Wiring)** *(implemented on `sim1222/chromium-transport-spike`)* | Unified `DiscordClientConfig` constructor; `pub(crate) trait RestTransport` (`RustlsTransport` + `ChromiumTransport`, `redirect::Policy::none()`, lazy body, bounded decoded-byte error reading on all error paths, `retry::Policy::never()`); in-memory `SensitiveFencedCookieStore` with generation fencing & rejection purge + optional redacted `DISCORD_COOKIES_FILE` startup seed; `DISCORD_HTTP_TRANSPORT`, `DISCORD_ACCEPT_LANGUAGE`, `DISCORD_GATEWAY_OBSERVATION=disabled` guard, `TRANSPORT_LOG_CAPS` (`wreq`, `wreq_proto`, `http2`) + nested `RUST_LOG` tests; dual-backend parity regression suite on both backends | `crates/discord-api/src/{transport.rs,client.rs,credential.rs,error.rs,lib.rs}`, `crates/discord-api/examples/chromium_transport_spike.rs`, `crates/discord-reader-daemon/src/main.rs`, `docker/entrypoint-reader.sh`, `docker-compose.yaml`, `.env.example`, `docs/{chromium-transport.md,client-profile.md}` | **Implemented** (disk persistence deferred to follow-up) |
 | **Phase 2b (Gateway WebSocket + `zlib-stream` + IDENTIFY Parity)** *(only after T3 REST soak ≥ 7 d)* | `GatewaySocket` abstraction over `Connector`; `WreqWsConnector` using `wreq` BoringSSL + `OrigHeaderMap`; stateful `flate2` `zlib-stream` decoder; typed insertion-ordered IDENTIFY (`capabilities: 1767421` + obfuscated channel filter, `qos_token`, op 40/41); RFC 7692 `permessage-deflate` evaluation | `crates/discord-api/src/{gateway_session.rs,account_observation.rs,gateway_protocol.rs,client_profile.rs,client.rs}` | **Medium–Large** (~700–1,000 LOC impl + tests; 1–2 sessions) |

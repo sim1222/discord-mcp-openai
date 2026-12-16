@@ -14,6 +14,10 @@ if [ "$(id -u)" = "0" ]; then
         install -m 0400 -o 10001 -g 10001 "${DISCORD_TOKEN_FILE}" /tmp/discord_token
         export DISCORD_TOKEN_FILE=/tmp/discord_token
     fi
+    if [ -n "${DISCORD_COOKIES_FILE:-}" ] && [ -r "${DISCORD_COOKIES_FILE}" ]; then
+        install -m 0400 -o 10001 -g 10001 "${DISCORD_COOKIES_FILE}" /tmp/discord_cookies
+        export DISCORD_COOKIES_FILE=/tmp/discord_cookies
+    fi
     exec setpriv --reuid=10001 --regid=10001 --clear-groups "$@"
 fi
 
