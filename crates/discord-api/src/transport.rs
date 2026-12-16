@@ -2219,13 +2219,16 @@ mod tests {
             assert!(!err.contains(SENTINEL), "malformed header leaked: {err}");
         }
 
-        /// Subprocess helper invoked by `spike_clients_ignore_ambient_http_proxies_in_subprocess`
+        /// Subprocess helper invoked by `spike_and_production_transports_ignore_ambient_http_proxies_in_subprocess`
         /// with `HTTP_PROXY`/`HTTPS_PROXY` set on the child process only (zero env races).
         #[tokio::test]
         async fn subprocess_proxy_isolation_helper() {
             let Ok(url) = std::env::var("DISCORD_API_PROXY_TEST_URL") else {
                 return;
             };
+            // Validate strictly as numeric loopback BEFORE branching so an
+            // inherited env URL can never escape loopback in either mode.
+            let target = SpikeTarget::parse_loopback(&url).unwrap();
             let kind_str = std::env::var("DISCORD_API_PROXY_TEST_KIND").unwrap();
             let mode = std::env::var("DISCORD_API_PROXY_TEST_MODE").unwrap_or_default();
             let kind = HttpTransportKind::from_env_value(Some(&kind_str)).unwrap();
@@ -2240,13 +2243,15 @@ mod tests {
                         })
                     }
                 };
-                let parsed = reqwest::Url::parse(&url).unwrap();
-                let origin = format!(
-                    "{}://{}:{}/",
-                    parsed.scheme(),
-                    parsed.host_str().unwrap(),
-                    parsed.port().unwrap()
-                );
+                let parsed = target.url().clone();
+                let origin = match parsed.port() {
+                    Some(port) => format!(
+                        "{}://{}:{port}/",
+                        parsed.scheme(),
+                        parsed.host_str().unwrap()
+                    ),
+                    None => format!("{}://{}/", parsed.scheme(), parsed.host_str().unwrap()),
+                };
                 let transport =
                     build_rest_transport(TokenKind::User, &profile, cfg, &origin).unwrap();
                 let resp = transport
@@ -2261,7 +2266,6 @@ mod tests {
                 assert!(text.contains("\"ok\":true"), "{text}");
             } else {
                 let client = SpikeClient::build(kind, &edge_fingerprint(), None, false).unwrap();
-                let target = SpikeTarget::parse_loopback(&url).unwrap();
                 let json = client.get_json(&target).await.unwrap();
                 assert_eq!(json["ok"], true);
             }
@@ -2307,36 +2311,51 @@ mod tests {
                     let origin_url = format!("http://{origin_addr}/direct");
                     let kind_owned = kind.to_string();
                     let mode_owned = mode.to_string();
-                    let output = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        tokio::task::spawn_blocking(move || {
-                            std::process::Command::new(&exe_clone)
-                                .args([
-                                    "--exact",
-                                    "transport::tests::chromium_tests::subprocess_proxy_isolation_helper",
-                                ])
-                                .env_remove("NO_PROXY")
-                                .env_remove("no_proxy")
-                                .env("DISCORD_API_PROXY_TEST_URL", &origin_url)
-                                .env("DISCORD_API_PROXY_TEST_KIND", &kind_owned)
-                                .env("DISCORD_API_PROXY_TEST_MODE", &mode_owned)
-                                .env("HTTP_PROXY", &proxy_url)
-                                .env("HTTPS_PROXY", &proxy_url)
-                                .env("http_proxy", &proxy_url)
-                                .env("https_proxy", &proxy_url)
-                                .env("ALL_PROXY", &proxy_url)
-                                .output()
-                        }),
-                    )
+                    let (status, stderr) = tokio::task::spawn_blocking(move || {
+                        use std::io::Read;
+                        let mut child = std::process::Command::new(&exe_clone)
+                            .args([
+                                "--exact",
+                                "transport::tests::chromium_tests::subprocess_proxy_isolation_helper",
+                            ])
+                            .env_remove("NO_PROXY")
+                            .env_remove("no_proxy")
+                            .env("DISCORD_API_PROXY_TEST_URL", &origin_url)
+                            .env("DISCORD_API_PROXY_TEST_KIND", &kind_owned)
+                            .env("DISCORD_API_PROXY_TEST_MODE", &mode_owned)
+                            .env("HTTP_PROXY", &proxy_url)
+                            .env("HTTPS_PROXY", &proxy_url)
+                            .env("http_proxy", &proxy_url)
+                            .env("https_proxy", &proxy_url)
+                            .env("ALL_PROXY", &proxy_url)
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                        let exit = loop {
+                            if let Some(status) = child.try_wait().unwrap() {
+                                break status;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                panic!("proxy subprocess ({mode_owned}/{kind_owned}) timed out and was killed");
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        let mut err_buf = String::new();
+                        if let Some(mut se) = child.stderr.take() {
+                            let _ = se.read_to_string(&mut err_buf);
+                        }
+                        (exit, err_buf)
+                    })
                     .await
-                    .expect("proxy subprocess timed out")
-                    .unwrap()
                     .unwrap();
 
                     assert!(
-                        output.status.success(),
-                        "subprocess ({mode}/{kind}) failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
+                        status.success(),
+                        "subprocess ({mode}/{kind}) failed: {stderr}"
                     );
                     tokio::time::timeout(Duration::from_secs(5), origin_task)
                         .await

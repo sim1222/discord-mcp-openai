@@ -16,9 +16,10 @@ if [ "$(id -u)" = "0" ]; then
     fi
 
     # Stage DISCORD_COOKIES_FILE only when chromium transport is explicitly selected.
-    # For rustls (or unset), leave staging skipped so the unprivileged daemon rejects
-    # any misconfigured DISCORD_COOKIES_FILE cleanly.
-    transport_lc=$(printf '%s' "${DISCORD_HTTP_TRANSPORT:-rustls}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    # Trim only leading/trailing whitespace (preserving interior whitespace so it
+    # matches daemon parsing). For rustls (or unset), skip staging so the
+    # unprivileged daemon rejects any misconfigured DISCORD_COOKIES_FILE cleanly.
+    transport_lc=$(printf '%s' "${DISCORD_HTTP_TRANSPORT:-rustls}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')
     if [ "${transport_lc}" = "chromium" ] && [ -n "${DISCORD_COOKIES_FILE:-}" ]; then
         src="${DISCORD_COOKIES_FILE}"
         if [ -L "${src}" ]; then
@@ -38,9 +39,12 @@ if [ "$(id -u)" = "0" ]; then
             echo "entrypoint: DISCORD_COOKIES_FILE exceeds 16384 byte limit" >&2
             exit 1
         fi
-        rm -f /tmp/discord_cookies
-        if ! install -m 0400 -o 10001 -g 10001 -- "${src}" /tmp/discord_cookies; then
-            rm -f /tmp/discord_cookies
+        # Stage atomically via a distinct temp file so a source aliasing
+        # /tmp/discord_cookies is never unlinked before being read.
+        tmp_dst=$(mktemp /tmp/discord_cookies.XXXXXX)
+        if ! install -m 0400 -o 10001 -g 10001 -- "${src}" "${tmp_dst}" \
+            || ! mv -f -- "${tmp_dst}" /tmp/discord_cookies; then
+            rm -f -- "${tmp_dst}"
             echo "entrypoint: failed to stage DISCORD_COOKIES_FILE" >&2
             exit 1
         fi

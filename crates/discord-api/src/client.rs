@@ -189,6 +189,19 @@ pub enum TokenKind {
     Bot,
 }
 
+/// Which origin class a [`DiscordClientConfig`] permits at construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseOriginPolicy {
+    /// Production: strictly `https://discord.com` (default port 443).
+    ProductionOnly,
+    /// Loopback tests: strictly numeric loopback (`127.0.0.1` / `[::1]`) on
+    /// `http` or `https`; explicitly rejects `https://discord.com`.
+    LoopbackOnly,
+    /// Legacy `DiscordClient::with_options` compatibility (`Rustls` only):
+    /// `https://discord.com` or numeric loopback (`127.0.0.1` / `[::1]`).
+    ProductionOrLoopback,
+}
+
 /// Unified configuration for building a [`DiscordClient`].
 ///
 /// Enforces compatibility between `token_kind`, `profile`, `transport`, and
@@ -199,7 +212,7 @@ pub enum TokenKind {
 pub struct DiscordClientConfig {
     pub token_kind: TokenKind,
     base: String,
-    allow_loopback: bool,
+    origin_policy: BaseOriginPolicy,
     pub max_concurrent_requests: usize,
     pub profile: ClientProfile,
     pub transport: HttpTransportConfig,
@@ -210,7 +223,7 @@ impl fmt::Debug for DiscordClientConfig {
         f.debug_struct("DiscordClientConfig")
             .field("token_kind", &self.token_kind)
             .field("base", &sanitized_base_for_debug(&self.base))
-            .field("allow_loopback", &self.allow_loopback)
+            .field("origin_policy", &self.origin_policy)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field("profile", &self.profile.name())
             .field("transport", &self.transport)
@@ -219,22 +232,22 @@ impl fmt::Debug for DiscordClientConfig {
 }
 
 impl DiscordClientConfig {
-    /// Production configuration locked to the official `https://discord.com`
-    /// REST origin (`API_BASE`).
+    /// Production configuration locked strictly to the official
+    /// `https://discord.com` REST origin (`API_BASE`).
     pub fn new(token_kind: TokenKind, max_concurrent_requests: usize) -> Self {
         Self {
             token_kind,
             base: API_BASE.to_string(),
-            allow_loopback: false,
+            origin_policy: BaseOriginPolicy::ProductionOnly,
             max_concurrent_requests,
             profile: ClientProfile::default(),
             transport: HttpTransportConfig::default(),
         }
     }
 
-    /// Loopback test configuration allowing only numeric loopback origins
-    /// (`127.0.0.1` / `[::1]`) or `https://discord.com`, with no userinfo,
-    /// query, or fragment.
+    /// Loopback test configuration allowing **only** numeric loopback origins
+    /// (`127.0.0.1` / `[::1]`) with no userinfo, query, or fragment. Explicitly
+    /// rejects `https://discord.com` and every external host.
     #[doc(hidden)]
     pub fn for_loopback_test(
         token_kind: TokenKind,
@@ -244,7 +257,7 @@ impl DiscordClientConfig {
         Self {
             token_kind,
             base,
-            allow_loopback: true,
+            origin_policy: BaseOriginPolicy::LoopbackOnly,
             max_concurrent_requests,
             profile: ClientProfile::default(),
             transport: HttpTransportConfig::default(),
@@ -339,7 +352,7 @@ impl DiscordClient {
     /// `token_kind`, `profile`, `transport`, and base origin together and
     /// consuming any one-time [`CookieSeed`](crate::CookieSeed) once.
     pub fn from_config(token: Token, config: DiscordClientConfig) -> Result<Self, DiscordError> {
-        let seed_origin = validate_base_url(&config.base, config.allow_loopback)?;
+        let seed_origin = validate_base_url(&config.base, config.origin_policy)?;
         let transport = build_rest_transport(
             config.token_kind,
             &config.profile,
@@ -375,7 +388,14 @@ impl DiscordClient {
     ) -> Result<Self, DiscordError> {
         Self::from_config(
             token,
-            DiscordClientConfig::for_loopback_test(token_kind, base, max_concurrent_requests),
+            DiscordClientConfig {
+                token_kind,
+                base,
+                origin_policy: BaseOriginPolicy::ProductionOrLoopback,
+                max_concurrent_requests,
+                profile: ClientProfile::default(),
+                transport: HttpTransportConfig::default(),
+            },
         )
     }
 
@@ -903,10 +923,10 @@ fn sanitized_base_for_debug(base: &str) -> String {
     }
 }
 
-/// Validate `base` at client construction and return its canonical cookie seed
-/// origin (`https://discord.com/` in production, or numeric loopback in
-/// loopback test mode). Rejects userinfo, query, and fragment on all modes.
-fn validate_base_url(base: &str, allow_loopback: bool) -> Result<String, DiscordError> {
+/// Validate `base` at client construction according to `policy` and return its
+/// canonical cookie seed origin. Rejects userinfo, query, and fragment under
+/// every policy; `ProductionOnly` and `LoopbackOnly` are mutually exclusive.
+fn validate_base_url(base: &str, policy: BaseOriginPolicy) -> Result<String, DiscordError> {
     let url = reqwest::Url::parse(base)
         .map_err(|_| DiscordError::Transport("invalid base URL".into()))?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -922,11 +942,8 @@ fn validate_base_url(base: &str, allow_loopback: bool) -> Result<String, Discord
     let is_discord_https = url.scheme() == "https"
         && matches!(url.host_str(), Some(h) if h.eq_ignore_ascii_case("discord.com"))
         && matches!(url.port(), None | Some(443));
-    if is_discord_https {
-        return Ok("https://discord.com/".to_string());
-    }
-    if allow_loopback && matches!(url.scheme(), "http" | "https") {
-        if let Some(host) = url.host_str() {
+    let loopback_origin = if matches!(url.scheme(), "http" | "https") {
+        url.host_str().and_then(|host| {
             let unbracketed = host
                 .strip_prefix('[')
                 .and_then(|h| h.strip_suffix(']'))
@@ -934,17 +951,40 @@ fn validate_base_url(base: &str, allow_loopback: bool) -> Result<String, Discord
             let is_numeric_loopback = unbracketed
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
-            if is_numeric_loopback {
-                return Ok(match url.port() {
-                    Some(port) => format!("{}://{host}:{port}/", url.scheme()),
-                    None => format!("{}://{host}/", url.scheme()),
-                });
+            is_numeric_loopback.then(|| match url.port() {
+                Some(port) => format!("{}://{host}:{port}/", url.scheme()),
+                None => format!("{}://{host}/", url.scheme()),
+            })
+        })
+    } else {
+        None
+    };
+
+    match policy {
+        BaseOriginPolicy::ProductionOnly => {
+            if is_discord_https {
+                Ok("https://discord.com/".to_string())
+            } else {
+                Err(DiscordError::Transport(
+                    "base URL must be https://discord.com".into(),
+                ))
+            }
+        }
+        BaseOriginPolicy::LoopbackOnly => loopback_origin.ok_or_else(|| {
+            DiscordError::Transport("loopback test base URL must be numeric loopback".into())
+        }),
+        BaseOriginPolicy::ProductionOrLoopback => {
+            if is_discord_https {
+                Ok("https://discord.com/".to_string())
+            } else if let Some(origin) = loopback_origin {
+                Ok(origin)
+            } else {
+                Err(DiscordError::Transport(
+                    "base URL must be https://discord.com or numeric loopback".into(),
+                ))
             }
         }
     }
-    Err(DiscordError::Transport(
-        "base URL must be https://discord.com".into(),
-    ))
 }
 
 /// Build the canonical request URL from `base`, `path`, and `query`, verifying
@@ -2683,6 +2723,27 @@ mod tests {
                 );
             }
 
+            // Mutually exclusive loopback policy: for_loopback_test MUST reject
+            // the production origin so offline tests can never accidentally point at Discord.
+            for prod_url in [
+                API_BASE,
+                "https://discord.com",
+                "https://discord.com:443/api/v9",
+            ] {
+                assert!(
+                    DiscordClient::from_config(
+                        Token::new(SECRET).unwrap(),
+                        DiscordClientConfig::for_loopback_test(
+                            TokenKind::User,
+                            prod_url.to_string(),
+                            4,
+                        ),
+                    )
+                    .is_err(),
+                    "for_loopback_test must reject production origin {prod_url}"
+                );
+            }
+
             // M2: DiscordClientConfig Debug redacts userinfo, path, query, and fragment.
             let dirty_cfg = DiscordClientConfig::for_loopback_test(
                 TokenKind::User,
@@ -2864,7 +2925,9 @@ mod tests {
                     tokio::spawn(async move { c1.execute(DiscordRequest::GetCurrentUser).await });
 
                 // Wait until 401 headers are on the wire and body is STILL blocked.
-                headers_sent.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), headers_sent.notified())
+                    .await
+                    .expect("timed out waiting for 401 headers");
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while (client.credential_status().rejection.is_none() || holds.holds().is_empty())
                     && Instant::now() < deadline
@@ -2932,74 +2995,92 @@ mod tests {
                 let addr = listener.local_addr().unwrap();
                 let hits = Arc::new(AtomicUsize::new(0));
                 let hits_c = Arc::clone(&hits);
+                let arrivals: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+                let arrivals_c = Arc::clone(&arrivals);
                 let headers_sent = Arc::new(tokio::sync::Notify::new());
                 let headers_sent_c = Arc::clone(&headers_sent);
                 let release_body = Arc::new(tokio::sync::Notify::new());
                 let release_body_c = Arc::clone(&release_body);
 
+                // Accept all 3 connections CONCURRENTLY so if early global 429
+                // enforcement were disabled, `other_route` would be accepted and
+                // recorded immediately while Req 0's 429 body is still stalled.
                 let server = tokio::spawn(async move {
-                    // Attempt 1: 429 with non-UTF-8 unrelated header, ACTUAL duplicate
-                    // Retry-After headers (first 0.25 wins), global scope, stalled body.
-                    let (mut s0, _) = listener.accept().await.unwrap();
-                    hits_c.fetch_add(1, Ordering::SeqCst);
-                    let _ = read_req(&mut s0).await;
-                    let body = br#"{"retry_after":0.25,"global":true}"#;
-                    let mut head = Vec::new();
-                    head.extend_from_slice(b"HTTP/1.1 429 Too Many Requests\r\n");
-                    head.extend_from_slice(b"X-Unrelated-Binary: \xff\xfe\xfd\r\n");
-                    head.extend_from_slice(b"X-RateLimit-Remaining: 0\r\n");
-                    head.extend_from_slice(b"X-RateLimit-Reset-After: 0.25\r\n");
-                    head.extend_from_slice(b"Retry-After: 0.25\r\n");
-                    head.extend_from_slice(b"Retry-After: 99\r\n");
-                    head.extend_from_slice(b"X-RateLimit-Scope: global\r\n");
-                    head.extend_from_slice(
-                        format!(
-                            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    );
-                    s0.write_all(&head).await.unwrap();
-                    s0.flush().await.unwrap();
-                    headers_sent_c.notify_one();
-                    release_body_c.notified().await;
-                    s0.write_all(body).await.unwrap();
-
-                    // Next two requests: retry of /users/@me and delayed other-route /users/@me/guilds.
-                    for _ in 0..2 {
+                    let mut handlers = Vec::new();
+                    for idx in 0..3 {
                         let (mut s, _) = listener.accept().await.unwrap();
-                        hits_c.fetch_add(1, Ordering::SeqCst);
-                        let (path, _) = read_req(&mut s).await;
-                        let resp_body = if path.contains("guilds") {
-                            b"[]".as_slice()
-                        } else {
-                            br#"{"id":"123"}"#.as_slice()
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            resp_body.len()
-                        );
-                        s.write_all(resp.as_bytes()).await.unwrap();
-                        s.write_all(resp_body).await.unwrap();
+                        let arrived_at = Instant::now();
+                        let hit_n = hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        let arrivals_i = Arc::clone(&arrivals_c);
+                        let headers_sent_i = Arc::clone(&headers_sent_c);
+                        let release_body_i = Arc::clone(&release_body_c);
+                        handlers.push(tokio::spawn(async move {
+                            let (path, _) = read_req(&mut s).await;
+                            arrivals_i.lock().unwrap().push((path.clone(), arrived_at));
+                            if idx == 0 && hit_n == 1 {
+                                let body = br#"{"retry_after":0.25,"global":true}"#;
+                                let mut head = Vec::new();
+                                head.extend_from_slice(b"HTTP/1.1 429 Too Many Requests\r\n");
+                                head.extend_from_slice(b"X-Unrelated-Binary: \xff\xfe\xfd\r\n");
+                                head.extend_from_slice(b"X-RateLimit-Remaining: 0\r\n");
+                                head.extend_from_slice(b"X-RateLimit-Reset-After: 0.25\r\n");
+                                head.extend_from_slice(b"Retry-After: 0.25\r\n");
+                                head.extend_from_slice(b"Retry-After: 99\r\n");
+                                head.extend_from_slice(b"X-RateLimit-Scope: global\r\n");
+                                head.extend_from_slice(
+                                    format!(
+                                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                                s.write_all(&head).await.unwrap();
+                                s.flush().await.unwrap();
+                                headers_sent_i.notify_one();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    release_body_i.notified(),
+                                )
+                                .await;
+                                let _ = s.write_all(body).await;
+                            } else {
+                                let resp_body = if path.contains("guilds") {
+                                    b"[]".as_slice()
+                                } else {
+                                    br#"{"id":"123"}"#.as_slice()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    resp_body.len()
+                                );
+                                let _ = s.write_all(resp.as_bytes()).await;
+                                let _ = s.write_all(resp_body).await;
+                            }
+                        }));
+                    }
+                    for h in handlers {
+                        let _ = h.await;
                     }
                 });
 
                 let client = Arc::new(build_client(kind, &format!("http://{addr}"), None, None));
-                let started = Instant::now();
                 let c1 = Arc::clone(&client);
                 let req1 =
                     tokio::spawn(async move { c1.execute(DiscordRequest::GetCurrentUser).await });
 
                 // Wait until 429 headers arrived and body is STILL stalled.
-                headers_sent.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), headers_sent.notified())
+                    .await
+                    .expect("timed out waiting for 429 headers");
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while client.metrics().snapshot().rate_limit_hits == 0 && Instant::now() < deadline
                 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+                let cooldown_marked_at = Instant::now();
 
-                // M5: Probe a DIFFERENT route while req1's 429 body is still stalled;
-                // early global cooldown must hold it off the wire until >= 200ms elapsed.
+                // Probe a DIFFERENT route while req1's 429 body is STILL stalled
+                // and the listener is actively accepting concurrently.
                 let c2 = Arc::clone(&client);
                 let other_route = tokio::spawn(async move {
                     c2.execute(DiscordRequest::ListGuilds {
@@ -3009,26 +3090,41 @@ mod tests {
                     })
                     .await
                 });
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 assert_eq!(
                     hits.load(Ordering::SeqCst),
                     1,
-                    "{kind}: different route must be held by early global 429 cooldown while body is stalled"
+                    "{kind}: different route hit concurrent listener while 429 body was still stalled"
                 );
 
-                // Release req1's body and measure actual elapsed wait across retry.
+                // Release req1's body and verify both post-429 arrivals waited for
+                // the global cooldown independently.
                 release_body.notify_one();
-                let (r1, r2) = tokio::join!(req1, other_route);
-                let elapsed = started.elapsed();
+                let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(req1, other_route)
+                })
+                .await
+                .expect("timed out waiting for 429 retry and other_route");
                 assert_eq!(r1.unwrap().unwrap()["id"], "123");
                 assert!(r2.unwrap().unwrap().is_array());
-                assert!(
-                    elapsed >= Duration::from_millis(200),
-                    "{kind}: expected measured retry wait >= 200ms, got {elapsed:?}"
-                );
                 assert_eq!(hits.load(Ordering::SeqCst), 3);
                 assert_eq!(client.metrics().snapshot().rate_limit_hits, 1);
-                server.await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), server)
+                    .await
+                    .expect("timed out waiting for 429 server")
+                    .unwrap();
+
+                let recorded_arrivals = arrivals.lock().unwrap();
+                assert_eq!(recorded_arrivals.len(), 3);
+                let first_at = recorded_arrivals[0].1;
+                for (path, arrived_at) in &recorded_arrivals[1..] {
+                    let wait_from_first = arrived_at.saturating_duration_since(first_at);
+                    assert!(
+                        wait_from_first >= Duration::from_millis(200),
+                        "{kind}: arrival for {path} happened too early ({wait_from_first:?}, cooldown marked at {:?})",
+                        cooldown_marked_at.saturating_duration_since(first_at)
+                    );
+                }
             }
         }
 
@@ -3711,7 +3807,9 @@ mod tests {
             // 1. Start Req A (gen 0) and wait until it is in flight at the server.
             let c_a = Arc::clone(&client);
             let req_a = tokio::spawn(async move { c_a.execute(messages("100")).await });
-            req_a_arrived.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), req_a_arrived.notified())
+                .await
+                .expect("timed out waiting for Req A");
 
             // 2. Rotate gen 0 -> gen 1 while Req A is in flight.
             assert!(client
@@ -3764,7 +3862,9 @@ mod tests {
             // 5. Start gen-1 request that will get a stale 401 after rotation 1 -> 2.
             let c_401 = Arc::clone(&client);
             let stale_401 = tokio::spawn(async move { c_401.execute(messages("200")).await });
-            stale401_arrived.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), stale401_arrived.notified())
+                .await
+                .expect("timed out waiting for stale 401 request");
 
             assert!(client
                 .credential
@@ -3784,17 +3884,22 @@ mod tests {
                 "stale 401 must not trip credential latch"
             );
 
-            // 6. Start gen-2 request, cancel it mid-flight, rotate 2 -> 3, verify gen-3 works cleanly.
+            // 6. Start gen-2 request, rotate 2 -> 3 while it is in flight, then
+            //    cancel the old gen-2 flight after publication of gen-3 and verify
+            //    gen-3 works cleanly without seeing gen-2 cookies.
             let c_cancel = Arc::clone(&client);
             let cancel_handle =
                 tokio::spawn(async move { c_cancel.execute(messages("300")).await });
-            cancel_arrived.notified().await;
-            cancel_handle.abort();
-            let _ = cancel_handle.await;
+            tokio::time::timeout(Duration::from_secs(5), cancel_arrived.notified())
+                .await
+                .expect("timed out waiting for cancelled gen-2 request");
 
             assert!(client
                 .credential
                 .rotate(2, Token::new("TOKEN_GEN_3").unwrap()));
+            cancel_handle.abort();
+            let _ = cancel_handle.await;
+
             client
                 .execute(DiscordRequest::ListGuilds {
                     limit: 100,
@@ -3807,7 +3912,10 @@ mod tests {
                 .transport
                 .has_cookies_for_test(&format!("{base}/users/@me")));
 
-            server.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("timed out waiting for rotation server")
+                .unwrap();
 
             let log = seen.lock().unwrap();
             // Verify Req B (TOKEN_GEN_1 /users/@me) sent NO old cookie.
