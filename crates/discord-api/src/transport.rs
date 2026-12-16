@@ -36,7 +36,13 @@ pub const BROWSERLEAKS_ECHO_URL: &str = "https://tls.browserleaks.com/json";
 pub const MAX_SPIKE_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Upper bound on decoded bytes read from a successful REST JSON response.
-const MAX_SUCCESS_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SUCCESS_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum raw byte length accepted by [`CookieSeed::parse`] (16 KiB).
+pub const MAX_COOKIE_SEED_BYTES: usize = 16 * 1024;
+
+/// Maximum cookie name=value pairs accepted by [`CookieSeed::parse`].
+pub const MAX_COOKIE_SEED_PAIRS: usize = 64;
 
 /// Which HTTP/TLS transport stack REST requests use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,19 +80,18 @@ impl fmt::Display for HttpTransportKind {
     }
 }
 
-/// Validated `Accept-Language` header override (no CR/LF or control characters).
+/// Validated `Accept-Language` header override (printable ASCII only, no CR/LF,
+/// tabs, or other control characters).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptLanguage(String);
 
 impl AcceptLanguage {
     pub fn parse(raw: &str) -> Result<Self, HttpTransportError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 512
-            || trimmed
-                .bytes()
-                .any(|b| !(b == b'\t' || (0x20..=0x7e).contains(&b)))
-        {
+        if raw.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+            return Err(HttpTransportError::InvalidAcceptLanguage);
+        }
+        let trimmed = raw.trim_matches(' ');
+        if trimmed.is_empty() || trimmed.len() > 512 {
             return Err(HttpTransportError::InvalidAcceptLanguage);
         }
         Ok(Self(trimmed.to_string()))
@@ -97,33 +102,47 @@ impl AcceptLanguage {
     }
 }
 
-/// Redacted in-memory cookie seed parsed from a `Cookie:` header string.
+/// Redacted one-time in-memory cookie seed parsed from a `Cookie:` header string.
 ///
-/// Never renders cookie names or values in `Debug`, `Display`, or errors.
-#[derive(Clone, PartialEq, Eq)]
+/// Intentionally non-`Clone` so a seed is consumed at most once during initial
+/// cookie store construction and cannot be silently replayed across client
+/// reconfiguration. Never renders cookie names or values in `Debug`, `Display`,
+/// or errors.
+#[derive(PartialEq, Eq)]
 pub struct CookieSeed {
     pairs: Vec<(String, String)>,
 }
 
 impl CookieSeed {
     /// Parse a `name=value; name2=value2` cookie string (optionally prefixed
-    /// with `Cookie:`). Rejects control characters, empty input, and malformed
-    /// pairs without echoing any portion of the raw input.
+    /// with `Cookie:`). Enforces strict byte-length (16 KiB) and pair-count
+    /// (64) limits and validates the ASCII alphabet before any slicing,
+    /// without echoing any portion of the raw input.
     pub fn parse(raw: &str) -> Result<Self, HttpTransportError> {
-        if raw
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\r')
+        if raw.len() > MAX_COOKIE_SEED_BYTES {
+            return Err(HttpTransportError::InvalidCookieSeed);
+        }
+        // Validate pure ASCII (printable 0x20..=0x7e plus outer CR/LF) BEFORE
+        // any indexing so multi-byte UTF-8 or control bytes (including NUL and
+        // horizontal tabs) can never panic or slip past.
+        if !raw
+            .bytes()
+            .all(|b| matches!(b, b'\r' | b'\n' | 0x20..=0x7e))
         {
             return Err(HttpTransportError::InvalidCookieSeed);
         }
-        // Only allow trailing/leading line breaks from secret files; embedded
+        // Allow only leading/trailing line breaks from secret files; embedded
         // CR/LF inside the header content is rejected to prevent header smuggling.
-        let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\r' | '\n'));
         if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
             return Err(HttpTransportError::InvalidCookieSeed);
         }
-        let body = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
-            trimmed[7..].trim()
+        let body = if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"cookie:"))
+        {
+            trimmed[7..].trim_matches(' ')
         } else {
             trimmed
         };
@@ -133,15 +152,18 @@ impl CookieSeed {
 
         let mut pairs = Vec::new();
         for segment in body.split(';') {
-            let segment = segment.trim();
+            let segment = segment.trim_matches(' ');
             if segment.is_empty() {
                 continue;
+            }
+            if pairs.len() >= MAX_COOKIE_SEED_PAIRS {
+                return Err(HttpTransportError::InvalidCookieSeed);
             }
             let (name, value) = segment
                 .split_once('=')
                 .ok_or(HttpTransportError::InvalidCookieSeed)?;
-            let name = name.trim();
-            let value = value.trim();
+            let name = name.trim_matches(' ');
+            let value = value.trim_matches(' ');
             if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
                 return Err(HttpTransportError::InvalidCookieSeed);
             }
@@ -162,8 +184,8 @@ impl CookieSeed {
     }
 
     #[cfg(feature = "chromium-transport")]
-    pub(crate) fn pairs(&self) -> &[(String, String)] {
-        &self.pairs
+    pub(crate) fn into_pairs(self) -> Vec<(String, String)> {
+        self.pairs
     }
 }
 
@@ -220,14 +242,16 @@ fn is_valid_cookie_value(value: &str) -> bool {
 }
 
 /// Configuration specific to the Chromium-emulating REST transport.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Intentionally non-`Clone` because `cookie_seed` is a one-time startup seed.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ChromiumTransportConfig {
     pub accept_language: Option<AcceptLanguage>,
     pub cookie_seed: Option<CookieSeed>,
 }
 
 /// Complete HTTP transport configuration bound alongside [`ClientProfile`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub enum HttpTransportConfig {
     #[default]
     Rustls,
@@ -608,13 +632,18 @@ impl TransportBody {
         String::from_utf8_lossy(&body).into_owned()
     }
 
-    /// Read a successful response body as UTF-8 text with a generous safety cap.
+    /// Read a successful response body as UTF-8 text with the default 32 MiB safety cap.
     pub(crate) async fn read_text(self) -> Result<String, DiscordError> {
+        self.read_text_bounded(MAX_SUCCESS_BODY_BYTES).await
+    }
+
+    /// Read a successful response body as strict UTF-8 text up to `max_bytes`.
+    pub(crate) async fn read_text_bounded(self, max_bytes: usize) -> Result<String, DiscordError> {
         let mut body = Vec::new();
         match self {
             Self::Rustls(mut response) => {
                 while let Some(chunk) = response.chunk().await.map_err(reqwest_transport_error)? {
-                    if body.len().saturating_add(chunk.len()) > MAX_SUCCESS_BODY_BYTES {
+                    if body.len().saturating_add(chunk.len()) > max_bytes {
                         return Err(DiscordError::InvalidResponse(
                             "response body exceeded maximum decoded size".to_string(),
                         ));
@@ -628,7 +657,7 @@ impl TransportBody {
                 let mut stream = response.bytes_stream();
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(wreq_transport_error)?;
-                    if body.len().saturating_add(chunk.len()) > MAX_SUCCESS_BODY_BYTES {
+                    if body.len().saturating_add(chunk.len()) > max_bytes {
                         return Err(DiscordError::InvalidResponse(
                             "response body exceeded maximum decoded size".to_string(),
                         ));
@@ -662,6 +691,22 @@ pub(crate) trait RestTransport: Send + Sync {
     fn invalidation_hook(&self) -> Option<Arc<dyn CredentialInvalidationHook>> {
         None
     }
+
+    /// Rebuild transport headers for an updated [`ClientProfile`] while
+    /// preserving any live credential-bound state (such as an existing
+    /// `ChromiumTransport` cookie hub, without replaying any startup seed).
+    fn rebuild_for_profile(
+        &self,
+        token_kind: TokenKind,
+        profile: &ClientProfile,
+    ) -> Result<Arc<dyn RestTransport>, DiscordError>;
+
+    /// Test helper: inspect whether the active cookie store currently has any
+    /// cookies for `uri` (always `false` on `RustlsTransport`).
+    #[cfg(test)]
+    fn has_cookies_for_test(&self, _uri: &str) -> bool {
+        false
+    }
 }
 
 pub(crate) fn reqwest_transport_error(error: reqwest::Error) -> DiscordError {
@@ -673,7 +718,7 @@ pub(crate) fn wreq_transport_error(error: wreq::Error) -> DiscordError {
     DiscordError::Transport(error.without_uri().to_string())
 }
 
-/// Production `reqwest` + `rustls` transport. Redirects are disabled.
+/// Production `reqwest` + `rustls` transport. Redirects and ambient proxies are disabled.
 pub(crate) struct RustlsTransport {
     client: reqwest::Client,
 }
@@ -693,6 +738,7 @@ impl RustlsTransport {
         let client = reqwest::Client::builder()
             .user_agent(profile.user_agent())
             .default_headers(headers)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
@@ -728,15 +774,27 @@ impl RestTransport for RustlsTransport {
             })
         })
     }
+
+    fn rebuild_for_profile(
+        &self,
+        token_kind: TokenKind,
+        profile: &ClientProfile,
+    ) -> Result<Arc<dyn RestTransport>, DiscordError> {
+        if matches!(profile, ClientProfile::Browser(_)) && token_kind == TokenKind::Bot {
+            return Err(DiscordError::ProfileRequiresUserToken);
+        }
+        Ok(Arc::new(Self::new(profile)?))
+    }
 }
 
 /// Validate `(token_kind, profile, transport_config)` together and build the
-/// concrete [`RestTransport`] bound to `base`.
+/// concrete [`RestTransport`], consuming any one-time [`CookieSeed`] scoped to
+/// `seed_origin`.
 pub(crate) fn build_rest_transport(
     token_kind: TokenKind,
     profile: &ClientProfile,
-    transport_config: &HttpTransportConfig,
-    base: &str,
+    transport_config: HttpTransportConfig,
+    seed_origin: &str,
 ) -> Result<Arc<dyn RestTransport>, DiscordError> {
     if matches!(profile, ClientProfile::Browser(_)) && token_kind == TokenKind::Bot {
         return Err(DiscordError::ProfileRequiresUserToken);
@@ -752,12 +810,12 @@ pub(crate) fn build_rest_transport(
             #[cfg(feature = "chromium-transport")]
             {
                 let transport =
-                    chromium_rest::ChromiumTransport::new(fingerprint, chromium_cfg, base)?;
+                    chromium_rest::ChromiumTransport::new(fingerprint, chromium_cfg, seed_origin)?;
                 Ok(Arc::new(transport))
             }
             #[cfg(not(feature = "chromium-transport"))]
             {
-                let _ = (fingerprint, chromium_cfg, base);
+                let _ = (fingerprint, chromium_cfg, seed_origin);
                 Err(DiscordError::TransportConfig(
                     HttpTransportError::FeatureDisabled,
                 ))
@@ -767,7 +825,7 @@ pub(crate) fn build_rest_transport(
 }
 
 // ============================================================================
-// Chromium transport + SensitiveFencedCookieStore (feature = "chromium-transport")
+// Chromium transport + generation-scoped cookie isolation (feature = "chromium-transport")
 // ============================================================================
 
 #[cfg(feature = "chromium-transport")]
@@ -789,45 +847,61 @@ pub(crate) mod chromium_rest {
     use wreq_util::{Emulation, Platform, Profile};
 
     use super::{
-        wreq_transport_error, ChromiumTransportConfig, CookieSeed, HttpTransportKind,
-        RateLimitHeaders, RestTransport, TransportBody, TransportRequest, TransportResponse,
-        CHROMIUM_FETCH_HEADER_ORDER,
+        wreq_transport_error, AcceptLanguage, ChromiumTransportConfig, CookieSeed,
+        HttpTransportError, HttpTransportKind, RateLimitHeaders, RestTransport, TransportBody,
+        TransportRequest, TransportResponse, CHROMIUM_FETCH_HEADER_ORDER,
     };
     use crate::{
-        client::DiscordError,
+        client::{DiscordError, TokenKind},
         client_profile::{BrowserFingerprint, ClientProfile},
         credential::CredentialInvalidationHook,
     };
 
-    struct CookieStoreState {
+    struct GenerationJarState {
         jar: Jar,
-        terminal_purged: bool,
-        current_generation: u64,
-        in_flight_by_gen: HashMap<u64, usize>,
+        invalidated: bool,
     }
 
-    /// In-memory cookie store wrapping `wreq::cookie::Jar` with:
+    /// In-memory cookie jar bound permanently to a single credential generation.
+    ///
+    /// Guarantees:
     /// - zero blocking disk I/O in `set_cookies`,
-    /// - `set_sensitive(true)` on every emitted `Cookie` `HeaderValue`,
-    /// - terminal purge + permanent write fence on HTTP 401 / Gateway 4004,
-    /// - credential-generation purge + stale-in-flight write fencing on rotation.
-    pub(crate) struct SensitiveFencedCookieStore {
-        state: Mutex<CookieStoreState>,
+    /// - `set_sensitive(true)` on every emitted `Cookie` `HeaderValue` (H1 & H2),
+    /// - once invalidated (by rotation or terminal 401/4004 rejection), `jar` is
+    ///   dropped immediately, `cookies()` returns `Cookies::Empty`, and every
+    ///   subsequent `set_cookies()` is a no-op.
+    pub(crate) struct GenerationCookieStore {
+        generation: u64,
+        state: Mutex<GenerationJarState>,
     }
 
-    impl SensitiveFencedCookieStore {
-        pub(crate) fn new(seed: Option<&CookieSeed>, seed_origin: Option<&str>) -> Self {
+    impl GenerationCookieStore {
+        pub(crate) fn new_empty(generation: u64) -> Self {
+            Self {
+                generation,
+                state: Mutex::new(GenerationJarState {
+                    jar: Jar::default(),
+                    invalidated: false,
+                }),
+            }
+        }
+
+        pub(crate) fn new_seeded(
+            generation: u64,
+            seed: Option<CookieSeed>,
+            seed_origin: &str,
+        ) -> Self {
             let jar = Jar::default();
-            if let (Some(seed), Some(origin)) = (seed, seed_origin) {
-                if let Ok(uri) = origin.parse::<Uri>() {
-                    let secure_attr = if origin.starts_with("https://") {
+            if let Some(seed) = seed {
+                if let Ok(uri) = seed_origin.parse::<Uri>() {
+                    let secure_attr = if seed_origin.starts_with("https://") {
                         "; Secure"
                     } else {
                         ""
                     };
                     let values: Vec<HeaderValue> = seed
-                        .pairs()
-                        .iter()
+                        .into_pairs()
+                        .into_iter()
                         .filter_map(|(name, value)| {
                             let mut hdr = HeaderValue::from_str(&format!(
                                 "{name}={value}; Path=/{secure_attr}"
@@ -842,70 +916,30 @@ pub(crate) mod chromium_rest {
                 }
             }
             Self {
-                state: Mutex::new(CookieStoreState {
+                generation,
+                state: Mutex::new(GenerationJarState {
                     jar,
-                    terminal_purged: false,
-                    current_generation: 0,
-                    in_flight_by_gen: HashMap::new(),
+                    invalidated: false,
                 }),
             }
         }
 
-        pub(crate) fn begin_request(self: &Arc<Self>, generation: u64) -> CookieFlightGuard {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            *state.in_flight_by_gen.entry(generation).or_insert(0) += 1;
-            CookieFlightGuard {
-                store: Arc::clone(self),
-                generation,
-            }
+        #[cfg(test)]
+        pub(crate) fn generation(&self) -> u64 {
+            self.generation
         }
 
-        pub(crate) fn purge_terminal(&self) {
+        pub(crate) fn invalidate(&self) {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.terminal_purged = true;
+            state.invalidated = true;
             state.jar = Jar::default();
         }
-
-        pub(crate) fn rotate_generation(&self, new_generation: u64) {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if new_generation > state.current_generation {
-                state.current_generation = new_generation;
-                state.jar = Jar::default();
-            }
-        }
     }
 
-    pub(crate) struct CookieFlightGuard {
-        store: Arc<SensitiveFencedCookieStore>,
-        generation: u64,
-    }
-
-    impl Drop for CookieFlightGuard {
-        fn drop(&mut self) {
-            let mut state = self
-                .store
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(count) = state.in_flight_by_gen.get_mut(&self.generation) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.in_flight_by_gen.remove(&self.generation);
-                }
-            }
-        }
-    }
-
-    impl CookieStore for SensitiveFencedCookieStore {
+    impl CookieStore for GenerationCookieStore {
         fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            // Fail closed: drop Set-Cookie after terminal rejection or while any
-            // request from an older credential generation is still in flight.
-            let stale_in_flight = state
-                .in_flight_by_gen
-                .iter()
-                .any(|(&gen, &count)| gen < state.current_generation && count > 0);
-            if state.terminal_purged || stale_in_flight {
+            if state.invalidated {
                 return;
             }
             state.jar.set_cookies(cookie_headers, uri);
@@ -913,7 +947,7 @@ pub(crate) mod chromium_rest {
 
         fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.terminal_purged {
+            if state.invalidated {
                 return Cookies::Empty;
             }
             match state.jar.cookies(uri, version) {
@@ -933,7 +967,200 @@ pub(crate) mod chromium_rest {
         }
     }
 
-    impl CredentialInvalidationHook for SensitiveFencedCookieStore {
+    struct HubState {
+        current_generation: u64,
+        terminal_purged: bool,
+        profile_revision: u64,
+        active_store: Arc<GenerationCookieStore>,
+        active_client: Option<wreq::Client>,
+    }
+
+    /// Coordinates generation-scoped [`GenerationCookieStore`] instances and
+    /// their bound `wreq::Client`s across credential rotations, terminal
+    /// rejections, and client profile updates.
+    ///
+    /// Because every credential generation has its own [`GenerationCookieStore`]
+    /// and its own `wreq::Client`, and `on_rotated` invalidates the old store
+    /// BEFORE `Credential::rotate` publishes the replacement token:
+    /// - a request with the new authorization can never read the old jar;
+    /// - a paused request holding an older authorization is rejected as
+    ///   `CredentialSuperseded` before sending and can never read or write the
+    ///   new jar;
+    /// - an already-in-flight older request only holds a client bound to its
+    ///   own invalidated `GenerationCookieStore`, so its late `Set-Cookie`
+    ///   headers are dropped and never block legitimate writes/deletions on the
+    ///   new generation's store;
+    /// - `with_client_profile` preserves this hub and its active store without
+    ///   replaying any consumed startup seed.
+    pub(crate) struct ChromiumCookieHub {
+        state: Mutex<HubState>,
+    }
+
+    impl ChromiumCookieHub {
+        pub(crate) fn new(seed: Option<CookieSeed>, seed_origin: &str) -> Self {
+            Self {
+                state: Mutex::new(HubState {
+                    current_generation: 0,
+                    terminal_purged: false,
+                    profile_revision: 0,
+                    active_store: Arc::new(GenerationCookieStore::new_seeded(0, seed, seed_origin)),
+                    active_client: None,
+                }),
+            }
+        }
+
+        fn build_wreq_client(
+            fingerprint: &BrowserFingerprint,
+            accept_language: Option<&AcceptLanguage>,
+            store: Arc<GenerationCookieStore>,
+        ) -> Result<wreq::Client, DiscordError> {
+            let emulation =
+                build_chromium_emulation(fingerprint, accept_language.map(|a| a.as_str()), true)
+                    .map_err(|e| DiscordError::Transport(e.to_string()))?;
+
+            wreq::Client::builder()
+                .emulation(emulation)
+                .cookie_provider(store)
+                .no_proxy()
+                .redirect(wreq::redirect::Policy::none())
+                .retry(wreq::retry::Policy::never())
+                .pool_max_idle_per_host(1)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(wreq_transport_error)
+        }
+
+        fn install_initial_client(
+            &self,
+            fingerprint: &BrowserFingerprint,
+            accept_language: Option<&AcceptLanguage>,
+        ) -> Result<(), DiscordError> {
+            let (store, gen, rev) = {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                (
+                    Arc::clone(&state.active_store),
+                    state.current_generation,
+                    state.profile_revision,
+                )
+            };
+            let client = Self::build_wreq_client(fingerprint, accept_language, store)?;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.terminal_purged
+                && state.current_generation == gen
+                && state.profile_revision == rev
+            {
+                state.active_client = Some(client);
+            }
+            Ok(())
+        }
+
+        fn rebuild_for_profile(
+            &self,
+            fingerprint: &BrowserFingerprint,
+            accept_language: Option<&AcceptLanguage>,
+        ) -> Result<u64, DiscordError> {
+            let (store, gen, rev) = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.profile_revision += 1;
+                state.active_client = None;
+                (
+                    Arc::clone(&state.active_store),
+                    state.current_generation,
+                    state.profile_revision,
+                )
+            };
+            let client = Self::build_wreq_client(fingerprint, accept_language, store)?;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.terminal_purged
+                && state.current_generation == gen
+                && state.profile_revision == rev
+            {
+                state.active_client = Some(client);
+            }
+            Ok(rev)
+        }
+
+        fn checkout_client(
+            &self,
+            generation: u64,
+            profile_revision: u64,
+            fingerprint: &BrowserFingerprint,
+            accept_language: Option<&AcceptLanguage>,
+        ) -> Result<wreq::Client, DiscordError> {
+            let store = {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.terminal_purged {
+                    return Err(DiscordError::Transport(
+                        "credential rejected before send".to_string(),
+                    ));
+                }
+                if generation < state.current_generation {
+                    return Err(DiscordError::CredentialSuperseded { discord_code: None });
+                }
+                if generation > state.current_generation {
+                    return Err(DiscordError::Transport(
+                        "credential generation mismatch".to_string(),
+                    ));
+                }
+                if state.profile_revision == profile_revision {
+                    if let Some(client) = &state.active_client {
+                        return Ok(client.clone());
+                    }
+                }
+                Arc::clone(&state.active_store)
+            };
+            if store.generation != generation {
+                return Err(DiscordError::CredentialSuperseded { discord_code: None });
+            }
+
+            let client = Self::build_wreq_client(fingerprint, accept_language, store)?;
+
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.terminal_purged {
+                return Err(DiscordError::Transport(
+                    "credential rejected before send".to_string(),
+                ));
+            }
+            if generation < state.current_generation {
+                return Err(DiscordError::CredentialSuperseded { discord_code: None });
+            }
+            if state.profile_revision == profile_revision && state.active_client.is_none() {
+                state.active_client = Some(client.clone());
+            }
+            Ok(client)
+        }
+
+        pub(crate) fn purge_terminal(&self) {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.terminal_purged = true;
+            state.active_store.invalidate();
+            state.active_client = None;
+        }
+
+        pub(crate) fn rotate_generation(&self, new_generation: u64) {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.terminal_purged && new_generation > state.current_generation {
+                state.active_store.invalidate();
+                state.current_generation = new_generation;
+                state.active_store = Arc::new(GenerationCookieStore::new_empty(new_generation));
+                state.active_client = None;
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn active_store_for_test(&self) -> Arc<GenerationCookieStore> {
+            Arc::clone(
+                &self
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .active_store,
+            )
+        }
+    }
+
+    impl CredentialInvalidationHook for ChromiumCookieHub {
         fn on_rejected(&self) {
             self.purge_terminal();
         }
@@ -944,40 +1171,28 @@ pub(crate) mod chromium_rest {
     }
 
     /// Production Chromium-emulating REST transport over `wreq` (BoringSSL + HTTP/2).
+    /// Redirects, policy retries, and ambient proxies are disabled.
     pub(crate) struct ChromiumTransport {
-        client: wreq::Client,
-        cookies: Arc<SensitiveFencedCookieStore>,
+        hub: Arc<ChromiumCookieHub>,
+        fingerprint: BrowserFingerprint,
+        accept_language: Option<AcceptLanguage>,
+        profile_revision: u64,
     }
 
     impl ChromiumTransport {
         pub(crate) fn new(
             fingerprint: &BrowserFingerprint,
-            config: &ChromiumTransportConfig,
-            base: &str,
+            config: ChromiumTransportConfig,
+            seed_origin: &str,
         ) -> Result<Self, DiscordError> {
-            let seed_origin = origin_from_base(base);
-            let cookies = Arc::new(SensitiveFencedCookieStore::new(
-                config.cookie_seed.as_ref(),
-                seed_origin.as_deref(),
-            ));
-            let emulation = build_chromium_emulation(
-                fingerprint,
-                config.accept_language.as_ref().map(|a| a.as_str()),
-                true,
-            )
-            .map_err(|e| DiscordError::Transport(e.to_string()))?;
-
-            let client = wreq::Client::builder()
-                .emulation(emulation)
-                .cookie_provider(Arc::clone(&cookies))
-                .redirect(wreq::redirect::Policy::none())
-                .retry(wreq::retry::Policy::never())
-                .pool_max_idle_per_host(1)
-                .pool_idle_timeout(Duration::from_secs(90))
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(wreq_transport_error)?;
-            Ok(Self { client, cookies })
+            let hub = Arc::new(ChromiumCookieHub::new(config.cookie_seed, seed_origin));
+            hub.install_initial_client(fingerprint, config.accept_language.as_ref())?;
+            Ok(Self {
+                hub,
+                fingerprint: fingerprint.clone(),
+                accept_language: config.accept_language,
+                profile_revision: 0,
+            })
         }
     }
 
@@ -993,9 +1208,13 @@ pub(crate) mod chromium_rest {
         {
             Box::pin(async move {
                 let auth = request.authorization.to_wreq_header()?;
-                let _flight = self.cookies.begin_request(request.authorization.generation);
-                let response = self
-                    .client
+                let client = self.hub.checkout_client(
+                    request.authorization.generation,
+                    self.profile_revision,
+                    &self.fingerprint,
+                    self.accept_language.as_ref(),
+                )?;
+                let response = client
                     .get(request.url.as_str())
                     .header(wreq::header::AUTHORIZATION, auth)
                     .send()
@@ -1012,17 +1231,40 @@ pub(crate) mod chromium_rest {
         }
 
         fn invalidation_hook(&self) -> Option<Arc<dyn CredentialInvalidationHook>> {
-            Some(Arc::clone(&self.cookies) as _)
+            Some(Arc::clone(&self.hub) as _)
         }
-    }
 
-    pub(crate) fn origin_from_base(base: &str) -> Option<String> {
-        let parsed = reqwest::Url::parse(base).ok()?;
-        let scheme = parsed.scheme();
-        let host = parsed.host_str()?;
-        match parsed.port() {
-            Some(port) => Some(format!("{scheme}://{host}:{port}/")),
-            None => Some(format!("{scheme}://{host}/")),
+        fn rebuild_for_profile(
+            &self,
+            token_kind: TokenKind,
+            profile: &ClientProfile,
+        ) -> Result<Arc<dyn RestTransport>, DiscordError> {
+            if matches!(profile, ClientProfile::Browser(_)) && token_kind == TokenKind::Bot {
+                return Err(DiscordError::ProfileRequiresUserToken);
+            }
+            let ClientProfile::Browser(fingerprint) = profile else {
+                return Err(DiscordError::TransportConfig(
+                    HttpTransportError::RequiresBrowserProfile,
+                ));
+            };
+            let rev = self
+                .hub
+                .rebuild_for_profile(fingerprint, self.accept_language.as_ref())?;
+            Ok(Arc::new(Self {
+                hub: Arc::clone(&self.hub),
+                fingerprint: fingerprint.clone(),
+                accept_language: self.accept_language.clone(),
+                profile_revision: rev,
+            }))
+        }
+
+        #[cfg(test)]
+        fn has_cookies_for_test(&self, uri: &str) -> bool {
+            let Ok(uri) = uri.parse::<Uri>() else {
+                return false;
+            };
+            let store = self.hub.active_store_for_test();
+            !matches!(store.cookies(&uri, Version::HTTP_11), Cookies::Empty)
         }
     }
 
@@ -1123,8 +1365,8 @@ pub mod chromium_spike {
     use wreq::header::HeaderValue;
 
     use super::{
-        chromium_rest::{build_chromium_emulation, collect_headers, SensitiveFencedCookieStore},
-        HttpTransportError, HttpTransportKind, SpikeDestination, SpikeTarget,
+        chromium_rest::{build_chromium_emulation, collect_headers, GenerationCookieStore},
+        HttpTransportError, HttpTransportKind, SpikeDestination, SpikeTarget, HTTP_TRANSPORT_ENV,
         MAX_SPIKE_RESPONSE_BYTES,
     };
     use crate::client_profile::BrowserFingerprint;
@@ -1323,7 +1565,7 @@ pub mod chromium_spike {
             accept_language_override,
             include_discord_app_headers,
         )?;
-        let cookies = Arc::new(SensitiveFencedCookieStore::new(None, None));
+        let cookies = Arc::new(GenerationCookieStore::new_empty(0));
         let mut builder = wreq::Client::builder()
             .emulation(emulation)
             .cookie_provider(cookies)
@@ -1354,6 +1596,28 @@ pub mod chromium_spike {
     }
 
     pub const SPIKE_USAGE: &str = "Usage: chromium_transport_spike [--transport rustls|chromium] [--with-discord-headers] [--allow-loopback] [peet|browserleaks|URL]";
+
+    /// Parse spike CLI arguments from raw OS strings without panicking or
+    /// echoing non-UTF-8 bytes, unexpected arguments, or invalid selector values.
+    pub fn parse_cli_os_args(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+        env_transport: Option<std::ffi::OsString>,
+    ) -> Result<SpikeCliArgs, String> {
+        let mut utf8_args = Vec::new();
+        for raw in args {
+            let arg = raw
+                .into_string()
+                .map_err(|_| format!("invalid non-UTF-8 argument\n{SPIKE_USAGE}"))?;
+            utf8_args.push(arg);
+        }
+        let env_str = match env_transport {
+            None => None,
+            Some(raw) => Some(raw.into_string().map_err(|_| {
+                format!("invalid non-UTF-8 value in {HTTP_TRANSPORT_ENV}\n{SPIKE_USAGE}")
+            })?),
+        };
+        parse_cli_args(utf8_args, env_str.as_deref())
+    }
 
     /// Parse spike CLI arguments strictly without echoing unexpected arguments
     /// or invalid selector values.
@@ -1602,11 +1866,55 @@ mod tests {
             "bad name=SENTINEL",
             "__dcfduid=a\r\nX-Injected: SENTINEL",
             "__dcfduid=val\x00SENTINEL",
+            "__dcfduid=val\tSENTINEL",
+            // Multi-byte UTF-8 around byte boundary 7 (regression for B2 panic).
+            "value=éSYNTH_ONLY",
+            "é=SYNTH_ONLY",
+            "a=éSYNTH_ONLY",
+            "ab=éSYNTH_ONLY",
+            "abc=éSYNTH_ONLY",
+            "abcd=éSYNTH_ONLY",
+            "abcde=éSYNTH_ONLY",
+            "abcdef=éSYNTH_ONLY",
+            "🍪=SYNTH_ONLY",
         ] {
             let err = CookieSeed::parse(bad).unwrap_err();
             assert_eq!(err, HttpTransportError::InvalidCookieSeed);
-            assert!(!err.to_string().contains("SENTINEL"));
+            let msg = err.to_string();
+            let dbg = format!("{err:?}");
+            assert!(!msg.contains("SENTINEL") && !msg.contains("SYNTH_ONLY"));
+            assert!(!dbg.contains("SENTINEL") && !dbg.contains("SYNTH_ONLY"));
+            assert!(!msg.contains('é') && !dbg.contains('é'));
         }
+
+        // Size limit: 16 KiB exact ok (single pair), 16 KiB + 1 rejected.
+        let exact_max = format!("k={}", "a".repeat(MAX_COOKIE_SEED_BYTES - 2));
+        assert_eq!(exact_max.len(), MAX_COOKIE_SEED_BYTES);
+        assert_eq!(CookieSeed::parse(&exact_max).unwrap().len(), 1);
+        let over_max = format!("k={}", "a".repeat(MAX_COOKIE_SEED_BYTES - 1));
+        assert_eq!(over_max.len(), MAX_COOKIE_SEED_BYTES + 1);
+        assert_eq!(
+            CookieSeed::parse(&over_max).unwrap_err(),
+            HttpTransportError::InvalidCookieSeed
+        );
+
+        // Pair-count limit: 64 pairs ok, 65 pairs rejected.
+        let pairs_64 = (0..MAX_COOKIE_SEED_PAIRS)
+            .map(|i| format!("c{i}=v{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(
+            CookieSeed::parse(&pairs_64).unwrap().len(),
+            MAX_COOKIE_SEED_PAIRS
+        );
+        let pairs_65 = (0..=MAX_COOKIE_SEED_PAIRS)
+            .map(|i| format!("c{i}=v{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(
+            CookieSeed::parse(&pairs_65).unwrap_err(),
+            HttpTransportError::InvalidCookieSeed
+        );
     }
 
     #[test]
@@ -1617,7 +1925,19 @@ mod tests {
                 .as_str(),
             "ja,en-US;q=0.9,en;q=0.8"
         );
-        for bad in ["", "   ", "ja\r\nX-Evil: SENTINEL", "ja\x00SENTINEL"] {
+        for bad in [
+            "",
+            "   ",
+            "ja\r\nX-Evil: SENTINEL",
+            "ja\x00SENTINEL",
+            "ja\n",
+            "\nja",
+            "ja\r",
+            "ja\ten-US",
+            "\tja",
+            "ja\t",
+            "ja,éSENTINEL",
+        ] {
             let err = AcceptLanguage::parse(bad).unwrap_err();
             assert_eq!(err, HttpTransportError::InvalidAcceptLanguage);
             assert!(!err.to_string().contains("SENTINEL"));
@@ -1730,7 +2050,7 @@ mod tests {
         use super::*;
         use crate::client_profile::{BrowserFingerprint, LaunchIds};
         use crate::transport::chromium_spike::{
-            format_spike_summary, parse_cli_args, SpikeClient, SpikeHeaders,
+            format_spike_summary, parse_cli_args, parse_cli_os_args, SpikeClient, SpikeHeaders,
         };
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
@@ -1907,88 +2227,179 @@ mod tests {
                 return;
             };
             let kind_str = std::env::var("DISCORD_API_PROXY_TEST_KIND").unwrap();
+            let mode = std::env::var("DISCORD_API_PROXY_TEST_MODE").unwrap_or_default();
             let kind = HttpTransportKind::from_env_value(Some(&kind_str)).unwrap();
-            let client = SpikeClient::build(kind, &edge_fingerprint(), None, false).unwrap();
-            let target = SpikeTarget::parse_loopback(&url).unwrap();
-            let json = client.get_json(&target).await.unwrap();
-            assert_eq!(json["ok"], true);
+            if mode == "production" {
+                let profile = ClientProfile::Browser(edge_fingerprint());
+                let cfg = match kind {
+                    HttpTransportKind::Rustls => HttpTransportConfig::Rustls,
+                    HttpTransportKind::Chromium => {
+                        HttpTransportConfig::Chromium(ChromiumTransportConfig {
+                            accept_language: None,
+                            cookie_seed: Some(CookieSeed::parse("__dcfduid=PROXY_TEST").unwrap()),
+                        })
+                    }
+                };
+                let parsed = reqwest::Url::parse(&url).unwrap();
+                let origin = format!(
+                    "{}://{}:{}/",
+                    parsed.scheme(),
+                    parsed.host_str().unwrap(),
+                    parsed.port().unwrap()
+                );
+                let transport =
+                    build_rest_transport(TokenKind::User, &profile, cfg, &origin).unwrap();
+                let resp = transport
+                    .send_get(TransportRequest {
+                        url: parsed,
+                        authorization: SensitiveAuthorization::new("SYNTH-TOKEN".to_string(), 0),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status, 200);
+                let text = resp.body.read_text().await.unwrap();
+                assert!(text.contains("\"ok\":true"), "{text}");
+            } else {
+                let client = SpikeClient::build(kind, &edge_fingerprint(), None, false).unwrap();
+                let target = SpikeTarget::parse_loopback(&url).unwrap();
+                let json = client.get_json(&target).await.unwrap();
+                assert_eq!(json["ok"], true);
+            }
         }
 
         #[tokio::test]
-        async fn spike_clients_ignore_ambient_http_proxies_in_subprocess() {
+        async fn spike_and_production_transports_ignore_ambient_http_proxies_in_subprocess() {
             let exe = std::env::current_exe().unwrap();
-            for kind in ["rustls", "chromium"] {
-                let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let proxy_addr = proxy_listener.local_addr().unwrap();
-                let proxy_hits = Arc::new(AtomicUsize::new(0));
-                let proxy_hits_c = Arc::clone(&proxy_hits);
-                let proxy_task = tokio::spawn(async move {
-                    if let Ok((mut s, _)) = proxy_listener.accept().await {
-                        proxy_hits_c.fetch_add(1, Ordering::SeqCst);
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
-                            )
-                            .await;
-                    }
-                });
+            for mode in ["spike", "production"] {
+                for kind in ["rustls", "chromium"] {
+                    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let proxy_addr = proxy_listener.local_addr().unwrap();
+                    let proxy_hits = Arc::new(AtomicUsize::new(0));
+                    let proxy_hits_c = Arc::clone(&proxy_hits);
+                    let proxy_task = tokio::spawn(async move {
+                        if let Ok((mut s, _)) = proxy_listener.accept().await {
+                            proxy_hits_c.fetch_add(1, Ordering::SeqCst);
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                                )
+                                .await;
+                        }
+                    });
 
-                let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let origin_addr = origin_listener.local_addr().unwrap();
-                let origin_hits = Arc::new(AtomicUsize::new(0));
-                let origin_hits_c = Arc::clone(&origin_hits);
-                let origin_task = tokio::spawn(async move {
-                    let (mut s, _) = origin_listener.accept().await.unwrap();
-                    origin_hits_c.fetch_add(1, Ordering::SeqCst);
-                    let _ = read_http1_headers(&mut s).await;
-                    s.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let origin_addr = origin_listener.local_addr().unwrap();
+                    let origin_hits = Arc::new(AtomicUsize::new(0));
+                    let origin_hits_c = Arc::clone(&origin_hits);
+                    let origin_task = tokio::spawn(async move {
+                        let (mut s, _) = origin_listener.accept().await.unwrap();
+                        origin_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_http1_headers(&mut s).await;
+                        s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                        )
+                        .await
+                        .unwrap();
+                    });
+
+                    let exe_clone = exe.clone();
+                    let proxy_url = format!("http://{proxy_addr}");
+                    let origin_url = format!("http://{origin_addr}/direct");
+                    let kind_owned = kind.to_string();
+                    let mode_owned = mode.to_string();
+                    let output = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        tokio::task::spawn_blocking(move || {
+                            std::process::Command::new(&exe_clone)
+                                .args([
+                                    "--exact",
+                                    "transport::tests::chromium_tests::subprocess_proxy_isolation_helper",
+                                ])
+                                .env_remove("NO_PROXY")
+                                .env_remove("no_proxy")
+                                .env("DISCORD_API_PROXY_TEST_URL", &origin_url)
+                                .env("DISCORD_API_PROXY_TEST_KIND", &kind_owned)
+                                .env("DISCORD_API_PROXY_TEST_MODE", &mode_owned)
+                                .env("HTTP_PROXY", &proxy_url)
+                                .env("HTTPS_PROXY", &proxy_url)
+                                .env("http_proxy", &proxy_url)
+                                .env("https_proxy", &proxy_url)
+                                .env("ALL_PROXY", &proxy_url)
+                                .output()
+                        }),
                     )
                     .await
+                    .expect("proxy subprocess timed out")
+                    .unwrap()
                     .unwrap();
-                });
 
-                let exe_clone = exe.clone();
-                let proxy_url = format!("http://{proxy_addr}");
-                let origin_url = format!("http://{origin_addr}/direct");
-                let kind_owned = kind.to_string();
-                let output = tokio::task::spawn_blocking(move || {
-                    std::process::Command::new(&exe_clone)
-                        .args([
-                            "--exact",
-                            "transport::tests::chromium_tests::subprocess_proxy_isolation_helper",
-                        ])
-                        .env("DISCORD_API_PROXY_TEST_URL", &origin_url)
-                        .env("DISCORD_API_PROXY_TEST_KIND", &kind_owned)
-                        .env("HTTP_PROXY", &proxy_url)
-                        .env("HTTPS_PROXY", &proxy_url)
-                        .env("http_proxy", &proxy_url)
-                        .env("https_proxy", &proxy_url)
-                        .env("ALL_PROXY", &proxy_url)
+                    assert!(
+                        output.status.success(),
+                        "subprocess ({mode}/{kind}) failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    tokio::time::timeout(Duration::from_secs(5), origin_task)
+                        .await
+                        .expect("origin listener timed out")
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    assert_eq!(
+                        proxy_hits.load(Ordering::SeqCst),
+                        0,
+                        "{mode}/{kind} must not contact ambient HTTP_PROXY"
+                    );
+                    assert_eq!(
+                        origin_hits.load(Ordering::SeqCst),
+                        1,
+                        "{mode}/{kind} must reach direct loopback origin"
+                    );
+                    proxy_task.abort();
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn cli_os_args_reject_non_utf8_without_panicking_or_echoing_bytes() {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let bad_arg = OsString::from_vec(b"SENTINEL_\xff_NONUTF8".to_vec());
+            let err = parse_cli_os_args([OsString::from("--transport"), bad_arg.clone()], None)
+                .unwrap_err();
+            assert!(!err.contains("SENTINEL"), "non-UTF-8 arg leaked: {err}");
+            assert!(!err.contains("NONUTF8"), "non-UTF-8 arg leaked: {err}");
+
+            let err = parse_cli_os_args(std::iter::empty(), Some(bad_arg)).unwrap_err();
+            assert!(!err.contains("SENTINEL"), "non-UTF-8 env leaked: {err}");
+
+            // If the example binary is built in target/debug/examples, also invoke it
+            // directly with invalid UTF-8 argv bytes to verify end-to-end exit + stderr.
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(example) = exe
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.join("examples").join("chromium_transport_spike"))
+                    .filter(|p| p.is_file())
+                {
+                    let bad_argv = OsString::from_vec(b"SENTINEL_\xff_ARGV".to_vec());
+                    let out = std::process::Command::new(example)
+                        .arg(OsString::from("--transport"))
+                        .arg(bad_argv)
                         .output()
-                })
-                .await
-                .unwrap()
-                .unwrap();
-
-                assert!(
-                    output.status.success(),
-                    "subprocess ({kind}) failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                origin_task.await.unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(
-                    proxy_hits.load(Ordering::SeqCst),
-                    0,
-                    "{kind} must not contact ambient HTTP_PROXY"
-                );
-                assert_eq!(
-                    origin_hits.load(Ordering::SeqCst),
-                    1,
-                    "{kind} must reach direct loopback origin"
-                );
-                proxy_task.abort();
+                        .unwrap();
+                    assert!(
+                        !out.status.success(),
+                        "example must exit non-zero on non-UTF-8 arg"
+                    );
+                    assert!(
+                        !out.stdout.windows(8).any(|w| w == b"SENTINEL")
+                            && !out.stderr.windows(8).any(|w| w == b"SENTINEL")
+                            && !out.stderr.contains(&0xff),
+                        "example leaked non-UTF-8 sentinel: stderr={:?}",
+                        out.stderr
+                    );
+                }
             }
         }
 
@@ -2460,23 +2871,23 @@ mod tests {
         }
 
         #[test]
-        fn sensitive_fenced_cookie_store_marks_sensitive_and_fences_stale_writes() {
-            use crate::transport::chromium_rest::SensitiveFencedCookieStore;
+        fn generation_cookie_hub_marks_sensitive_and_isolates_generations_and_terminal_purge() {
+            use crate::transport::chromium_rest::ChromiumCookieHub;
             use wreq::cookie::{CookieStore, Cookies};
 
             let seed = CookieSeed::parse("__dcfduid=s1; __sdcfduid=s2").unwrap();
-            let store = Arc::new(SensitiveFencedCookieStore::new(
-                Some(&seed),
-                Some("http://127.0.0.1:8080/"),
-            ));
+            let hub = Arc::new(ChromiumCookieHub::new(Some(seed), "http://127.0.0.1:8080/"));
             let uri: wreq::Uri = "http://127.0.0.1:8080/api/v9/users/@me".parse().unwrap();
 
+            let gen0 = hub.active_store_for_test();
+            assert_eq!(gen0.generation(), 0);
+
             // Both H1 Compressed and H2 Uncompressed values must have is_sensitive() == true.
-            match store.cookies(&uri, wreq::Version::HTTP_11) {
+            match gen0.cookies(&uri, wreq::Version::HTTP_11) {
                 Cookies::Compressed(val) => assert!(val.is_sensitive()),
                 other => panic!("expected compressed H1 cookies, got {other:?}"),
             }
-            match store.cookies(&uri, wreq::Version::HTTP_2) {
+            match gen0.cookies(&uri, wreq::Version::HTTP_2) {
                 Cookies::Uncompressed(vals) => {
                     assert_eq!(vals.len(), 2);
                     assert!(vals.iter().all(|v| v.is_sensitive()));
@@ -2484,43 +2895,145 @@ mod tests {
                 other => panic!("expected uncompressed H2 cookies, got {other:?}"),
             }
 
-            // Simulate request from gen 0 still in flight when token rotates to gen 1.
-            let old_flight = store.begin_request(0);
-            store.rotate_generation(1);
+            // Rotate gen 0 -> gen 1: gen0 is invalidated immediately, gen1 starts empty.
+            hub.rotate_generation(1);
+            let gen1 = hub.active_store_for_test();
+            assert_eq!(gen1.generation(), 1);
             assert!(matches!(
-                store.cookies(&uri, wreq::Version::HTTP_11),
+                gen0.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Empty
+            ));
+            assert!(matches!(
+                gen1.cookies(&uri, wreq::Version::HTTP_11),
                 Cookies::Empty
             ));
 
-            // Stale Set-Cookie arriving while gen 0 is in flight must be dropped.
+            // Late Set-Cookie on gen0 is dropped and never affects gen1, while gen1
+            // accepts legitimate writes and Max-Age=0 deletions immediately.
             let stale = wreq::header::HeaderValue::from_static("__dcfduid=stale; Path=/");
-            store.set_cookies(&mut std::iter::once(&stale), &uri);
+            gen0.set_cookies(&mut std::iter::once(&stale), &uri);
             assert!(matches!(
-                store.cookies(&uri, wreq::Version::HTTP_11),
+                gen0.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Empty
+            ));
+            assert!(matches!(
+                gen1.cookies(&uri, wreq::Version::HTTP_11),
                 Cookies::Empty
             ));
 
-            // Once gen 0 finishes, gen 1 accepts fresh cookies again.
-            drop(old_flight);
             let fresh = wreq::header::HeaderValue::from_static("__dcfduid=fresh; Path=/");
-            store.set_cookies(&mut std::iter::once(&fresh), &uri);
-            assert!(matches!(
-                store.cookies(&uri, wreq::Version::HTTP_11),
-                Cookies::Compressed(_)
-            ));
+            gen1.set_cookies(&mut std::iter::once(&fresh), &uri);
+            match gen1.cookies(&uri, wreq::Version::HTTP_11) {
+                Cookies::Compressed(val) => {
+                    assert!(val.is_sensitive());
+                    assert_eq!(val.to_str().unwrap(), "__dcfduid=fresh");
+                }
+                other => panic!("expected gen1 fresh cookie, got {other:?}"),
+            }
+            // Stale write to gen0 still cannot overwrite or pollute gen1.
+            gen0.set_cookies(&mut std::iter::once(&stale), &uri);
+            match gen1.cookies(&uri, wreq::Version::HTTP_11) {
+                Cookies::Compressed(val) => assert_eq!(val.to_str().unwrap(), "__dcfduid=fresh"),
+                other => panic!("expected gen1 untouched, got {other:?}"),
+            }
 
             // Terminal purge permanently clears and fences all future writes.
-            store.purge_terminal();
+            hub.purge_terminal();
             assert!(matches!(
-                store.cookies(&uri, wreq::Version::HTTP_11),
+                gen1.cookies(&uri, wreq::Version::HTTP_11),
                 Cookies::Empty
             ));
             let post_reject = wreq::header::HeaderValue::from_static("__dcfduid=late; Path=/");
-            store.set_cookies(&mut std::iter::once(&post_reject), &uri);
+            gen1.set_cookies(&mut std::iter::once(&post_reject), &uri);
             assert!(matches!(
-                store.cookies(&uri, wreq::Version::HTTP_11),
+                gen1.cookies(&uri, wreq::Version::HTTP_11),
                 Cookies::Empty
             ));
+        }
+
+        #[tokio::test]
+        async fn transport_body_enforces_exact_success_limit_and_strict_utf8_on_both_backends() {
+            const CAP: usize = 64;
+            for kind in [HttpTransportKind::Rustls, HttpTransportKind::Chromium] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    // 1: exact CAP bytes valid UTF-8 -> Ok
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_http1_headers(&mut s1).await;
+                    let exact = "a".repeat(CAP);
+                    let resp1 = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {CAP}\r\nConnection: close\r\n\r\n{exact}"
+                    );
+                    s1.write_all(resp1.as_bytes()).await.unwrap();
+
+                    // 2: CAP + 1 bytes -> Err(InvalidResponse)
+                    let (mut s2, _) = listener.accept().await.unwrap();
+                    let _ = read_http1_headers(&mut s2).await;
+                    let over = "b".repeat(CAP + 1);
+                    let resp2 = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{over}",
+                        CAP + 1
+                    );
+                    let _ = s2.write_all(resp2.as_bytes()).await;
+
+                    // 3: invalid UTF-8 bytes -> Err(InvalidResponse)
+                    let (mut s3, _) = listener.accept().await.unwrap();
+                    let _ = read_http1_headers(&mut s3).await;
+                    s3.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\xff\xfe\xfd\xfc",
+                    )
+                    .await
+                    .unwrap();
+                });
+
+                let profile = ClientProfile::Browser(edge_fingerprint());
+                let cfg = match kind {
+                    HttpTransportKind::Rustls => HttpTransportConfig::Rustls,
+                    HttpTransportKind::Chromium => {
+                        HttpTransportConfig::Chromium(ChromiumTransportConfig::default())
+                    }
+                };
+                let origin = format!("http://{addr}/");
+                let transport =
+                    build_rest_transport(TokenKind::User, &profile, cfg, &origin).unwrap();
+                let url = reqwest::Url::parse(&format!("http://{addr}/t")).unwrap();
+
+                let r1 = transport
+                    .send_get(TransportRequest {
+                        url: url.clone(),
+                        authorization: SensitiveAuthorization::new("SYNTH".to_string(), 0),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(r1.body.read_text_bounded(CAP).await.unwrap().len(), CAP);
+
+                let r2 = transport
+                    .send_get(TransportRequest {
+                        url: url.clone(),
+                        authorization: SensitiveAuthorization::new("SYNTH".to_string(), 0),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    r2.body.read_text_bounded(CAP).await,
+                    Err(DiscordError::InvalidResponse(_))
+                ));
+
+                let r3 = transport
+                    .send_get(TransportRequest {
+                        url,
+                        authorization: SensitiveAuthorization::new("SYNTH".to_string(), 0),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    r3.body.read_text_bounded(CAP).await,
+                    Err(DiscordError::InvalidResponse(_))
+                ));
+
+                server.await.unwrap();
+            }
         }
 
         async fn read_h2_frame(stream: &mut tokio::net::TcpStream) -> (u8, u8, u32, Vec<u8>) {

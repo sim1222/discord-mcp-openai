@@ -209,15 +209,19 @@ impl Credential {
     /// A token already superseded by a rotation trips nothing: the current
     /// token is not judged by an answer to the old one.
     pub(crate) fn reject(&self, generation: u64, via: RejectionEvidence) -> Verdict {
-        // The slot guard orders this against `rotate`; only the log waits for its release.
+        // The slot guard orders this against `rotate`; notify the invalidation
+        // hook while holding the guard so cookie purge completes before any
+        // concurrent caller can observe a race with rotation.
         let slot = self.read_slot();
         let tripped = (slot.generation == generation)
             .then(|| CredentialRejection { at: now(), via })
             .filter(|rejection| self.rejection.set(rejection.clone()).is_ok());
+        if tripped.is_some() {
+            self.notify_rejected();
+        }
         drop(slot);
         match (tripped, self.rejection.get()) {
             (Some(rejection), _) => {
-                self.notify_rejected();
                 log_rejection(&rejection.via);
                 Verdict::Tripped(rejection)
             }
@@ -240,12 +244,15 @@ impl Credential {
         {
             return false;
         }
+        let new_generation = slot.generation + 1;
+        // Advance/invalidate attached cookie state BEFORE publishing the
+        // replacement token so no reader of `active()` can pair the new token
+        // with the previous generation's cookie jar.
+        self.notify_rotated(new_generation);
         slot.token = replacement;
-        slot.generation += 1;
-        let new_generation = slot.generation;
+        slot.generation = new_generation;
         slot.rotated_at = Some(now());
         drop(slot);
-        self.notify_rotated(new_generation);
         warn!(
             "Discord issued a replacement token at Gateway READY and it is now in use; \
              the token from the secret file is superseded and a restart will reuse it. \

@@ -46,5 +46,5 @@ pub use rate_limit::RequestPriority;
 pub use request_budget::{RequestBudget, RequestBudgetConfig};
 pub use transport::{
     AcceptLanguage, ChromiumTransportConfig, CookieSeed, HttpTransportConfig, HttpTransportError,
-    HttpTransportKind, HTTP_TRANSPORT_ENV,
+    HttpTransportKind, HTTP_TRANSPORT_ENV, MAX_COOKIE_SEED_BYTES, MAX_COOKIE_SEED_PAIRS,
 };

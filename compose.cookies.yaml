@@ -1,0 +1,19 @@
+# Opt-in Compose overlay mounting the reader-only Discord cookie seed secret.
+#
+# Usage (requires DISCORD_READER_CARGO_FEATURES=chromium-transport,
+# DISCORD_HTTP_TRANSPORT=chromium, DISCORD_CLIENT_PROFILE=browser, and
+# DISCORD_GATEWAY_OBSERVATION=disabled):
+#
+#   docker compose -f docker-compose.yaml -f compose.cookies.yaml up -d --build
+#
+# Default `docker-compose.yaml` keeps zero dependency on `./secrets/discord_cookies`.
+services:
+  discord-reader:
+    secrets:
+      - discord_cookies
+    environment:
+      DISCORD_COOKIES_FILE: /run/secrets/discord_cookies
+
+secrets:
+  discord_cookies:
+    file: ./secrets/discord_cookies

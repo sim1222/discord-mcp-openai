@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use discord_api::{
     client_profile::{BrowserFingerprint, LaunchIds},
     transport::{
-        chromium_spike::{format_spike_summary, parse_cli_args, SpikeClient, SPIKE_USAGE},
+        chromium_spike::{format_spike_summary, parse_cli_os_args, SpikeClient, SPIKE_USAGE},
         HTTP_TRANSPORT_ENV,
     },
 };
@@ -21,8 +21,10 @@ const EDGE_148_LINUX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let env_val = std::env::var(HTTP_TRANSPORT_ENV).ok();
-    let parsed = match parse_cli_args(std::env::args().skip(1), env_val.as_deref()) {
+    let parsed = match parse_cli_os_args(
+        std::env::args_os().skip(1),
+        std::env::var_os(HTTP_TRANSPORT_ENV),
+    ) {
         Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("error: {msg}");
