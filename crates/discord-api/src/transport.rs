@@ -1,13 +1,29 @@
-//! HTTP transport selection and Phase 1 Chromium-emulation spike.
+//! HTTP transport selection, crate-private REST transport abstraction,
+//! Chromium-emulating transport (`wreq`), and the Phase 1 spike.
 //!
-//! Phase 1 keeps `DiscordClient` on `rustls` by default. `chromium_spike` is
-//! compiled only when the `chromium-transport` feature is enabled, accepts only
-//! a closed set of public echo endpoints (plus explicitly gated loopback test
-//! endpoints), disables redirects on both stacks, and bounds response reads.
+//! Security and isolation invariants:
+//! - [`RestTransport`] is `pub(crate)` and GET-only by construction (no HTTP
+//!   method field exists on [`TransportRequest`]).
+//! - Redirects are explicitly disabled (`Policy::none()`) on both
+//!   [`RustlsTransport`] and [`ChromiumTransport`].
+//! - `Authorization` and every emitted `Cookie` header are marked sensitive
+//!   (`set_sensitive(true)`), [`CookieSeed`] redacts itself in `Debug` and
+//!   `Display`, and every transport error strips its URL/URI.
+//! - Error bodies on all non-2xx statuses are read via bounded streaming
+//!   decoded-byte collection; status lines and rate-limit headers are returned
+//!   promptly without blocking disk I/O or fallible conversion of unrelated
+//!   response headers.
 
-use std::fmt;
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
-/// Environment variable selecting the REST HTTP transport once wired in phase 2.
+use crate::{
+    client::{DiscordError, TokenKind},
+    client_profile::ClientProfile,
+    credential::CredentialInvalidationHook,
+    rate_limit::MAX_COOLDOWN,
+};
+
+/// Environment variable selecting the REST HTTP transport.
 pub const HTTP_TRANSPORT_ENV: &str = "DISCORD_HTTP_TRANSPORT";
 
 /// Approved public echo endpoint: TrackMe / peet.ws.
@@ -18,6 +34,9 @@ pub const BROWSERLEAKS_ECHO_URL: &str = "https://tls.browserleaks.com/json";
 
 /// Maximum decoded bytes read from a single spike response.
 pub const MAX_SPIKE_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Upper bound on decoded bytes read from a successful REST JSON response.
+const MAX_SUCCESS_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Which HTTP/TLS transport stack REST requests use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,12 +57,13 @@ impl HttpTransportKind {
     }
 
     /// Parse `DISCORD_HTTP_TRANSPORT` (case-insensitive; unset or empty defaults to `rustls`).
+    /// Never retains or echoes raw invalid input.
     pub fn from_env_value(raw: Option<&str>) -> Result<Self, HttpTransportError> {
         let normalized = raw.map(str::trim).filter(|s| !s.is_empty());
         match normalized.map(str::to_ascii_lowercase).as_deref() {
             None | Some("rustls") => Ok(Self::Rustls),
             Some("chromium") => Ok(Self::Chromium),
-            Some(other) => Err(HttpTransportError::InvalidKind(other.to_string())),
+            Some(_) => Err(HttpTransportError::InvalidKind),
         }
     }
 }
@@ -51,6 +71,175 @@ impl HttpTransportKind {
 impl fmt::Display for HttpTransportKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// Validated `Accept-Language` header override (no CR/LF or control characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptLanguage(String);
+
+impl AcceptLanguage {
+    pub fn parse(raw: &str) -> Result<Self, HttpTransportError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 512
+            || trimmed
+                .bytes()
+                .any(|b| !(b == b'\t' || (0x20..=0x7e).contains(&b)))
+        {
+            return Err(HttpTransportError::InvalidAcceptLanguage);
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Redacted in-memory cookie seed parsed from a `Cookie:` header string.
+///
+/// Never renders cookie names or values in `Debug`, `Display`, or errors.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CookieSeed {
+    pairs: Vec<(String, String)>,
+}
+
+impl CookieSeed {
+    /// Parse a `name=value; name2=value2` cookie string (optionally prefixed
+    /// with `Cookie:`). Rejects control characters, empty input, and malformed
+    /// pairs without echoing any portion of the raw input.
+    pub fn parse(raw: &str) -> Result<Self, HttpTransportError> {
+        if raw
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\r')
+        {
+            return Err(HttpTransportError::InvalidCookieSeed);
+        }
+        // Only allow trailing/leading line breaks from secret files; embedded
+        // CR/LF inside the header content is rejected to prevent header smuggling.
+        let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+            return Err(HttpTransportError::InvalidCookieSeed);
+        }
+        let body = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+            trimmed[7..].trim()
+        } else {
+            trimmed
+        };
+        if body.is_empty() {
+            return Err(HttpTransportError::InvalidCookieSeed);
+        }
+
+        let mut pairs = Vec::new();
+        for segment in body.split(';') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            let (name, value) = segment
+                .split_once('=')
+                .ok_or(HttpTransportError::InvalidCookieSeed)?;
+            let name = name.trim();
+            let value = value.trim();
+            if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
+                return Err(HttpTransportError::InvalidCookieSeed);
+            }
+            pairs.push((name.to_string(), value.to_string()));
+        }
+        if pairs.is_empty() {
+            return Err(HttpTransportError::InvalidCookieSeed);
+        }
+        Ok(Self { pairs })
+    }
+
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    #[cfg(feature = "chromium-transport")]
+    pub(crate) fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+}
+
+impl fmt::Debug for CookieSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CookieSeed([REDACTED; {} cookies])", self.pairs.len())
+    }
+}
+
+impl fmt::Display for CookieSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    // RFC 6265 / RFC 9110 token characters.
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_cookie_value(value: &str) -> bool {
+    // Allow non-empty RFC 6265 cookie-octets (plus optional surrounding quotes).
+    let inner = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value);
+    !inner.is_empty()
+        && inner.bytes().all(|b| {
+            matches!(
+                b,
+                0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E
+            )
+        })
+}
+
+/// Configuration specific to the Chromium-emulating REST transport.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChromiumTransportConfig {
+    pub accept_language: Option<AcceptLanguage>,
+    pub cookie_seed: Option<CookieSeed>,
+}
+
+/// Complete HTTP transport configuration bound alongside [`ClientProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HttpTransportConfig {
+    #[default]
+    Rustls,
+    Chromium(ChromiumTransportConfig),
+}
+
+impl HttpTransportConfig {
+    pub fn kind(&self) -> HttpTransportKind {
+        match self {
+            Self::Rustls => HttpTransportKind::Rustls,
+            Self::Chromium(_) => HttpTransportKind::Chromium,
+        }
     }
 }
 
@@ -99,7 +288,8 @@ impl SpikeDestination {
 /// A validated, canonical destination parsed once via `reqwest::Url`.
 ///
 /// The spike always dispatches the canonical URL stored here rather than
-/// re-parsing raw input.
+/// re-parsing raw input. Loopback targets accept numeric loopback literals
+/// (`127.0.0.1`, `[::1]`) only so DNS resolution cannot redirect traffic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpikeTarget {
     destination: SpikeDestination,
@@ -126,44 +316,19 @@ impl SpikeTarget {
     /// host/path outside the closed allowlist.
     pub fn parse_echo(raw: &str) -> Result<Self, HttpTransportError> {
         let parsed = parse_without_userinfo(raw)?;
-        if parsed.scheme() != "https"
-            || parsed.port().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err(HttpTransportError::DestinationNotAllowed);
-        }
-        let host = parsed
-            .host_is_allowed_echo_domain()
-            .ok_or(HttpTransportError::DestinationNotAllowed)?;
-        match (host.as_str(), parsed.path()) {
-            ("tls.peet.ws", "/api/all") => Ok(Self {
-                destination: SpikeDestination::PeetWs,
-                url: parsed,
-            }),
-            ("tls.browserleaks.com", "/json") => Ok(Self {
-                destination: SpikeDestination::BrowserLeaks,
-                url: parsed,
-            }),
-            _ => Err(HttpTransportError::DestinationNotAllowed),
-        }
+        classify_echo(parsed).ok_or(HttpTransportError::DestinationNotAllowed)
     }
 
-    /// Parse and validate a literal loopback test endpoint (`127.0.0.1`, `[::1]`,
-    /// or `localhost` on `http` or `https`, with no userinfo).
+    /// Parse and validate a numeric loopback test endpoint (`127.0.0.1` or
+    /// `[::1]` on `http` or `https`, with no userinfo). DNS names such as
+    /// `localhost` are rejected so peer resolution is unambiguous.
     pub fn parse_loopback(raw: &str) -> Result<Self, HttpTransportError> {
         let parsed = parse_without_userinfo(raw)?;
-        if !matches!(parsed.scheme(), "http" | "https") || !parsed.host_is_literal_loopback() {
-            return Err(HttpTransportError::DestinationNotAllowed);
-        }
-        Ok(Self {
-            destination: SpikeDestination::Loopback,
-            url: parsed,
-        })
+        classify_numeric_loopback(parsed).ok_or(HttpTransportError::DestinationNotAllowed)
     }
 
-    /// Parse a target against the closed echo allowlist, optionally also
-    /// permitting literal loopback endpoints for local testing.
+    /// Parse a target once against the closed echo allowlist, optionally also
+    /// permitting numeric loopback endpoints for local testing.
     pub fn parse(raw: &str, allow_loopback: bool) -> Result<Self, HttpTransportError> {
         let trimmed = raw.trim();
         match trimmed.to_ascii_lowercase().as_str() {
@@ -171,13 +336,16 @@ impl SpikeTarget {
             "browserleaks" => return Ok(Self::browser_leaks()),
             _ => {}
         }
-        match Self::parse_echo(trimmed) {
-            Ok(target) => Ok(target),
-            Err(HttpTransportError::DestinationNotAllowed) if allow_loopback => {
-                Self::parse_loopback(trimmed)
-            }
-            Err(err) => Err(err),
+        let parsed = parse_without_userinfo(trimmed)?;
+        if let Some(echo) = classify_echo(parsed.clone()) {
+            return Ok(echo);
         }
+        if allow_loopback {
+            if let Some(loopback) = classify_numeric_loopback(parsed) {
+                return Ok(loopback);
+            }
+        }
+        Err(HttpTransportError::DestinationNotAllowed)
     }
 
     pub fn destination(&self) -> SpikeDestination {
@@ -201,12 +369,52 @@ fn parse_without_userinfo(raw: &str) -> Result<reqwest::Url, HttpTransportError>
     Ok(parsed)
 }
 
-/// Errors from transport selection or the Phase 1 spike.
-/// Never echoes raw input URLs, userinfo, or credentials.
+fn classify_echo(parsed: reqwest::Url) -> Option<SpikeTarget> {
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_is_allowed_echo_domain()?;
+    match (host.as_str(), parsed.path()) {
+        ("tls.peet.ws", "/api/all") => Some(SpikeTarget {
+            destination: SpikeDestination::PeetWs,
+            url: parsed,
+        }),
+        ("tls.browserleaks.com", "/json") => Some(SpikeTarget {
+            destination: SpikeDestination::BrowserLeaks,
+            url: parsed,
+        }),
+        _ => None,
+    }
+}
+
+fn classify_numeric_loopback(parsed: reqwest::Url) -> Option<SpikeTarget> {
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.host_is_numeric_loopback() {
+        return None;
+    }
+    Some(SpikeTarget {
+        destination: SpikeDestination::Loopback,
+        url: parsed,
+    })
+}
+
+/// Errors from transport selection, configuration, or the Phase 1 spike.
+/// Never echoes raw input URLs, userinfo, invalid selectors, or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HttpTransportError {
-    #[error("{HTTP_TRANSPORT_ENV} must be `rustls` or `chromium`, got {0:?}")]
-    InvalidKind(String),
+    #[error("{HTTP_TRANSPORT_ENV} must be `rustls` or `chromium`")]
+    InvalidKind,
+    #[error("chromium HTTP transport requires building with the `chromium-transport` feature")]
+    FeatureDisabled,
+    #[error("the chromium HTTP transport requires the browser client profile")]
+    RequiresBrowserProfile,
+    #[error("accept-language override is empty or contains invalid characters")]
+    InvalidAcceptLanguage,
+    #[error("cookie seed is empty or malformed")]
+    InvalidCookieSeed,
     #[error("spike target is not a valid URL")]
     InvalidUrl,
     #[error("spike target must not contain URL userinfo")]
@@ -221,26 +429,22 @@ pub enum HttpTransportError {
 
 trait UrlHostExt {
     fn host_is_allowed_echo_domain(&self) -> Option<String>;
-    fn host_is_literal_loopback(&self) -> bool;
+    fn host_is_numeric_loopback(&self) -> bool;
 }
 
 impl UrlHostExt for reqwest::Url {
     fn host_is_allowed_echo_domain(&self) -> Option<String> {
         let host = self.host_str()?;
-        // Reject IP literals for public echo endpoints.
         if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
             return None;
         }
         Some(host.to_ascii_lowercase())
     }
 
-    fn host_is_literal_loopback(&self) -> bool {
+    fn host_is_numeric_loopback(&self) -> bool {
         let Some(host) = self.host_str() else {
             return false;
         };
-        if host.eq_ignore_ascii_case("localhost") {
-            return true;
-        }
         let unbracketed = host
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
@@ -251,26 +455,618 @@ impl UrlHostExt for reqwest::Url {
     }
 }
 
+// ============================================================================
+// Crate-private REST transport abstraction (Phase 2a)
+// ============================================================================
+
+/// Authorization header value plus credential generation for one REST attempt.
+/// Never renders the token in `Debug`.
+pub(crate) struct SensitiveAuthorization {
+    raw: String,
+    pub(crate) generation: u64,
+}
+
+impl SensitiveAuthorization {
+    pub(crate) fn new(raw: String, generation: u64) -> Self {
+        Self { raw, generation }
+    }
+
+    pub(crate) fn to_reqwest_header(&self) -> Result<reqwest::header::HeaderValue, DiscordError> {
+        let mut value = reqwest::header::HeaderValue::from_str(&self.raw)
+            .map_err(|_| DiscordError::MalformedToken)?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
+    #[cfg(feature = "chromium-transport")]
+    pub(crate) fn to_wreq_header(&self) -> Result<wreq::header::HeaderValue, DiscordError> {
+        let mut value = wreq::header::HeaderValue::from_str(&self.raw)
+            .map_err(|_| DiscordError::MalformedToken)?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+}
+
+impl fmt::Debug for SensitiveAuthorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SensitiveAuthorization")
+            .field("value", &"[REDACTED]")
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// A read-only GET request handed to [`RestTransport`].
+/// No HTTP method field exists: GET-only is enforced by construction.
+pub(crate) struct TransportRequest {
+    pub(crate) url: reqwest::Url,
+    pub(crate) authorization: SensitiveAuthorization,
+}
+
+/// Rate-limit metadata extracted case-insensitively from response headers
+/// without touching unrelated headers or copying `Set-Cookie`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RateLimitHeaders {
+    pub(crate) remaining: Option<u32>,
+    pub(crate) reset_after: Option<Duration>,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) bucket: Option<String>,
+    pub(crate) global: bool,
+}
+
+impl RateLimitHeaders {
+    pub(crate) fn from_reqwest(headers: &reqwest::header::HeaderMap) -> Self {
+        Self::from_lookup(|name| headers.get(name).and_then(|v| v.to_str().ok()))
+    }
+
+    #[cfg(feature = "chromium-transport")]
+    pub(crate) fn from_wreq(headers: &wreq::header::HeaderMap) -> Self {
+        Self::from_lookup(|name| headers.get(name).and_then(|v| v.to_str().ok()))
+    }
+
+    fn from_lookup<'a>(get: impl Fn(&'static str) -> Option<&'a str>) -> Self {
+        let remaining = get("x-ratelimit-remaining").and_then(|v| v.trim().parse::<u32>().ok());
+        let reset_after = get("x-ratelimit-reset-after")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .and_then(secs_to_duration);
+        let retry_after = get("retry-after")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .and_then(secs_to_duration);
+        let bucket = get("x-ratelimit-bucket")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let global = get("x-ratelimit-global")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || get("x-ratelimit-scope").is_some_and(|v| v.trim().eq_ignore_ascii_case("global"));
+        Self {
+            remaining,
+            reset_after,
+            retry_after,
+            bucket,
+            global,
+        }
+    }
+}
+
+pub(crate) fn secs_to_duration(secs: f64) -> Option<Duration> {
+    (secs.is_finite() && secs >= 0.0)
+        .then(|| Duration::from_secs_f64(secs.min(MAX_COOLDOWN.as_secs_f64())))
+}
+
+/// Lazy streaming response body supporting bounded decoded-byte collection.
+pub(crate) enum TransportBody {
+    Rustls(reqwest::Response),
+    #[cfg(feature = "chromium-transport")]
+    Chromium(wreq::Response),
+}
+
+impl TransportBody {
+    /// Read at most `max_bytes` decoded bytes within `timeout`, slicing any
+    /// chunk that would exceed `max_bytes` so an over-limit or compressed error
+    /// response never allocates beyond `max_bytes`. A failed or slow read
+    /// yields what arrived.
+    pub(crate) async fn read_bounded_error(self, max_bytes: usize, timeout: Duration) -> String {
+        let mut body = Vec::new();
+        match self {
+            Self::Rustls(mut response) => {
+                let read = async {
+                    while let Ok(Some(chunk)) = response.chunk().await {
+                        let room = max_bytes.saturating_sub(body.len());
+                        if room == 0 {
+                            break;
+                        }
+                        let take = chunk.len().min(room);
+                        body.extend_from_slice(&chunk[..take]);
+                        if body.len() >= max_bytes {
+                            break;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(timeout, read).await;
+            }
+            #[cfg(feature = "chromium-transport")]
+            Self::Chromium(response) => {
+                use futures::StreamExt;
+                let mut stream = response.bytes_stream();
+                let read = async {
+                    while let Some(Ok(chunk)) = stream.next().await {
+                        let room = max_bytes.saturating_sub(body.len());
+                        if room == 0 {
+                            break;
+                        }
+                        let take = chunk.len().min(room);
+                        body.extend_from_slice(&chunk[..take]);
+                        if body.len() >= max_bytes {
+                            break;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(timeout, read).await;
+            }
+        }
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    /// Read a successful response body as UTF-8 text with a generous safety cap.
+    pub(crate) async fn read_text(self) -> Result<String, DiscordError> {
+        let mut body = Vec::new();
+        match self {
+            Self::Rustls(mut response) => {
+                while let Some(chunk) = response.chunk().await.map_err(reqwest_transport_error)? {
+                    if body.len().saturating_add(chunk.len()) > MAX_SUCCESS_BODY_BYTES {
+                        return Err(DiscordError::InvalidResponse(
+                            "response body exceeded maximum decoded size".to_string(),
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
+            #[cfg(feature = "chromium-transport")]
+            Self::Chromium(response) => {
+                use futures::StreamExt;
+                let mut stream = response.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(wreq_transport_error)?;
+                    if body.len().saturating_add(chunk.len()) > MAX_SUCCESS_BODY_BYTES {
+                        return Err(DiscordError::InvalidResponse(
+                            "response body exceeded maximum decoded size".to_string(),
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
+        }
+        String::from_utf8(body).map_err(|e| DiscordError::InvalidResponse(e.to_string()))
+    }
+}
+
+/// Immediate response returned as soon as response headers arrive.
+pub(crate) struct TransportResponse {
+    pub(crate) status: u16,
+    pub(crate) rate_headers: RateLimitHeaders,
+    pub(crate) body: TransportBody,
+}
+
+/// Crate-private read-only HTTP transport boundary.
+pub(crate) trait RestTransport: Send + Sync {
+    fn kind(&self) -> HttpTransportKind;
+
+    fn send_get<'a>(
+        &'a self,
+        request: TransportRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<TransportResponse, DiscordError>> + Send + 'a>>;
+
+    /// Optional credential invalidation hook (used by `ChromiumTransport` to
+    /// purge and fence its in-memory cookie store on 401/4004 or rotation).
+    fn invalidation_hook(&self) -> Option<Arc<dyn CredentialInvalidationHook>> {
+        None
+    }
+}
+
+pub(crate) fn reqwest_transport_error(error: reqwest::Error) -> DiscordError {
+    DiscordError::Transport(error.without_url().to_string())
+}
+
 #[cfg(feature = "chromium-transport")]
-pub mod chromium_spike {
-    //! Minimal Chromium-emulating REST client for Phase 1 fingerprint verification.
+pub(crate) fn wreq_transport_error(error: wreq::Error) -> DiscordError {
+    DiscordError::Transport(error.without_uri().to_string())
+}
 
-    use std::time::Duration;
+/// Production `reqwest` + `rustls` transport. Redirects are disabled.
+pub(crate) struct RustlsTransport {
+    client: reqwest::Client,
+}
 
-    use futures::StreamExt;
-    use serde_json::Value;
+impl RustlsTransport {
+    pub(crate) fn new(profile: &ClientProfile) -> Result<Self, DiscordError> {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        for (name, value) in profile.rest_headers() {
+            let value = HeaderValue::from_str(&value).map_err(|_| {
+                DiscordError::Transport(format!(
+                    "client profile header {name} has an invalid value"
+                ))
+            })?;
+            headers.insert(HeaderName::from_static(name), value);
+        }
+        let client = reqwest::Client::builder()
+            .user_agent(profile.user_agent())
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(reqwest_transport_error)?;
+        Ok(Self { client })
+    }
+}
+
+impl RestTransport for RustlsTransport {
+    fn kind(&self) -> HttpTransportKind {
+        HttpTransportKind::Rustls
+    }
+
+    fn send_get<'a>(
+        &'a self,
+        request: TransportRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<TransportResponse, DiscordError>> + Send + 'a>> {
+        Box::pin(async move {
+            let auth = request.authorization.to_reqwest_header()?;
+            let response = self
+                .client
+                .get(request.url)
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .send()
+                .await
+                .map_err(reqwest_transport_error)?;
+            let status = response.status().as_u16();
+            let rate_headers = RateLimitHeaders::from_reqwest(response.headers());
+            Ok(TransportResponse {
+                status,
+                rate_headers,
+                body: TransportBody::Rustls(response),
+            })
+        })
+    }
+}
+
+/// Validate `(token_kind, profile, transport_config)` together and build the
+/// concrete [`RestTransport`] bound to `base`.
+pub(crate) fn build_rest_transport(
+    token_kind: TokenKind,
+    profile: &ClientProfile,
+    transport_config: &HttpTransportConfig,
+    base: &str,
+) -> Result<Arc<dyn RestTransport>, DiscordError> {
+    if matches!(profile, ClientProfile::Browser(_)) && token_kind == TokenKind::Bot {
+        return Err(DiscordError::ProfileRequiresUserToken);
+    }
+    match transport_config {
+        HttpTransportConfig::Rustls => Ok(Arc::new(RustlsTransport::new(profile)?)),
+        HttpTransportConfig::Chromium(chromium_cfg) => {
+            let ClientProfile::Browser(fingerprint) = profile else {
+                return Err(DiscordError::TransportConfig(
+                    HttpTransportError::RequiresBrowserProfile,
+                ));
+            };
+            #[cfg(feature = "chromium-transport")]
+            {
+                let transport =
+                    chromium_rest::ChromiumTransport::new(fingerprint, chromium_cfg, base)?;
+                Ok(Arc::new(transport))
+            }
+            #[cfg(not(feature = "chromium-transport"))]
+            {
+                let _ = (fingerprint, chromium_cfg, base);
+                Err(DiscordError::TransportConfig(
+                    HttpTransportError::FeatureDisabled,
+                ))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Chromium transport + SensitiveFencedCookieStore (feature = "chromium-transport")
+// ============================================================================
+
+#[cfg(feature = "chromium-transport")]
+pub(crate) mod chromium_rest {
+    use std::{
+        collections::HashMap,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex, PoisonError},
+        time::Duration,
+    };
+
     use wreq::{
+        cookie::{CookieStore, Cookies, Jar},
         header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap},
         http2::{StreamDependency, StreamId},
-        IntoEmulation,
+        IntoEmulation, Uri, Version,
     };
     use wreq_util::{Emulation, Platform, Profile};
 
     use super::{
-        HttpTransportError, HttpTransportKind, SpikeTarget, CHROMIUM_FETCH_HEADER_ORDER,
-        MAX_SPIKE_RESPONSE_BYTES,
+        wreq_transport_error, ChromiumTransportConfig, CookieSeed, HttpTransportKind,
+        RateLimitHeaders, RestTransport, TransportBody, TransportRequest, TransportResponse,
+        CHROMIUM_FETCH_HEADER_ORDER,
     };
-    use crate::client_profile::{BrowserFingerprint, ClientProfile};
+    use crate::{
+        client::DiscordError,
+        client_profile::{BrowserFingerprint, ClientProfile},
+        credential::CredentialInvalidationHook,
+    };
+
+    struct CookieStoreState {
+        jar: Jar,
+        terminal_purged: bool,
+        current_generation: u64,
+        in_flight_by_gen: HashMap<u64, usize>,
+    }
+
+    /// In-memory cookie store wrapping `wreq::cookie::Jar` with:
+    /// - zero blocking disk I/O in `set_cookies`,
+    /// - `set_sensitive(true)` on every emitted `Cookie` `HeaderValue`,
+    /// - terminal purge + permanent write fence on HTTP 401 / Gateway 4004,
+    /// - credential-generation purge + stale-in-flight write fencing on rotation.
+    pub(crate) struct SensitiveFencedCookieStore {
+        state: Mutex<CookieStoreState>,
+    }
+
+    impl SensitiveFencedCookieStore {
+        pub(crate) fn new(seed: Option<&CookieSeed>, seed_origin: Option<&str>) -> Self {
+            let jar = Jar::default();
+            if let (Some(seed), Some(origin)) = (seed, seed_origin) {
+                if let Ok(uri) = origin.parse::<Uri>() {
+                    let secure_attr = if origin.starts_with("https://") {
+                        "; Secure"
+                    } else {
+                        ""
+                    };
+                    let values: Vec<HeaderValue> = seed
+                        .pairs()
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            let mut hdr = HeaderValue::from_str(&format!(
+                                "{name}={value}; Path=/{secure_attr}"
+                            ))
+                            .ok()?;
+                            hdr.set_sensitive(true);
+                            Some(hdr)
+                        })
+                        .collect();
+                    let mut iter = values.iter();
+                    jar.set_cookies(&mut iter, &uri);
+                }
+            }
+            Self {
+                state: Mutex::new(CookieStoreState {
+                    jar,
+                    terminal_purged: false,
+                    current_generation: 0,
+                    in_flight_by_gen: HashMap::new(),
+                }),
+            }
+        }
+
+        pub(crate) fn begin_request(self: &Arc<Self>, generation: u64) -> CookieFlightGuard {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            *state.in_flight_by_gen.entry(generation).or_insert(0) += 1;
+            CookieFlightGuard {
+                store: Arc::clone(self),
+                generation,
+            }
+        }
+
+        pub(crate) fn purge_terminal(&self) {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.terminal_purged = true;
+            state.jar = Jar::default();
+        }
+
+        pub(crate) fn rotate_generation(&self, new_generation: u64) {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if new_generation > state.current_generation {
+                state.current_generation = new_generation;
+                state.jar = Jar::default();
+            }
+        }
+    }
+
+    pub(crate) struct CookieFlightGuard {
+        store: Arc<SensitiveFencedCookieStore>,
+        generation: u64,
+    }
+
+    impl Drop for CookieFlightGuard {
+        fn drop(&mut self) {
+            let mut state = self
+                .store
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = state.in_flight_by_gen.get_mut(&self.generation) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.in_flight_by_gen.remove(&self.generation);
+                }
+            }
+        }
+    }
+
+    impl CookieStore for SensitiveFencedCookieStore {
+        fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // Fail closed: drop Set-Cookie after terminal rejection or while any
+            // request from an older credential generation is still in flight.
+            let stale_in_flight = state
+                .in_flight_by_gen
+                .iter()
+                .any(|(&gen, &count)| gen < state.current_generation && count > 0);
+            if state.terminal_purged || stale_in_flight {
+                return;
+            }
+            state.jar.set_cookies(cookie_headers, uri);
+        }
+
+        fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.terminal_purged {
+                return Cookies::Empty;
+            }
+            match state.jar.cookies(uri, version) {
+                Cookies::Compressed(mut val) => {
+                    val.set_sensitive(true);
+                    Cookies::Compressed(val)
+                }
+                Cookies::Uncompressed(mut vals) => {
+                    for val in &mut vals {
+                        val.set_sensitive(true);
+                    }
+                    Cookies::Uncompressed(vals)
+                }
+                Cookies::Empty => Cookies::Empty,
+                other => other,
+            }
+        }
+    }
+
+    impl CredentialInvalidationHook for SensitiveFencedCookieStore {
+        fn on_rejected(&self) {
+            self.purge_terminal();
+        }
+
+        fn on_rotated(&self, new_generation: u64) {
+            self.rotate_generation(new_generation);
+        }
+    }
+
+    /// Production Chromium-emulating REST transport over `wreq` (BoringSSL + HTTP/2).
+    pub(crate) struct ChromiumTransport {
+        client: wreq::Client,
+        cookies: Arc<SensitiveFencedCookieStore>,
+    }
+
+    impl ChromiumTransport {
+        pub(crate) fn new(
+            fingerprint: &BrowserFingerprint,
+            config: &ChromiumTransportConfig,
+            base: &str,
+        ) -> Result<Self, DiscordError> {
+            let seed_origin = origin_from_base(base);
+            let cookies = Arc::new(SensitiveFencedCookieStore::new(
+                config.cookie_seed.as_ref(),
+                seed_origin.as_deref(),
+            ));
+            let emulation = build_chromium_emulation(
+                fingerprint,
+                config.accept_language.as_ref().map(|a| a.as_str()),
+                true,
+            )
+            .map_err(|e| DiscordError::Transport(e.to_string()))?;
+
+            let client = wreq::Client::builder()
+                .emulation(emulation)
+                .cookie_provider(Arc::clone(&cookies))
+                .redirect(wreq::redirect::Policy::none())
+                .retry(wreq::retry::Policy::never())
+                .pool_max_idle_per_host(1)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(wreq_transport_error)?;
+            Ok(Self { client, cookies })
+        }
+    }
+
+    impl RestTransport for ChromiumTransport {
+        fn kind(&self) -> HttpTransportKind {
+            HttpTransportKind::Chromium
+        }
+
+        fn send_get<'a>(
+            &'a self,
+            request: TransportRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<TransportResponse, DiscordError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let auth = request.authorization.to_wreq_header()?;
+                let _flight = self.cookies.begin_request(request.authorization.generation);
+                let response = self
+                    .client
+                    .get(request.url.as_str())
+                    .header(wreq::header::AUTHORIZATION, auth)
+                    .send()
+                    .await
+                    .map_err(wreq_transport_error)?;
+                let status = response.status().as_u16();
+                let rate_headers = RateLimitHeaders::from_wreq(response.headers());
+                Ok(TransportResponse {
+                    status,
+                    rate_headers,
+                    body: TransportBody::Chromium(response),
+                })
+            })
+        }
+
+        fn invalidation_hook(&self) -> Option<Arc<dyn CredentialInvalidationHook>> {
+            Some(Arc::clone(&self.cookies) as _)
+        }
+    }
+
+    pub(crate) fn origin_from_base(base: &str) -> Option<String> {
+        let parsed = reqwest::Url::parse(base).ok()?;
+        let scheme = parsed.scheme();
+        let host = parsed.host_str()?;
+        match parsed.port() {
+            Some(port) => Some(format!("{scheme}://{host}:{port}/")),
+            None => Some(format!("{scheme}://{host}/")),
+        }
+    }
+
+    pub(crate) fn build_chromium_emulation(
+        fingerprint: &BrowserFingerprint,
+        accept_language_override: Option<&str>,
+        include_discord_app_headers: bool,
+    ) -> Result<wreq::Emulation, super::HttpTransportError> {
+        let mut emulation = Emulation::builder()
+            .profile(Profile::Edge148)
+            .platform(Platform::Linux)
+            .headers(false)
+            .build()
+            .into_emulation();
+
+        // Match Chromium's HEADERS stream dependency weight 256 (255 on wire, exclusive).
+        if let Some(h2) = emulation.http2_options.as_mut() {
+            h2.headers_stream_dependency = Some(StreamDependency::new(StreamId::zero(), 255, true));
+        }
+
+        let headers_list = collect_headers(
+            fingerprint,
+            accept_language_override,
+            include_discord_app_headers,
+            true,
+        );
+        let mut header_map = HeaderMap::new();
+        for (name, value) in headers_list {
+            let val = HeaderValue::from_str(&value)
+                .map_err(|_| super::HttpTransportError::Transport("invalid header".to_string()))?;
+            header_map.insert(HeaderName::from_static(name), val);
+        }
+
+        // Pre-populate every Chromium fetch header slot (`authorization` at #4,
+        // `cookie` at #17 before `priority` at #18).
+        let mut orig_headers = OrigHeaderMap::new();
+        for &name in CHROMIUM_FETCH_HEADER_ORDER {
+            orig_headers.insert(name);
+        }
+
+        emulation.headers = header_map;
+        emulation.orig_headers = orig_headers;
+        Ok(emulation)
+    }
 
     const DISCORD_APP_AND_REFERER_HEADERS: &[&str] = &[
         "x-super-properties",
@@ -280,10 +1076,60 @@ pub mod chromium_spike {
         "referer",
     ];
 
-    /// Header set for the spike, derived from `BrowserFingerprint` plus
-    /// fetch/XHR transport headers. When `include_discord_app_headers` is
-    /// false, no Discord application headers, launch identifiers, or Discord
-    /// `Referer` are emitted on either transport.
+    pub(crate) fn collect_headers(
+        fingerprint: &BrowserFingerprint,
+        accept_language_override: Option<&str>,
+        include_discord_app_headers: bool,
+        include_chromium_transport_headers: bool,
+    ) -> Vec<(&'static str, String)> {
+        let profile = ClientProfile::Browser(fingerprint.clone());
+        let mut by_name: HashMap<&'static str, String> =
+            profile.rest_headers().into_iter().collect();
+
+        if !include_discord_app_headers {
+            for &name in DISCORD_APP_AND_REFERER_HEADERS {
+                by_name.remove(name);
+            }
+        }
+        if let Some(lang) = accept_language_override {
+            by_name.insert("accept-language", lang.to_string());
+        }
+        if include_chromium_transport_headers {
+            by_name.insert("user-agent", fingerprint.user_agent());
+            by_name.insert("accept", "*/*".to_string());
+            by_name.insert("accept-encoding", "gzip, deflate, br, zstd".to_string());
+            by_name.insert("priority", "u=1, i".to_string());
+        }
+
+        CHROMIUM_FETCH_HEADER_ORDER
+            .iter()
+            .filter_map(|&name| by_name.remove(name).map(|value| (name, value)))
+            .collect()
+    }
+}
+
+// ============================================================================
+// Phase 1 Spike Client & Sanitized CLI Summary (feature = "chromium-transport")
+// ============================================================================
+
+#[cfg(feature = "chromium-transport")]
+pub mod chromium_spike {
+    //! Minimal Chromium-emulating REST client for Phase 1 fingerprint verification.
+
+    use std::{sync::Arc, time::Duration};
+
+    use futures::StreamExt;
+    use serde_json::Value;
+    use wreq::header::HeaderValue;
+
+    use super::{
+        chromium_rest::{build_chromium_emulation, collect_headers, SensitiveFencedCookieStore},
+        HttpTransportError, HttpTransportKind, SpikeDestination, SpikeTarget,
+        MAX_SPIKE_RESPONSE_BYTES,
+    };
+    use crate::client_profile::BrowserFingerprint;
+
+    /// Header set for the spike, derived from `BrowserFingerprint`.
     pub struct SpikeHeaders {
         pub headers: Vec<(&'static str, String)>,
     }
@@ -295,30 +1141,14 @@ pub mod chromium_spike {
             include_discord_app_headers: bool,
             include_chromium_transport_headers: bool,
         ) -> Self {
-            let profile = ClientProfile::Browser(fingerprint.clone());
-            let mut by_name: std::collections::HashMap<&'static str, String> =
-                profile.rest_headers().into_iter().collect();
-
-            if !include_discord_app_headers {
-                for &name in DISCORD_APP_AND_REFERER_HEADERS {
-                    by_name.remove(name);
-                }
+            Self {
+                headers: collect_headers(
+                    fingerprint,
+                    accept_language_override,
+                    include_discord_app_headers,
+                    include_chromium_transport_headers,
+                ),
             }
-            if let Some(lang) = accept_language_override {
-                by_name.insert("accept-language", lang.to_string());
-            }
-            if include_chromium_transport_headers {
-                by_name.insert("user-agent", fingerprint.user_agent());
-                by_name.insert("accept", "*/*".to_string());
-                by_name.insert("accept-encoding", "gzip, deflate, br, zstd".to_string());
-                by_name.insert("priority", "u=1, i".to_string());
-            }
-
-            let headers = CHROMIUM_FETCH_HEADER_ORDER
-                .iter()
-                .filter_map(|&name| by_name.remove(name).map(|value| (name, value)))
-                .collect();
-            Self { headers }
         }
     }
 
@@ -327,17 +1157,17 @@ pub mod chromium_spike {
         Chromium(wreq::Client),
     }
 
-    /// Encapsulated HTTP client used to compare `rustls` and `wreq` Chromium
-    /// emulation against the closed echo allowlist or loopback test servers.
+    /// Encapsulated HTTP client for comparing `rustls` and `wreq` Chromium
+    /// emulation against the closed echo allowlist or numeric loopback servers.
     ///
-    /// Inner clients are never exposed publicly, redirects are disabled on both
-    /// transports, and response reads are bounded to [`MAX_SPIKE_RESPONSE_BYTES`].
+    /// Both inner clients explicitly disable ambient proxies (`no_proxy()`) and
+    /// redirects (`Policy::none()`), and response reads are bounded to
+    /// [`MAX_SPIKE_RESPONSE_BYTES`].
     pub struct SpikeClient {
         inner: SpikeClientInner,
     }
 
     impl SpikeClient {
-        /// Build a spike client for `kind` with Edge-like headers from `fingerprint`.
         pub fn build(
             kind: HttpTransportKind,
             fingerprint: &BrowserFingerprint,
@@ -345,12 +1175,12 @@ pub mod chromium_spike {
             include_discord_app_headers: bool,
         ) -> Result<Self, HttpTransportError> {
             match kind {
-                HttpTransportKind::Rustls => build_rustls_client(
+                HttpTransportKind::Rustls => build_rustls_spike_client(
                     fingerprint,
                     accept_language_override,
                     include_discord_app_headers,
                 ),
-                HttpTransportKind::Chromium => build_chromium_client(
+                HttpTransportKind::Chromium => build_chromium_spike_client(
                     fingerprint,
                     accept_language_override,
                     include_discord_app_headers,
@@ -365,7 +1195,7 @@ pub mod chromium_spike {
             accept_language_override: Option<&str>,
             include_discord_app_headers: bool,
         ) -> Result<Self, HttpTransportError> {
-            build_chromium_client(
+            build_chromium_spike_client(
                 fingerprint,
                 accept_language_override,
                 include_discord_app_headers,
@@ -373,21 +1203,16 @@ pub mod chromium_spike {
             )
         }
 
-        /// Send one GET to a validated [`SpikeTarget`] and parse the bounded JSON body.
         pub async fn get_json(&self, target: &SpikeTarget) -> Result<Value, HttpTransportError> {
             let text = self.get_text(target).await?;
             serde_json::from_str(&text)
-                .map_err(|e| HttpTransportError::Transport(format!("invalid JSON: {e}")))
+                .map_err(|_| HttpTransportError::Transport("invalid JSON response".to_string()))
         }
 
-        /// Send one GET to a validated [`SpikeTarget`] and return the decoded text body.
         pub async fn get_text(&self, target: &SpikeTarget) -> Result<String, HttpTransportError> {
             self.get_text_with_optional_auth(target, None).await
         }
 
-        /// Internal helper allowing loopback wire-order tests to attach a
-        /// synthetic `Authorization` header (marked sensitive) without exposing
-        /// arbitrary header injection publicly.
         pub(super) async fn get_text_with_optional_auth(
             &self,
             target: &SpikeTarget,
@@ -419,8 +1244,8 @@ pub mod chromium_spike {
                         }
                         buf.extend_from_slice(&chunk);
                     }
-                    String::from_utf8(buf).map_err(|e| {
-                        HttpTransportError::Transport(format!("response is not UTF-8: {e}"))
+                    String::from_utf8(buf).map_err(|_| {
+                        HttpTransportError::Transport("response is not valid UTF-8".to_string())
                     })
                 }
                 SpikeClientInner::Chromium(client) => {
@@ -448,15 +1273,15 @@ pub mod chromium_spike {
                         }
                         buf.extend_from_slice(&chunk);
                     }
-                    String::from_utf8(buf).map_err(|e| {
-                        HttpTransportError::Transport(format!("response is not UTF-8: {e}"))
+                    String::from_utf8(buf).map_err(|_| {
+                        HttpTransportError::Transport("response is not valid UTF-8".to_string())
                     })
                 }
             }
         }
     }
 
-    fn build_rustls_client(
+    fn build_rustls_spike_client(
         fingerprint: &BrowserFingerprint,
         accept_language_override: Option<&str>,
         include_discord_app_headers: bool,
@@ -471,12 +1296,13 @@ pub mod chromium_spike {
         let mut headers = RHeaderMap::new();
         for (name, value) in spike_headers.headers {
             let val = RVal::from_str(&value)
-                .map_err(|e| HttpTransportError::Transport(format!("header {name}: {e}")))?;
+                .map_err(|_| HttpTransportError::Transport("invalid header".to_string()))?;
             headers.insert(RName::from_static(name), val);
         }
         let client = reqwest::Client::builder()
             .user_agent(fingerprint.user_agent())
             .default_headers(headers)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
@@ -486,51 +1312,22 @@ pub mod chromium_spike {
         })
     }
 
-    fn build_chromium_client(
+    fn build_chromium_spike_client(
         fingerprint: &BrowserFingerprint,
         accept_language_override: Option<&str>,
         include_discord_app_headers: bool,
         http2_only: bool,
     ) -> Result<SpikeClient, HttpTransportError> {
-        let mut emulation = Emulation::builder()
-            .profile(Profile::Edge148)
-            .platform(Platform::Linux)
-            .headers(false)
-            .build()
-            .into_emulation();
-
-        // Match Chromium's HEADERS stream dependency weight 256 (255 on wire, exclusive).
-        if let Some(h2) = emulation.http2_options.as_mut() {
-            h2.headers_stream_dependency = Some(StreamDependency::new(StreamId::zero(), 255, true));
-        }
-
-        let spike_headers = SpikeHeaders::from_fingerprint(
+        let emulation = build_chromium_emulation(
             fingerprint,
             accept_language_override,
             include_discord_app_headers,
-            true,
-        );
-        let mut header_map = HeaderMap::new();
-        for (name, value) in spike_headers.headers {
-            let val = HeaderValue::from_str(&value)
-                .map_err(|e| HttpTransportError::Transport(format!("header {name}: {e}")))?;
-            header_map.insert(HeaderName::from_static(name), val);
-        }
-
-        // Pre-populate every Chromium fetch header slot (including `authorization`
-        // at #4 and `cookie` at #17 before `priority` at #18) so per-request
-        // headers and cookie-jar injections land in their exact wire positions.
-        let mut orig_headers = OrigHeaderMap::new();
-        for &name in CHROMIUM_FETCH_HEADER_ORDER {
-            orig_headers.insert(name);
-        }
-
-        emulation.headers = header_map;
-        emulation.orig_headers = orig_headers;
-
+        )?;
+        let cookies = Arc::new(SensitiveFencedCookieStore::new(None, None));
         let mut builder = wreq::Client::builder()
             .emulation(emulation)
-            .cookie_store(true)
+            .cookie_provider(cookies)
+            .no_proxy()
             .redirect(wreq::redirect::Policy::none())
             .retry(wreq::retry::Policy::never())
             .pool_max_idle_per_host(1)
@@ -545,6 +1342,192 @@ pub mod chromium_spike {
         Ok(SpikeClient {
             inner: SpikeClientInner::Chromium(client),
         })
+    }
+
+    /// Parsed spike CLI options (never echoes raw invalid arguments in errors).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SpikeCliArgs {
+        pub kind: HttpTransportKind,
+        pub target: SpikeTarget,
+        pub include_app_headers: bool,
+        pub help: bool,
+    }
+
+    pub const SPIKE_USAGE: &str = "Usage: chromium_transport_spike [--transport rustls|chromium] [--with-discord-headers] [--allow-loopback] [peet|browserleaks|URL]";
+
+    /// Parse spike CLI arguments strictly without echoing unexpected arguments
+    /// or invalid selector values.
+    pub fn parse_cli_args(
+        args: impl IntoIterator<Item = String>,
+        env_transport: Option<&str>,
+    ) -> Result<SpikeCliArgs, String> {
+        let mut transport_override: Option<String> = None;
+        let mut raw_target: Option<String> = None;
+        let mut include_app_headers = false;
+        let mut allow_loopback = false;
+
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--transport" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| format!("--transport requires a value\n{SPIKE_USAGE}"))?;
+                    transport_override = Some(val);
+                }
+                "--with-discord-headers" => include_app_headers = true,
+                "--allow-loopback" => allow_loopback = true,
+                "--help" | "-h" => {
+                    return Ok(SpikeCliArgs {
+                        kind: HttpTransportKind::Rustls,
+                        target: SpikeTarget::peet_ws(),
+                        include_app_headers: false,
+                        help: true,
+                    });
+                }
+                s if !s.starts_with('-') && raw_target.is_none() => {
+                    raw_target = Some(arg);
+                }
+                _ => {
+                    return Err(format!("invalid or unexpected argument\n{SPIKE_USAGE}"));
+                }
+            }
+        }
+
+        let kind =
+            HttpTransportKind::from_env_value(transport_override.as_deref().or(env_transport))
+                .map_err(|e| e.to_string())?;
+        let target = match raw_target.as_deref() {
+            Some(raw) => SpikeTarget::parse(raw, allow_loopback).map_err(|e| e.to_string())?,
+            None => SpikeTarget::peet_ws(),
+        };
+        Ok(SpikeCliArgs {
+            kind,
+            target,
+            include_app_headers,
+            help: false,
+        })
+    }
+
+    /// Format strictly typed, non-sensitive summary lines from a spike JSON
+    /// response. Rejects unexpected JSON types (e.g. nested objects under `ok`)
+    /// and malformed header lines lacking `:`.
+    pub fn format_spike_summary(
+        kind: HttpTransportKind,
+        destination: SpikeDestination,
+        include_app_headers: bool,
+        json: &Value,
+    ) -> Result<String, String> {
+        let mut out = String::new();
+        out.push_str(&format!("transport: {kind}\n"));
+        out.push_str(&format!("destination: {}\n", destination.label()));
+        out.push_str(&format!("discord_app_headers: {include_app_headers}\n"));
+
+        match destination {
+            SpikeDestination::PeetWs => {
+                let tls = json
+                    .get("tls")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| "peet.ws response missing `tls` object".to_string())?;
+                push_safe_str(&mut out, "http_version", json.get("http_version"))?;
+                push_safe_str(&mut out, "ja4", tls.get("ja4"))?;
+                push_safe_str(&mut out, "ja4_r", tls.get("ja4_r"))?;
+                push_safe_str(&mut out, "peetprint_hash", tls.get("peetprint_hash"))?;
+                if let Some(h2) = json.get("http2").and_then(Value::as_object) {
+                    push_safe_str(&mut out, "akamai_fingerprint", h2.get("akamai_fingerprint"))?;
+                    push_safe_str(&mut out, "akamai_hash", h2.get("akamai_fingerprint_hash"))?;
+                    if let Some(frames) = h2.get("sent_frames").and_then(Value::as_array) {
+                        for frame in frames {
+                            if frame.get("frame_type").and_then(Value::as_str) == Some("HEADERS") {
+                                if let Some(prio) = frame.get("priority").and_then(Value::as_object)
+                                {
+                                    let depends_on =
+                                        prio.get("depends_on").and_then(Value::as_u64).ok_or_else(
+                                            || "invalid h2_priority.depends_on".to_string(),
+                                        )?;
+                                    let exclusive =
+                                        prio.get("exclusive").and_then(Value::as_u64).ok_or_else(
+                                            || "invalid h2_priority.exclusive".to_string(),
+                                        )?;
+                                    let weight = prio
+                                        .get("weight")
+                                        .and_then(Value::as_u64)
+                                        .ok_or_else(|| "invalid h2_priority.weight".to_string())?;
+                                    out.push_str(&format!(
+                                        "h2_priority: {{\"depends_on\":{depends_on},\"exclusive\":{exclusive},\"weight\":{weight}}}\n"
+                                    ));
+                                }
+                                if let Some(hdrs) = frame.get("headers").and_then(Value::as_array) {
+                                    let mut names = Vec::with_capacity(hdrs.len());
+                                    for item in hdrs {
+                                        let line = item.as_str().ok_or_else(|| {
+                                            "malformed h2_headers entry: expected string"
+                                                .to_string()
+                                        })?;
+                                        let name = extract_safe_header_name(line)?;
+                                        names.push(name);
+                                    }
+                                    out.push_str(&format!("h2_header_names: {names:?}\n"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SpikeDestination::BrowserLeaks => {
+                push_safe_str(&mut out, "ja4", json.get("ja4"))?;
+                push_safe_str(&mut out, "ja4_r", json.get("ja4_r"))?;
+                push_safe_str(&mut out, "ja3n_hash", json.get("ja3n_hash"))?;
+                push_safe_str(&mut out, "ja3n_text", json.get("ja3n_text"))?;
+                push_safe_str(&mut out, "akamai_text", json.get("akamai_text"))?;
+                push_safe_str(&mut out, "akamai_hash", json.get("akamai_hash"))?;
+            }
+            SpikeDestination::Loopback => {
+                let ok = json
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "loopback response `ok` must be a boolean".to_string())?;
+                out.push_str(&format!("ok: {ok}\n"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn push_safe_str(out: &mut String, label: &str, val: Option<&Value>) -> Result<(), String> {
+        let Some(v) = val else {
+            return Err(format!("echo response missing `{label}` string"));
+        };
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("echo response `{label}` must be a string"))?;
+        if s.len() > 1024 || s.chars().any(|c| c.is_control()) {
+            return Err(format!("echo response `{label}` has invalid characters"));
+        }
+        out.push_str(&format!("{label}: {s}\n"));
+        Ok(())
+    }
+
+    fn extract_safe_header_name(line: &str) -> Result<&str, String> {
+        let name = if let Some(rest) = line.strip_prefix(':') {
+            let colon = rest
+                .find(':')
+                .ok_or_else(|| "malformed pseudo-header entry".to_string())?;
+            &line[..colon + 1]
+        } else {
+            let colon = line
+                .find(':')
+                .ok_or_else(|| "malformed header entry lacking ':'".to_string())?;
+            &line[..colon]
+        };
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        {
+            return Err("malformed header name in echo response".to_string());
+        }
+        Ok(name)
     }
 }
 
@@ -590,10 +1573,55 @@ mod tests {
     }
 
     #[test]
-    fn transport_kind_rejects_unknown_values() {
-        let err = HttpTransportKind::from_env_value(Some("curl")).unwrap_err();
-        assert_eq!(err, HttpTransportError::InvalidKind("curl".to_string()));
+    fn transport_kind_rejects_unknown_values_without_echoing_input() {
+        let sentinel = "SENTINEL-BAD-TRANSPORT-VALUE";
+        let err = HttpTransportKind::from_env_value(Some(sentinel)).unwrap_err();
+        assert_eq!(err, HttpTransportError::InvalidKind);
         assert!(err.to_string().contains(HTTP_TRANSPORT_ENV));
+        assert!(!err.to_string().contains("SENTINEL"));
+        assert!(!err.to_string().contains("sentinel"));
+    }
+
+    #[test]
+    fn cookie_seed_parses_redacts_and_rejects_malformed_inputs_without_echo() {
+        let seed = CookieSeed::parse("Cookie: __dcfduid=abc123; __sdcfduid=def456;\n").unwrap();
+        assert_eq!(seed.len(), 2);
+        assert!(!seed.is_empty());
+        let dbg = format!("{seed:?}");
+        let disp = format!("{seed}");
+        assert!(!dbg.contains("abc123") && !dbg.contains("__dcfduid"));
+        assert_eq!(disp, "[REDACTED]");
+
+        for bad in [
+            "",
+            "   ",
+            "Cookie: ",
+            "noequals-SENTINEL",
+            "=noname",
+            "name=",
+            "bad name=SENTINEL",
+            "__dcfduid=a\r\nX-Injected: SENTINEL",
+            "__dcfduid=val\x00SENTINEL",
+        ] {
+            let err = CookieSeed::parse(bad).unwrap_err();
+            assert_eq!(err, HttpTransportError::InvalidCookieSeed);
+            assert!(!err.to_string().contains("SENTINEL"));
+        }
+    }
+
+    #[test]
+    fn accept_language_validates_and_rejects_control_chars_without_echo() {
+        assert_eq!(
+            AcceptLanguage::parse(" ja,en-US;q=0.9,en;q=0.8 ")
+                .unwrap()
+                .as_str(),
+            "ja,en-US;q=0.9,en;q=0.8"
+        );
+        for bad in ["", "   ", "ja\r\nX-Evil: SENTINEL", "ja\x00SENTINEL"] {
+            let err = AcceptLanguage::parse(bad).unwrap_err();
+            assert_eq!(err, HttpTransportError::InvalidAcceptLanguage);
+            assert!(!err.to_string().contains("SENTINEL"));
+        }
     }
 
     #[test]
@@ -632,6 +1660,7 @@ mod tests {
             "https://tls.peet.ws/other",
             "https://tls.browserleaks.com/",
             "http://127.0.0.1:8080/test",
+            "http://localhost:8080/test",
         ] {
             assert_eq!(
                 SpikeTarget::parse(rejected, false).unwrap_err(),
@@ -663,12 +1692,11 @@ mod tests {
     }
 
     #[test]
-    fn loopback_gate_accepts_literal_loopback_only() {
+    fn loopback_gate_accepts_numeric_loopback_only_and_rejects_localhost() {
         for ok in [
             "http://127.0.0.1:8080/test",
             "https://127.0.0.1:8443/test",
             "http://[::1]:8080/test",
-            "http://localhost:8080/test",
         ] {
             assert_eq!(
                 SpikeTarget::parse(ok, true).unwrap().destination(),
@@ -676,6 +1704,8 @@ mod tests {
             );
         }
         for rejected in [
+            "http://localhost:8080/test",
+            "https://localhost:8443/test",
             "ftp://127.0.0.1:21/test",
             "http://127.0.0.1.nip.io:8080/test",
             "http://192.168.1.1:8080/test",
@@ -699,7 +1729,9 @@ mod tests {
 
         use super::*;
         use crate::client_profile::{BrowserFingerprint, LaunchIds};
-        use crate::transport::chromium_spike::{SpikeClient, SpikeHeaders};
+        use crate::transport::chromium_spike::{
+            format_spike_summary, parse_cli_args, SpikeClient, SpikeHeaders,
+        };
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -711,6 +1743,10 @@ mod tests {
             74, 206, 79, 73, 77, 86, 178, 82, 74, 175, 202, 44, 80, 170, 5, 0, 211, 6, 182, 187,
             26, 0, 0, 0,
         ];
+        const DEFLATE_PAYLOAD: &[u8] = &[
+            120, 156, 171, 86, 202, 207, 86, 178, 42, 41, 42, 77, 213, 81, 74, 206, 79, 73, 77, 86,
+            178, 82, 74, 73, 77, 203, 73, 44, 73, 85, 170, 5, 0, 145, 111, 9, 210,
+        ];
         const BROTLI_PAYLOAD: &[u8] = &[
             15, 12, 128, 123, 34, 111, 107, 34, 58, 116, 114, 117, 101, 44, 34, 99, 111, 100, 101,
             99, 34, 58, 34, 98, 114, 34, 125, 10, 3,
@@ -720,6 +1756,30 @@ mod tests {
             34, 99, 111, 100, 101, 99, 34, 58, 34, 122, 115, 116, 100, 34, 125, 10, 46, 212, 237,
             168,
         ];
+
+        /// 290-byte highly compressed gzip stream expanding to exact 262,144 bytes of `'a'`.
+        fn gzip_290b_exact_262144() -> Vec<u8> {
+            let mut v = vec![
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 172, 235,
+                95, 194, 219, 14, 64, 1,
+            ];
+            v.extend(std::iter::repeat_n(0u8, 253));
+            v.extend_from_slice(&[188, 1, 196, 141, 141, 186, 0, 0, 4, 0]);
+            assert_eq!(v.len(), 290);
+            v
+        }
+
+        /// 290-byte highly compressed gzip stream expanding to 262,145 bytes of `'a'` (cap + 1).
+        fn gzip_290b_over_262145() -> Vec<u8> {
+            let mut v = vec![
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 172, 235,
+                95, 194, 223, 12, 64, 1,
+            ];
+            v.extend(std::iter::repeat_n(0u8, 253));
+            v.extend_from_slice(&[156, 1, 103, 53, 4, 116, 1, 0, 4, 0]);
+            assert_eq!(v.len(), 290);
+            v
+        }
 
         fn edge_fingerprint() -> BrowserFingerprint {
             BrowserFingerprint::new(
@@ -773,6 +1833,165 @@ mod tests {
             }
         }
 
+        #[test]
+        fn cli_errors_and_summary_never_echo_sentinels() {
+            const SENTINEL: &str = "SECRET_SENTINEL_DO_NOT_LEAK";
+
+            // 1. Unexpected second positional argument carrying userinfo sentinel.
+            let err = parse_cli_args(
+                [
+                    "peet".to_string(),
+                    format!("https://{SENTINEL}:pw@evil.invalid/path"),
+                ],
+                None,
+            )
+            .unwrap_err();
+            assert!(!err.contains(SENTINEL), "extra positional leaked: {err}");
+
+            // 2. Invalid transport selector sentinel (flag and env).
+            let err = parse_cli_args(["--transport".to_string(), SENTINEL.to_string()], None)
+                .unwrap_err();
+            assert!(!err.contains(SENTINEL), "flag selector leaked: {err}");
+            assert!(
+                !err.to_ascii_lowercase()
+                    .contains(&SENTINEL.to_ascii_lowercase()),
+                "lowercased selector leaked: {err}"
+            );
+
+            let err = parse_cli_args(std::iter::empty(), Some(SENTINEL)).unwrap_err();
+            assert!(!err.contains(SENTINEL), "env selector leaked: {err}");
+
+            // 3. Nested object under `ok` in loopback JSON is rejected without leaking.
+            let nested = serde_json::json!({ "ok": { "secret": SENTINEL } });
+            let err = format_spike_summary(
+                HttpTransportKind::Chromium,
+                SpikeDestination::Loopback,
+                false,
+                &nested,
+            )
+            .unwrap_err();
+            assert!(!err.contains(SENTINEL), "nested ok leaked: {err}");
+
+            // 4. Malformed header line lacking `:` in peet.ws JSON is rejected without leaking.
+            let bad_peet = serde_json::json!({
+                "http_version": "h2",
+                "tls": {
+                    "ja4": "t13d1516h2_8daaf6152771_d8a2da3f94cd",
+                    "ja4_r": "t13d1516h2_x",
+                    "peetprint_hash": "abc"
+                },
+                "http2": {
+                    "akamai_fingerprint": "1:65536",
+                    "akamai_fingerprint_hash": "hash",
+                    "sent_frames": [{
+                        "frame_type": "HEADERS",
+                        "headers": [format!("{SENTINEL}_NO_COLON")]
+                    }]
+                }
+            });
+            let err = format_spike_summary(
+                HttpTransportKind::Chromium,
+                SpikeDestination::PeetWs,
+                false,
+                &bad_peet,
+            )
+            .unwrap_err();
+            assert!(!err.contains(SENTINEL), "malformed header leaked: {err}");
+        }
+
+        /// Subprocess helper invoked by `spike_clients_ignore_ambient_http_proxies_in_subprocess`
+        /// with `HTTP_PROXY`/`HTTPS_PROXY` set on the child process only (zero env races).
+        #[tokio::test]
+        async fn subprocess_proxy_isolation_helper() {
+            let Ok(url) = std::env::var("DISCORD_API_PROXY_TEST_URL") else {
+                return;
+            };
+            let kind_str = std::env::var("DISCORD_API_PROXY_TEST_KIND").unwrap();
+            let kind = HttpTransportKind::from_env_value(Some(&kind_str)).unwrap();
+            let client = SpikeClient::build(kind, &edge_fingerprint(), None, false).unwrap();
+            let target = SpikeTarget::parse_loopback(&url).unwrap();
+            let json = client.get_json(&target).await.unwrap();
+            assert_eq!(json["ok"], true);
+        }
+
+        #[tokio::test]
+        async fn spike_clients_ignore_ambient_http_proxies_in_subprocess() {
+            let exe = std::env::current_exe().unwrap();
+            for kind in ["rustls", "chromium"] {
+                let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let proxy_addr = proxy_listener.local_addr().unwrap();
+                let proxy_hits = Arc::new(AtomicUsize::new(0));
+                let proxy_hits_c = Arc::clone(&proxy_hits);
+                let proxy_task = tokio::spawn(async move {
+                    if let Ok((mut s, _)) = proxy_listener.accept().await {
+                        proxy_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                            )
+                            .await;
+                    }
+                });
+
+                let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin_addr = origin_listener.local_addr().unwrap();
+                let origin_hits = Arc::new(AtomicUsize::new(0));
+                let origin_hits_c = Arc::clone(&origin_hits);
+                let origin_task = tokio::spawn(async move {
+                    let (mut s, _) = origin_listener.accept().await.unwrap();
+                    origin_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_http1_headers(&mut s).await;
+                    s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    )
+                    .await
+                    .unwrap();
+                });
+
+                let exe_clone = exe.clone();
+                let proxy_url = format!("http://{proxy_addr}");
+                let origin_url = format!("http://{origin_addr}/direct");
+                let kind_owned = kind.to_string();
+                let output = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new(&exe_clone)
+                        .args([
+                            "--exact",
+                            "transport::tests::chromium_tests::subprocess_proxy_isolation_helper",
+                        ])
+                        .env("DISCORD_API_PROXY_TEST_URL", &origin_url)
+                        .env("DISCORD_API_PROXY_TEST_KIND", &kind_owned)
+                        .env("HTTP_PROXY", &proxy_url)
+                        .env("HTTPS_PROXY", &proxy_url)
+                        .env("http_proxy", &proxy_url)
+                        .env("https_proxy", &proxy_url)
+                        .env("ALL_PROXY", &proxy_url)
+                        .output()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+
+                assert!(
+                    output.status.success(),
+                    "subprocess ({kind}) failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                origin_task.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    proxy_hits.load(Ordering::SeqCst),
+                    0,
+                    "{kind} must not contact ambient HTTP_PROXY"
+                );
+                assert_eq!(
+                    origin_hits.load(Ordering::SeqCst),
+                    1,
+                    "{kind} must reach direct loopback origin"
+                );
+                proxy_task.abort();
+            }
+        }
+
         #[tokio::test]
         async fn neither_transport_follows_redirects_across_listeners_or_schemes() {
             for kind in [HttpTransportKind::Rustls, HttpTransportKind::Chromium] {
@@ -792,7 +2011,6 @@ mod tests {
                 let target_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr_a = target_a.local_addr().unwrap();
                 let server_a = tokio::spawn(async move {
-                    // Test two redirects: different port (http) and scheme change (https).
                     for location in [
                         format!("http://{addr_b}/redirected"),
                         format!("https://{addr_b}/redirected-https"),
@@ -808,7 +2026,6 @@ mod tests {
 
                 let client = SpikeClient::build(kind, &edge_fingerprint(), None, false).unwrap();
                 let target = SpikeTarget::parse_loopback(&format!("http://{addr_a}/a")).unwrap();
-                // Both 302 responses return empty body without following Location.
                 let body1 = client.get_text(&target).await.unwrap();
                 assert!(body1.is_empty());
                 let body2 = client.get_text(&target).await.unwrap();
@@ -875,7 +2092,50 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn chromium_spike_http1_preserves_complete_wire_order_across_two_requests() {
+        async fn chromium_spike_http1_preserves_pinned_wire_order_across_two_requests() {
+            // Independently pinned expected sequence (NOT derived from CHROMIUM_FETCH_HEADER_ORDER).
+            const EXPECTED_H1_REQ1: &[&str] = &[
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "authorization",
+                "x-super-properties",
+                "x-discord-locale",
+                "x-discord-timezone",
+                "x-debug-options",
+                "user-agent",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "priority",
+                "host",
+            ];
+            const EXPECTED_H1_REQ2: &[&str] = &[
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "authorization",
+                "x-super-properties",
+                "x-discord-locale",
+                "x-discord-timezone",
+                "x-debug-options",
+                "user-agent",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "cookie",
+                "priority",
+                "host",
+            ];
+
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
 
@@ -923,41 +2183,19 @@ mod tests {
             let seen = server.await.unwrap();
             assert_eq!(seen.len(), 2);
 
-            // HTTP/1.1 includes `host`; all Chromium fetch headers must appear in
-            // exact declared sequence with `authorization` at #4 and `cookie`
-            // strictly before `priority`.
-            let strip_host = |hdrs: &[(String, String)]| -> Vec<String> {
-                hdrs.iter()
-                    .map(|(k, _)| k.to_ascii_lowercase())
-                    .filter(|k| k != "host")
-                    .collect()
+            let lower_names = |hdrs: &[(String, String)]| -> Vec<String> {
+                hdrs.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
             };
+            assert_eq!(lower_names(&seen[0]), EXPECTED_H1_REQ1);
+            assert_eq!(lower_names(&seen[1]), EXPECTED_H1_REQ2);
 
-            let req1_names = strip_host(&seen[0]);
-            let expected_req1: Vec<String> = CHROMIUM_FETCH_HEADER_ORDER
+            // Verify Host value explicitly and both merged cookies on req 2.
+            let host_val = seen[1]
                 .iter()
-                .copied()
-                .filter(|&k| k != "cookie")
-                .map(str::to_string)
-                .collect();
-            assert_eq!(req1_names, expected_req1);
+                .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(host_val, Some(addr.to_string().as_str()));
 
-            let req2_names = strip_host(&seen[1]);
-            let expected_req2: Vec<String> = CHROMIUM_FETCH_HEADER_ORDER
-                .iter()
-                .copied()
-                .map(str::to_string)
-                .collect();
-            assert_eq!(req2_names, expected_req2);
-
-            // Exactly one Accept-Encoding and both cookies present in slot #17.
-            assert_eq!(
-                req2_names
-                    .iter()
-                    .filter(|n| *n == "accept-encoding")
-                    .count(),
-                1
-            );
             let cookie_val = seen[1]
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
@@ -968,9 +2206,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn chromium_spike_decodes_gzip_brotli_and_zstd_responses() {
+        async fn chromium_spike_decodes_gzip_deflate_brotli_and_zstd_responses() {
             let cases: &[(&str, &[u8], &str)] = &[
                 ("gzip", GZIP_PAYLOAD, "gzip"),
+                ("deflate", DEFLATE_PAYLOAD, "deflate"),
                 ("br", BROTLI_PAYLOAD, "br"),
                 ("zstd", ZSTD_PAYLOAD, "zstd"),
             ];
@@ -1009,49 +2248,24 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn spike_enforces_decoded_response_size_cap_including_compressed_bodies() {
-            // 300 KiB of 'a' gzipped into a tiny wire payload (> 256 KiB decoded).
-            // Generated with RFC 1952 gzip of `b"a" * 307_200`.
-            let plain_over_limit = vec![b'x'; MAX_SPIKE_RESPONSE_BYTES + 1024];
+        async fn spike_enforces_exact_decoded_byte_boundary_on_highly_compressed_gzip() {
+            let exact = gzip_290b_exact_262144();
+            let over = gzip_290b_over_262145();
+            assert!(exact.len() < 1024 && over.len() < 1024);
 
-            for kind in [HttpTransportKind::Rustls, HttpTransportKind::Chromium] {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let payload = plain_over_limit.clone();
-                let server = tokio::spawn(async move {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let _ = read_http1_headers(&mut stream).await;
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(&payload).await;
-                });
-
-                let client = SpikeClient::build(kind, &edge_fingerprint(), None, false).unwrap();
-                let target = SpikeTarget::parse_loopback(&format!("http://{addr}/big")).unwrap();
-                let err = client.get_text(&target).await.unwrap_err();
-                assert_eq!(
-                    err,
-                    HttpTransportError::ResponseTooLarge(MAX_SPIKE_RESPONSE_BYTES)
-                );
-                let _ = server.await;
-            }
-
-            // Also verify compressed over-limit body on Chromium (deflate/gzip expansion).
-            let gzip_300k = build_gzip_zeros_300k();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let _ = read_http1_headers(&mut stream).await;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    gzip_300k.len()
-                );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(&gzip_300k).await;
+                for body in [exact, over] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let _ = read_http1_headers(&mut stream).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                }
             });
 
             let client = SpikeClient::build(
@@ -1061,8 +2275,13 @@ mod tests {
                 false,
             )
             .unwrap();
-            let target = SpikeTarget::parse_loopback(&format!("http://{addr}/gzbig")).unwrap();
-            let err = client.get_text(&target).await.unwrap_err();
+            let exact_target =
+                SpikeTarget::parse_loopback(&format!("http://{addr}/exact")).unwrap();
+            let body = client.get_text(&exact_target).await.unwrap();
+            assert_eq!(body.len(), MAX_SPIKE_RESPONSE_BYTES);
+
+            let over_target = SpikeTarget::parse_loopback(&format!("http://{addr}/over")).unwrap();
+            let err = client.get_text(&over_target).await.unwrap_err();
             assert_eq!(
                 err,
                 HttpTransportError::ResponseTooLarge(MAX_SPIKE_RESPONSE_BYTES)
@@ -1070,41 +2289,58 @@ mod tests {
             let _ = server.await;
         }
 
-        /// Minimal valid gzip stream expanding to 300 KiB of ASCII `'a'` using
-        /// uncompressed RFC 1951 stored blocks (small, zero external deps).
-        fn build_gzip_zeros_300k() -> Vec<u8> {
-            const TOTAL: usize = 300 * 1024;
-            const BLOCK: usize = 65_535;
-            let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
-            let mut rem = TOTAL;
-            let mut crc: u32 = 0xffff_ffff;
-            while rem > 0 {
-                let n = rem.min(BLOCK);
-                rem -= n;
-                let bfinal = u8::from(rem == 0);
-                out.push(bfinal);
-                let len = n as u16;
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(&(!len).to_le_bytes());
-                out.extend(std::iter::repeat_n(b'a', n));
-                for _ in 0..n {
-                    crc ^= u32::from(b'a');
-                    for _ in 0..8 {
-                        crc = if crc & 1 != 0 {
-                            (crc >> 1) ^ 0xedb8_8320
-                        } else {
-                            crc >> 1
-                        };
-                    }
-                }
-            }
-            out.extend_from_slice(&(!crc).to_le_bytes());
-            out.extend_from_slice(&(TOTAL as u32).to_le_bytes());
-            out
-        }
-
         #[tokio::test]
-        async fn chromium_spike_http2_preserves_complete_wire_order_and_repeated_cookies() {
+        async fn chromium_spike_http2_preserves_pinned_wire_order_and_distinct_cookie_values() {
+            // Independently pinned expected H2 sequence (NOT derived from CHROMIUM_FETCH_HEADER_ORDER).
+            const EXPECTED_H2_REQ1: &[&str] = &[
+                ":method",
+                ":authority",
+                ":scheme",
+                ":path",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "authorization",
+                "x-super-properties",
+                "x-discord-locale",
+                "x-discord-timezone",
+                "x-debug-options",
+                "user-agent",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "priority",
+            ];
+            const EXPECTED_H2_REQ2: &[&str] = &[
+                ":method",
+                ":authority",
+                ":scheme",
+                ":path",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "authorization",
+                "x-super-properties",
+                "x-discord-locale",
+                "x-discord-timezone",
+                "x-debug-options",
+                "user-agent",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "cookie",
+                "cookie",
+                "priority",
+            ];
+
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
 
@@ -1114,7 +2350,6 @@ mod tests {
                 stream.read_exact(&mut preface).await.unwrap();
                 assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
 
-                // Send empty server SETTINGS frame.
                 write_h2_frame(&mut stream, 0x04, 0x00, 0, &[]).await;
 
                 let mut decoder = MiniHpackDecoder::default();
@@ -1124,11 +2359,9 @@ mod tests {
                 while requests_headers.len() < 2 {
                     let (frame_type, flags, stream_id, payload) = read_h2_frame(&mut stream).await;
                     match frame_type {
-                        // SETTINGS: ACK non-ACK client settings.
                         0x04 if flags & 0x01 == 0 => {
                             write_h2_frame(&mut stream, 0x04, 0x01, 0, &[]).await;
                         }
-                        // HEADERS
                         0x01 => {
                             let mut pos = 0;
                             let pad_len = if flags & 0x08 != 0 {
@@ -1164,14 +2397,12 @@ mod tests {
                             let idx = requests_headers.len();
                             requests_headers.push(decoded);
 
-                            // Encode HTTP/2 200 response (+ two Set-Cookie headers on req 0).
-                            let mut resp_hpack = vec![0x88]; // :status: 200 (static index 8)
+                            let mut resp_hpack = vec![0x88]; // :status: 200
                             if idx == 0 {
                                 for cookie in [
                                     "__dcfduid=h2val1; Path=/; HttpOnly",
                                     "__sdcfduid=h2val2; Path=/; HttpOnly",
                                 ] {
-                                    // Literal without indexing, name = static index 55 (set-cookie)
                                     resp_hpack.push(0x0f);
                                     resp_hpack.push(55 - 15);
                                     resp_hpack.push(cookie.len() as u8);
@@ -1213,29 +2444,83 @@ mod tests {
             assert_eq!(seen.len(), 2);
 
             let req1_names: Vec<&str> = seen[0].iter().map(|(k, _)| k.as_str()).collect();
-            let mut expected1 = vec![":method", ":authority", ":scheme", ":path"];
-            expected1.extend(
-                CHROMIUM_FETCH_HEADER_ORDER
-                    .iter()
-                    .copied()
-                    .filter(|&k| k != "cookie"),
-            );
-            assert_eq!(req1_names, expected1);
+            assert_eq!(req1_names, EXPECTED_H2_REQ1);
 
-            // In HTTP/2, wreq emits each cookie as a separate `cookie` header
-            // field (RFC 9113 §8.2.3); both must appear together in slot #17
-            // strictly after `accept-language` and strictly before `priority`.
             let req2_names: Vec<&str> = seen[1].iter().map(|(k, _)| k.as_str()).collect();
-            let mut expected2 = vec![":method", ":authority", ":scheme", ":path"];
-            for &name in CHROMIUM_FETCH_HEADER_ORDER {
-                if name == "cookie" {
-                    expected2.push("cookie");
-                    expected2.push("cookie");
-                } else {
-                    expected2.push(name);
-                }
+            assert_eq!(req2_names, EXPECTED_H2_REQ2);
+
+            // Verify both distinct H2 cookie values (not only repeated names).
+            let mut cookie_vals: Vec<&str> = seen[1]
+                .iter()
+                .filter(|(k, _)| k == "cookie")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            cookie_vals.sort_unstable();
+            assert_eq!(cookie_vals, vec!["__dcfduid=h2val1", "__sdcfduid=h2val2"]);
+        }
+
+        #[test]
+        fn sensitive_fenced_cookie_store_marks_sensitive_and_fences_stale_writes() {
+            use crate::transport::chromium_rest::SensitiveFencedCookieStore;
+            use wreq::cookie::{CookieStore, Cookies};
+
+            let seed = CookieSeed::parse("__dcfduid=s1; __sdcfduid=s2").unwrap();
+            let store = Arc::new(SensitiveFencedCookieStore::new(
+                Some(&seed),
+                Some("http://127.0.0.1:8080/"),
+            ));
+            let uri: wreq::Uri = "http://127.0.0.1:8080/api/v9/users/@me".parse().unwrap();
+
+            // Both H1 Compressed and H2 Uncompressed values must have is_sensitive() == true.
+            match store.cookies(&uri, wreq::Version::HTTP_11) {
+                Cookies::Compressed(val) => assert!(val.is_sensitive()),
+                other => panic!("expected compressed H1 cookies, got {other:?}"),
             }
-            assert_eq!(req2_names, expected2);
+            match store.cookies(&uri, wreq::Version::HTTP_2) {
+                Cookies::Uncompressed(vals) => {
+                    assert_eq!(vals.len(), 2);
+                    assert!(vals.iter().all(|v| v.is_sensitive()));
+                }
+                other => panic!("expected uncompressed H2 cookies, got {other:?}"),
+            }
+
+            // Simulate request from gen 0 still in flight when token rotates to gen 1.
+            let old_flight = store.begin_request(0);
+            store.rotate_generation(1);
+            assert!(matches!(
+                store.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Empty
+            ));
+
+            // Stale Set-Cookie arriving while gen 0 is in flight must be dropped.
+            let stale = wreq::header::HeaderValue::from_static("__dcfduid=stale; Path=/");
+            store.set_cookies(&mut std::iter::once(&stale), &uri);
+            assert!(matches!(
+                store.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Empty
+            ));
+
+            // Once gen 0 finishes, gen 1 accepts fresh cookies again.
+            drop(old_flight);
+            let fresh = wreq::header::HeaderValue::from_static("__dcfduid=fresh; Path=/");
+            store.set_cookies(&mut std::iter::once(&fresh), &uri);
+            assert!(matches!(
+                store.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Compressed(_)
+            ));
+
+            // Terminal purge permanently clears and fences all future writes.
+            store.purge_terminal();
+            assert!(matches!(
+                store.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Empty
+            ));
+            let post_reject = wreq::header::HeaderValue::from_static("__dcfduid=late; Path=/");
+            store.set_cookies(&mut std::iter::once(&post_reject), &uri);
+            assert!(matches!(
+                store.cookies(&uri, wreq::Version::HTTP_11),
+                Cookies::Empty
+            ));
         }
 
         async fn read_h2_frame(stream: &mut tokio::net::TcpStream) -> (u8, u8, u32, Vec<u8>) {
@@ -1271,7 +2556,6 @@ mod tests {
             stream.write_all(&frame).await.unwrap();
         }
 
-        /// Minimal RFC 7541 HPACK decoder for the in-process HTTP/2 loopback test.
         #[derive(Default)]
         struct MiniHpackDecoder {
             dynamic: Vec<(String, String)>,

@@ -35,10 +35,16 @@ mod test_log;
 pub mod transport;
 pub mod types;
 
-pub use client::{DiscordClient, DiscordError, SharedDiscordClient, Token, TokenKind};
+pub use client::{
+    DiscordClient, DiscordClientConfig, DiscordError, SharedDiscordClient, Token, TokenKind,
+};
 pub use client_profile::{BrowserFingerprint, ClientProfile, ClientProfileError, LaunchIds};
 pub use credential::{CredentialRejection, CredentialStatus, RejectionEvidence};
 pub use endpoints::DiscordRequest;
 pub use error::{ApiError, BucketWait, ClientMetrics, ErrorSource, MetricsSnapshot};
 pub use rate_limit::RequestPriority;
 pub use request_budget::{RequestBudget, RequestBudgetConfig};
+pub use transport::{
+    AcceptLanguage, ChromiumTransportConfig, CookieSeed, HttpTransportConfig, HttpTransportError,
+    HttpTransportKind, HTTP_TRANSPORT_ENV,
+};

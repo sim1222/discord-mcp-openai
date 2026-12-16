@@ -279,7 +279,8 @@ impl ApiError {
             | DiscordError::MessagePageTooLarge(_)
             | DiscordError::EmptyToken
             | DiscordError::MalformedToken
-            | DiscordError::ProfileRequiresUserToken => Self {
+            | DiscordError::ProfileRequiresUserToken
+            | DiscordError::TransportConfig(_) => Self {
                 error_source: ErrorSource::Client,
                 code: "invalid_request",
                 http_status: None,

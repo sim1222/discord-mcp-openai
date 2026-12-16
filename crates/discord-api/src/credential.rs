@@ -9,7 +9,7 @@
 //! Nothing in this module renders the token: rejections, rotations and
 //! status snapshots carry evidence and times, never credentials.
 
-use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use serde::Serialize;
 use tracing::{debug, error, warn};
@@ -116,11 +116,19 @@ impl Verdict {
     }
 }
 
+/// Notification hook for credential invalidation and rotation (e.g. purging
+/// in-memory cookies synchronously before any later response can use them).
+pub(crate) trait CredentialInvalidationHook: Send + Sync {
+    fn on_rejected(&self);
+    fn on_rotated(&self, new_generation: u64);
+}
+
 /// Owns the token of one client and its terminal rejection.
 pub(crate) struct Credential {
     kind: TokenKind,
     slot: RwLock<Slot>,
     rejection: OnceLock<CredentialRejection>,
+    hook: RwLock<Option<Arc<dyn CredentialInvalidationHook>>>,
 }
 
 impl std::fmt::Debug for Credential {
@@ -145,6 +153,33 @@ impl Credential {
                 rotated_at: None,
             }),
             rejection: OnceLock::new(),
+            hook: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn set_invalidation_hook(&self, hook: Arc<dyn CredentialInvalidationHook>) {
+        *self.hook.write().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    fn notify_rejected(&self) {
+        let hook = self
+            .hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook.on_rejected();
+        }
+    }
+
+    fn notify_rotated(&self, new_generation: u64) {
+        let hook = self
+            .hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook.on_rotated(new_generation);
         }
     }
 
@@ -182,6 +217,7 @@ impl Credential {
         drop(slot);
         match (tripped, self.rejection.get()) {
             (Some(rejection), _) => {
+                self.notify_rejected();
                 log_rejection(&rejection.via);
                 Verdict::Tripped(rejection)
             }
@@ -206,8 +242,10 @@ impl Credential {
         }
         slot.token = replacement;
         slot.generation += 1;
+        let new_generation = slot.generation;
         slot.rotated_at = Some(now());
         drop(slot);
+        self.notify_rotated(new_generation);
         warn!(
             "Discord issued a replacement token at Gateway READY and it is now in use; \
              the token from the secret file is superseded and a restart will reuse it. \

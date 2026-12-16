@@ -26,9 +26,13 @@ use crate::{
     error::{parse_discord_error_body, ApiError, ClientMetrics},
     rate_limit::{
         RateLimitError, RateLimiter, RequestPriority, WaitBudget, DEFAULT_MAX_CONCURRENT_REQUESTS,
-        MAX_COOLDOWN,
     },
     request_budget::{Admission, RequestBudget},
+    transport::{
+        build_rest_transport, secs_to_duration, HttpTransportConfig, HttpTransportError,
+        HttpTransportKind, RateLimitHeaders, RestTransport, SensitiveAuthorization,
+        TransportRequest,
+    },
 };
 
 /// The answer an identical request in flight shares with its followers.
@@ -45,6 +49,8 @@ const NOTABLE_PRE_WAIT: Duration = Duration::from_secs(5);
 
 /// Upper bound on reading a `429` or `401` body for its JSON fields.
 const MAX_ERROR_BODY: usize = 4096;
+/// Upper bound on decoded bytes collected for other non-2xx error bodies.
+const MAX_API_ERROR_BODY: usize = 64 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest Discord error `message` written to logs.
@@ -129,6 +135,8 @@ pub enum DiscordError {
     MalformedToken,
     #[error("the browser client profile requires a user token")]
     ProfileRequiresUserToken,
+    #[error("invalid HTTP transport configuration: {0}")]
+    TransportConfig(#[from] HttpTransportError),
     #[error("discord api error: status {status}, body: {body}")]
     Api { status: u16, body: String },
     /// Discord rejected the credential. `http_status` and `discord_code` are
@@ -184,9 +192,46 @@ pub enum TokenKind {
     Bot,
 }
 
+/// Unified configuration for building a [`DiscordClient`].
+///
+/// Enforces compatibility between `token_kind`, `profile`, and `transport`
+/// together in one constructor so a configured transport can never be silently
+/// replaced or mismatched with its client profile.
+#[derive(Debug, Clone)]
+pub struct DiscordClientConfig {
+    pub token_kind: TokenKind,
+    pub base: String,
+    pub max_concurrent_requests: usize,
+    pub profile: ClientProfile,
+    pub transport: HttpTransportConfig,
+}
+
+impl DiscordClientConfig {
+    pub fn new(token_kind: TokenKind, base: String, max_concurrent_requests: usize) -> Self {
+        Self {
+            token_kind,
+            base,
+            max_concurrent_requests,
+            profile: ClientProfile::default(),
+            transport: HttpTransportConfig::default(),
+        }
+    }
+
+    pub fn with_profile(mut self, profile: ClientProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub fn with_transport(mut self, transport: HttpTransportConfig) -> Self {
+        self.transport = transport;
+        self
+    }
+}
+
 /// Read-only Discord client.
 pub struct DiscordClient {
-    http: reqwest::Client,
+    transport: Arc<dyn RestTransport>,
+    transport_config: HttpTransportConfig,
     credential: Arc<Credential>,
     base: String,
     rate: RateLimiter,
@@ -233,14 +278,9 @@ impl fmt::Debug for DiscordClient {
             .field("credential", &self.credential)
             .field("base", &self.base)
             .field("client_profile", &self.profile.name())
+            .field("http_transport", &self.transport.kind().name())
             .finish_non_exhaustive()
     }
-}
-
-/// The `Authorization` header of one attempt and the token generation it carries.
-struct Authorization {
-    value: reqwest::header::HeaderValue,
-    generation: u64,
 }
 
 impl DiscordClient {
@@ -264,25 +304,49 @@ impl DiscordClient {
         )
     }
 
+    /// Build a client from a unified [`DiscordClientConfig`], validating
+    /// `token_kind`, `profile`, and `transport` together.
+    pub fn from_config(token: Token, config: DiscordClientConfig) -> Result<Self, DiscordError> {
+        let transport = build_rest_transport(
+            config.token_kind,
+            &config.profile,
+            &config.transport,
+            &config.base,
+        )?;
+        let credential = Arc::new(Credential::new(token, config.token_kind));
+        if let Some(hook) = transport.invalidation_hook() {
+            credential.set_invalidation_hook(hook);
+        }
+        Ok(Self {
+            transport,
+            transport_config: config.transport,
+            credential,
+            base: config.base,
+            rate: RateLimiter::new(config.max_concurrent_requests),
+            metrics: ClientMetrics::default(),
+            profile: config.profile,
+            gateway_session_started: std::sync::atomic::AtomicBool::new(false),
+            holds: None,
+            budget: None,
+            in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
     pub fn with_options(
         token: Token,
         token_kind: TokenKind,
         base: String,
         max_concurrent_requests: usize,
     ) -> Result<Self, DiscordError> {
-        let profile = ClientProfile::default();
-        Ok(Self {
-            http: http_client(&profile)?,
-            credential: Arc::new(Credential::new(token, token_kind)),
-            base,
-            rate: RateLimiter::new(max_concurrent_requests),
-            metrics: ClientMetrics::default(),
-            profile,
-            gateway_session_started: std::sync::atomic::AtomicBool::new(false),
-            holds: None,
-            budget: None,
-            in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
-        })
+        Self::from_config(
+            token,
+            DiscordClientConfig::new(token_kind, base, max_concurrent_requests),
+        )
+    }
+
+    /// The HTTP transport stack active on this client.
+    pub fn http_transport(&self) -> HttpTransportKind {
+        self.transport.kind()
     }
 
     /// Send every later request within `budget`. A request the budget
@@ -320,14 +384,19 @@ impl DiscordClient {
 
     /// Present `profile` on every later REST request and Gateway observation.
     ///
-    /// The browser profile is refused for a bot token: a bot cannot be the
-    /// web client.
+    /// Preserves and re-validates the configured HTTP transport so a configured
+    /// `Chromium` transport is never silently replaced with `Rustls`.
     pub fn with_client_profile(mut self, profile: ClientProfile) -> Result<Self, DiscordError> {
-        if matches!(profile, ClientProfile::Browser(_)) && self.credential.kind() == TokenKind::Bot
-        {
-            return Err(DiscordError::ProfileRequiresUserToken);
+        let transport = build_rest_transport(
+            self.credential.kind(),
+            &profile,
+            &self.transport_config,
+            &self.base,
+        )?;
+        if let Some(hook) = transport.invalidation_hook() {
+            self.credential.set_invalidation_hook(hook);
         }
-        self.http = http_client(&profile)?;
+        self.transport = transport;
         self.profile = profile;
         Ok(self)
     }
@@ -342,14 +411,10 @@ impl DiscordClient {
         &self.metrics
     }
 
-    /// Value of the `Authorization` header, marked sensitive so HTTP layers
-    /// redact it from their own debug/trace output. Kept private so the
-    /// credential cannot escape through accidental formatting.
-    ///
-    /// This is the only way REST obtains the token, and it is called right
-    /// before every attempt: once the credential is rejected it fails, so no
-    /// request is sent with it.
-    fn authorization_header(&self, route: &str) -> Result<Authorization, DiscordError> {
+    /// Build the sensitive `Authorization` payload and generation for one
+    /// attempt. Called right before every attempt: once the credential is
+    /// rejected it fails, so no request is sent with it.
+    fn authorization_header(&self, route: &str) -> Result<SensitiveAuthorization, DiscordError> {
         let active = self
             .credential
             .active()
@@ -358,13 +423,10 @@ impl DiscordClient {
             TokenKind::User => active.token.expose().to_string(),
             TokenKind::Bot => format!("Bot {}", active.token.expose()),
         };
-        let mut value = reqwest::header::HeaderValue::from_str(&raw)
-            .map_err(|_| DiscordError::MalformedToken)?;
-        value.set_sensitive(true);
-        Ok(Authorization {
-            value,
-            generation: active.generation,
-        })
+        let auth = SensitiveAuthorization::new(raw, active.generation);
+        // Validate header syntax eagerly so malformed tokens fail before I/O.
+        let _ = auth.to_reqwest_header()?;
+        Ok(auth)
     }
 
     /// Maximum HTTP attempts for one logical request, including rate-limit retries.
@@ -526,10 +588,10 @@ impl DiscordClient {
         deadline: Duration,
         mut budget: WaitBudget,
     ) -> Result<Value, DiscordError> {
-        let url = format!("{}{}", self.base, path);
         let route = req.bucket_key();
         let key = req.rate_limit_key();
         let query = req.query();
+        let request_url = build_request_url(&self.base, path, &query)?;
 
         // Discord's answer that called for the next attempt.
         let mut answered: Option<DiscordError> = None;
@@ -563,30 +625,31 @@ impl DiscordClient {
             }
             // Taken after the rate-limit wait: a rejection during the wait stops this attempt.
             let authorization = self.authorization_header(&route)?;
+            let generation = authorization.generation;
 
             debug!(attempt, "dispatching read-only discord request");
             self.metrics.record_request();
             let response = self
-                .http
-                .get(&url)
-                .query(&query)
-                .header(reqwest::header::AUTHORIZATION, authorization.value)
-                .send()
-                .await
-                .map_err(transport_error)?;
+                .transport
+                .send_get(TransportRequest {
+                    url: request_url.clone(),
+                    authorization,
+                })
+                .await?;
 
-            let status = response.status();
-            let headers = response.headers().clone();
-            let remaining = header_u32(&headers, "x-ratelimit-remaining");
-            let reset_after = header_secs(&headers, "x-ratelimit-reset-after");
+            let status = response.status;
+            let rate_headers = response.rate_headers;
+            let remaining = rate_headers.remaining;
+            let reset_after = rate_headers.reset_after;
 
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                // Tripped on the status line: no other request starts while the body is read.
+            if status == 401 {
+                // Tripped on the status line: no other request starts while the body is read,
+                // and any attached cookie store is purged synchronously via the credential hook.
                 let verdict = self.credential.reject(
-                    authorization.generation,
+                    generation,
                     RejectionEvidence::Rest {
                         route: route.clone(),
-                        http_status: status.as_u16(),
+                        http_status: status,
                         discord_code: None,
                     },
                 );
@@ -601,16 +664,15 @@ impl DiscordClient {
                     }
                     _ => None,
                 };
-                self.rate.record(
-                    &key,
-                    remaining,
-                    reset_after,
-                    header_secs(&headers, "retry-after"),
-                );
-                let body = read_error_body(response).await;
+                self.rate
+                    .record(&key, remaining, reset_after, rate_headers.retry_after);
+                let body = response
+                    .body
+                    .read_bounded_error(MAX_ERROR_BODY, ERROR_BODY_TIMEOUT)
+                    .await;
                 drop(guard);
                 let (discord_code, _) = parse_discord_error_body(&body);
-                log_failed_response(&route, status.as_u16(), &body);
+                log_failed_response(&route, status, &body);
                 if let Some(recording) = recording {
                     let _ = recording.await;
                 }
@@ -618,7 +680,7 @@ impl DiscordClient {
                     Some(rejection) => {
                         return Err(DiscordError::CredentialRejected {
                             rejection: Box::new(rejection),
-                            http_status: Some(status.as_u16()),
+                            http_status: Some(status),
                             discord_code,
                         })
                     }
@@ -631,30 +693,39 @@ impl DiscordClient {
                 }
             }
 
-            if status.as_u16() != 429 {
-                let retry_after = header_secs(&headers, "retry-after");
-                self.rate.record(&key, remaining, reset_after, retry_after);
-                let text = response.text().await.map_err(transport_error)?;
-                drop(guard);
-                if !status.is_success() {
-                    log_failed_response(&route, status.as_u16(), &text);
+            if status != 429 {
+                self.rate
+                    .record(&key, remaining, reset_after, rate_headers.retry_after);
+                if !(200..300).contains(&status) {
+                    let text = response
+                        .body
+                        .read_bounded_error(MAX_API_ERROR_BODY, ERROR_BODY_TIMEOUT)
+                        .await;
+                    drop(guard);
+                    log_failed_response(&route, status, &text);
                     return Err(DiscordError::Api {
-                        status: status.as_u16(),
+                        status,
                         body: truncate(text, 512),
                     });
                 }
+                let text = response.body.read_text().await?;
+                drop(guard);
+                info!(route = %route, status, "discord answered");
                 return serde_json::from_str(&text)
                     .map_err(|e| DiscordError::InvalidResponse(e.to_string()));
             }
 
             self.metrics.record_rate_limit_hit();
-            let from_headers = RateLimitHit::from_headers(&headers);
+            let from_headers = RateLimitHit::from_rate_headers(&rate_headers);
             let applied_early = from_headers.retry_after.is_some() || from_headers.global;
             if applied_early {
                 // Close the window for other senders before awaiting the body.
                 self.apply_hit(&key, remaining, reset_after, &from_headers);
             }
-            let body = read_error_body(response).await;
+            let body = response
+                .body
+                .read_bounded_error(MAX_ERROR_BODY, ERROR_BODY_TIMEOUT)
+                .await;
             let hit = from_headers.merge_body(&body);
             if !applied_early || hit != from_headers {
                 self.apply_hit(&key, remaining, reset_after, &hit);
@@ -740,18 +811,16 @@ struct RateLimitHit {
 }
 
 impl RateLimitHit {
-    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
-        let header_is = |name: &str, value: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case(value))
-        };
+    fn from_rate_headers(headers: &RateLimitHeaders) -> Self {
         Self {
-            retry_after: header_secs(headers, "retry-after"),
-            global: header_is("x-ratelimit-global", "true")
-                || header_is("x-ratelimit-scope", "global"),
+            retry_after: headers.retry_after,
+            global: headers.global,
         }
+    }
+
+    #[cfg(test)]
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        Self::from_rate_headers(&RateLimitHeaders::from_reqwest(headers))
     }
 
     /// Combine with the JSON body (`{"retry_after": 1.5, "global": true}`),
@@ -773,22 +842,32 @@ impl RateLimitHit {
     }
 }
 
-/// HTTP client sending `profile`'s User-Agent and headers on every request.
-fn http_client(profile: &ClientProfile) -> Result<reqwest::Client, DiscordError> {
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-    let mut headers = HeaderMap::new();
-    for (name, value) in profile.rest_headers() {
-        let value = HeaderValue::from_str(&value).map_err(|_| {
-            DiscordError::Transport(format!("client profile header {name} has an invalid value"))
-        })?;
-        headers.insert(HeaderName::from_static(name), value);
+/// Build the canonical request URL from `base`, `path`, and `query`, verifying
+/// that the final URL preserves `base`'s exact origin and contains no userinfo.
+fn build_request_url(
+    base: &str,
+    path: &str,
+    query: &[(String, String)],
+) -> Result<reqwest::Url, DiscordError> {
+    let base_url = reqwest::Url::parse(base)
+        .map_err(|_| DiscordError::Transport("invalid base URL".into()))?;
+    if !base_url.username().is_empty() || base_url.password().is_some() {
+        return Err(DiscordError::Transport(
+            "base URL must not contain userinfo".into(),
+        ));
     }
-    reqwest::Client::builder()
-        .user_agent(profile.user_agent())
-        .default_headers(headers)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| DiscordError::Transport(e.to_string()))
+    let mut url = reqwest::Url::parse(&format!("{base}{path}"))
+        .map_err(|_| DiscordError::Transport("invalid request URL".into()))?;
+    if !url.username().is_empty() || url.password().is_some() || url.origin() != base_url.origin() {
+        return Err(DiscordError::Transport(
+            "request URL escaped configured origin".into(),
+        ));
+    }
+    if !query.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    Ok(url)
 }
 
 fn truncate(s: String, max: usize) -> String {
@@ -801,10 +880,6 @@ fn truncate(s: String, max: usize) -> String {
         }
         s[..end].to_string()
     }
-}
-
-fn transport_error(error: reqwest::Error) -> DiscordError {
-    DiscordError::Transport(error.without_url().to_string())
 }
 
 /// A request refused before sending because the credential was rejected earlier.
@@ -828,38 +903,6 @@ fn log_failed_response(route: &str, status: u16, body: &str) {
     } else {
         warn!(route = %route, status, discord_code, discord_message, "discord answered with an error");
     }
-}
-
-/// Read at most [`MAX_ERROR_BODY`] bytes within [`ERROR_BODY_TIMEOUT`]; a
-/// failed or slow read yields what arrived.
-async fn read_error_body(mut response: reqwest::Response) -> String {
-    let mut body = Vec::new();
-    let read = async {
-        while let Ok(Some(chunk)) = response.chunk().await {
-            body.extend_from_slice(&chunk);
-            if body.len() >= MAX_ERROR_BODY {
-                break;
-            }
-        }
-    };
-    let _ = tokio::time::timeout(ERROR_BODY_TIMEOUT, read).await;
-    body.truncate(MAX_ERROR_BODY);
-    String::from_utf8_lossy(&body).into_owned()
-}
-
-fn header_u32(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u32> {
-    headers.get(name)?.to_str().ok()?.trim().parse::<u32>().ok()
-}
-
-fn header_secs(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Duration> {
-    let raw = headers.get(name)?.to_str().ok()?.trim();
-    // Discord sends fractional seconds here.
-    secs_to_duration(raw.parse().ok()?)
-}
-
-fn secs_to_duration(secs: f64) -> Option<Duration> {
-    (secs.is_finite() && secs >= 0.0)
-        .then(|| Duration::from_secs_f64(secs.min(MAX_COOLDOWN.as_secs_f64())))
 }
 
 /// Shared handle to the client.
@@ -982,9 +1025,17 @@ mod tests {
                 4,
             )
             .unwrap();
-            let header = client.authorization_header("GET /users/@me").unwrap().value;
+            let auth = client.authorization_header("GET /users/@me").unwrap();
+            assert!(!format!("{auth:?}").contains(SECRET));
+            let header = auth.to_reqwest_header().unwrap();
             assert!(header.is_sensitive());
             assert!(!format!("{header:?}").contains(SECRET));
+            #[cfg(feature = "chromium-transport")]
+            {
+                let wreq_header = auth.to_wreq_header().unwrap();
+                assert!(wreq_header.is_sensitive());
+                assert!(!format!("{wreq_header:?}").contains(SECRET));
+            }
         }
     }
 
@@ -2351,6 +2402,550 @@ mod tests {
             assert_eq!(status.state, SessionState::Held);
             assert_eq!(status.state_reason.as_deref(), Some("test_hold"));
             first.shutdown().await;
+        }
+    }
+
+    mod dual_backend_parity {
+        use super::*;
+        use crate::account_observation::test_gateway;
+        use crate::client_profile::{BrowserFingerprint, LaunchIds};
+        use crate::gateway_session::Hold;
+        use crate::transport::{
+            AcceptLanguage, ChromiumTransportConfig, CookieSeed, HttpTransportConfig,
+            HttpTransportError, HttpTransportKind,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[cfg(feature = "chromium-transport")]
+        use std::sync::Mutex;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const EDGE_148_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0";
+        const COOKIE_SENTINEL: &str = "COOKIE_SENTINEL_DO_NOT_LOG_98765";
+
+        fn browser_profile() -> ClientProfile {
+            ClientProfile::Browser(
+                BrowserFingerprint::new(
+                    EDGE_148_UA,
+                    693_686,
+                    "ja",
+                    "Asia/Tokyo",
+                    LaunchIds::generate(),
+                )
+                .unwrap(),
+            )
+        }
+
+        fn active_backends() -> Vec<HttpTransportKind> {
+            #[cfg(feature = "chromium-transport")]
+            {
+                vec![HttpTransportKind::Rustls, HttpTransportKind::Chromium]
+            }
+            #[cfg(not(feature = "chromium-transport"))]
+            {
+                vec![HttpTransportKind::Rustls]
+            }
+        }
+
+        fn build_client(
+            kind: HttpTransportKind,
+            base: &str,
+            cookie_seed: Option<CookieSeed>,
+            accept_language: Option<AcceptLanguage>,
+        ) -> DiscordClient {
+            let transport = match kind {
+                HttpTransportKind::Rustls => HttpTransportConfig::Rustls,
+                HttpTransportKind::Chromium => {
+                    HttpTransportConfig::Chromium(ChromiumTransportConfig {
+                        accept_language,
+                        cookie_seed,
+                    })
+                }
+            };
+            DiscordClient::from_config(
+                Token::new(SECRET).unwrap(),
+                DiscordClientConfig::new(TokenKind::User, base.to_string(), 4)
+                    .with_profile(browser_profile())
+                    .with_transport(transport),
+            )
+            .unwrap()
+        }
+
+        async fn read_req(stream: &mut tokio::net::TcpStream) -> (String, Vec<(String, String)>) {
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            let path = req_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    headers.push((k.to_string(), v.trim().to_string()));
+                }
+            }
+            (path, headers)
+        }
+
+        #[test]
+        fn unified_constructor_enforces_profile_and_feature_compatibility() {
+            // Chromium transport requires the browser profile (errors on Reader).
+            let err = DiscordClient::from_config(
+                Token::new(SECRET).unwrap(),
+                DiscordClientConfig::new(TokenKind::User, API_BASE.to_string(), 4)
+                    .with_profile(ClientProfile::Reader)
+                    .with_transport(HttpTransportConfig::Chromium(
+                        ChromiumTransportConfig::default(),
+                    )),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                DiscordError::TransportConfig(HttpTransportError::RequiresBrowserProfile)
+            ));
+
+            #[cfg(not(feature = "chromium-transport"))]
+            {
+                let err = DiscordClient::from_config(
+                    Token::new(SECRET).unwrap(),
+                    DiscordClientConfig::new(TokenKind::User, API_BASE.to_string(), 4)
+                        .with_profile(browser_profile())
+                        .with_transport(HttpTransportConfig::Chromium(
+                            ChromiumTransportConfig::default(),
+                        )),
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    DiscordError::TransportConfig(HttpTransportError::FeatureDisabled)
+                ));
+            }
+
+            #[cfg(feature = "chromium-transport")]
+            {
+                let client = build_client(
+                    HttpTransportKind::Chromium,
+                    API_BASE,
+                    Some(CookieSeed::parse(&format!("__dcfduid={COOKIE_SENTINEL}")).unwrap()),
+                    None,
+                );
+                assert_eq!(client.http_transport(), HttpTransportKind::Chromium);
+                let debug = format!("{client:?}");
+                assert!(!debug.contains(SECRET));
+                assert!(!debug.contains(COOKIE_SENTINEL));
+                assert!(debug.contains("chromium"));
+
+                // Reconfiguring with another browser profile preserves Chromium (never downgrades).
+                let updated = client.with_client_profile(browser_profile()).unwrap();
+                assert_eq!(updated.http_transport(), HttpTransportKind::Chromium);
+
+                // Reconfiguring with Reader profile on a Chromium client is refused.
+                let err = updated
+                    .with_client_profile(ClientProfile::Reader)
+                    .unwrap_err();
+                assert!(matches!(
+                    err,
+                    DiscordError::TransportConfig(HttpTransportError::RequiresBrowserProfile)
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn both_backends_refuse_redirects_and_never_hit_second_listener() {
+            for kind in active_backends() {
+                let target_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr_b = target_b.local_addr().unwrap();
+                let hits_b = Arc::new(AtomicUsize::new(0));
+                let hits_b_c = Arc::clone(&hits_b);
+                let server_b = tokio::spawn(async move {
+                    if let Ok((mut s, _)) = target_b.accept().await {
+                        hits_b_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    }
+                });
+
+                let target_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr_a = target_a.local_addr().unwrap();
+                let server_a = tokio::spawn(async move {
+                    let (mut s, _) = target_a.accept().await.unwrap();
+                    let _ = read_req(&mut s).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                });
+
+                let client = build_client(kind, &format!("http://{addr_a}"), None, None);
+                let err = client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, DiscordError::Api { status: 302, .. }),
+                    "{kind}: {err:?}"
+                );
+                server_a.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert_eq!(hits_b.load(Ordering::SeqCst), 0, "{kind} followed redirect");
+                server_b.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn both_backends_latch_401_record_hold_before_stalled_body_and_purge_cookies() {
+            for kind in active_backends() {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let hits = Arc::new(AtomicUsize::new(0));
+                let hits_c = Arc::clone(&hits);
+                let server = tokio::spawn(async move {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_req(&mut s).await;
+                    // Send 401 status + Set-Cookie, then stall the body past ERROR_BODY_TIMEOUT.
+                    let head = "HTTP/1.1 401 Unauthorized\r\nSet-Cookie: __dcfduid=late_after_401; Path=/\r\nContent-Length: 500\r\n\r\n{\"code\":0}";
+                    s.write_all(head.as_bytes()).await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+
+                let holds = Arc::new(test_gateway::RecordedHolds::default());
+                let seed = CookieSeed::parse(&format!("__dcfduid={COOKIE_SENTINEL}")).unwrap();
+                let client = build_client(kind, &format!("http://{addr}"), Some(seed), None)
+                    .with_hold_ledger(Arc::clone(&holds) as _);
+
+                let err = client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        DiscordError::CredentialRejected {
+                            http_status: Some(401),
+                            ..
+                        }
+                    ),
+                    "{kind}: {err:?}"
+                );
+                assert_eq!(holds.holds(), vec![Hold::CredentialRejected]);
+
+                // Subsequent request is refused locally before touching the network.
+                let err2 = client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    err2,
+                    DiscordError::CredentialRejected {
+                        http_status: None,
+                        ..
+                    }
+                ));
+                assert_eq!(hits.load(Ordering::SeqCst), 1);
+                server.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn both_backends_handle_429_fractional_retry_malformed_unrelated_headers_and_global_hold(
+        ) {
+            for kind in active_backends() {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let hits = Arc::new(AtomicUsize::new(0));
+                let hits_c = Arc::clone(&hits);
+                let server = tokio::spawn(async move {
+                    for attempt in 0..2 {
+                        let (mut s, _) = listener.accept().await.unwrap();
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_req(&mut s).await;
+                        if attempt == 0 {
+                            // Include malformed non-UTF-8 unrelated header + duplicate headers + fractional retry_after.
+                            let mut resp = Vec::new();
+                            resp.extend_from_slice(b"HTTP/1.1 429 Too Many Requests\r\n");
+                            resp.extend_from_slice(b"X-Unrelated-Binary: \xff\xfe\xfd\r\n");
+                            resp.extend_from_slice(b"X-RateLimit-Remaining: 0\r\n");
+                            resp.extend_from_slice(b"X-RateLimit-Reset-After: 0.05\r\n");
+                            resp.extend_from_slice(b"Retry-After: 0.05\r\n");
+                            resp.extend_from_slice(b"X-RateLimit-Scope: global\r\n");
+                            let body = br#"{"retry_after":0.06,"global":true}"#;
+                            resp.extend_from_slice(
+                                format!(
+                                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            );
+                            resp.extend_from_slice(body);
+                            s.write_all(&resp).await.unwrap();
+                        } else {
+                            let body = br#"{"id":"123"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            s.write_all(resp.as_bytes()).await.unwrap();
+                            s.write_all(body).await.unwrap();
+                        }
+                    }
+                });
+
+                let client = build_client(kind, &format!("http://{addr}"), None, None);
+                let val = client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap();
+                assert_eq!(val["id"], "123");
+                assert_eq!(hits.load(Ordering::SeqCst), 2);
+                assert_eq!(client.metrics().snapshot().rate_limit_hits, 1);
+                server.await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn both_backends_coalesce_in_flight_and_clean_up_on_cancellation() {
+            for kind in active_backends() {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let hits = Arc::new(AtomicUsize::new(0));
+                let hits_c = Arc::clone(&hits);
+                let server = tokio::spawn(async move {
+                    // Request 1: slow 200 (coalesced across 2 callers).
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_req(&mut s1).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"1\"}")
+                        .await
+                        .unwrap();
+
+                    // Request 2: stalled so caller cancels, then Request 3 succeeds cleanly.
+                    let (mut s2, _) = listener.accept().await.unwrap();
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_req(&mut s2).await;
+                    let (mut s3, _) = listener.accept().await.unwrap();
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_req(&mut s3).await;
+                    s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"3\"}")
+                        .await
+                        .unwrap();
+                    drop(s2);
+                });
+
+                let client = Arc::new(build_client(kind, &format!("http://{addr}"), None, None));
+                let c1 = Arc::clone(&client);
+                let c2 = Arc::clone(&client);
+                let (r1, r2) = tokio::join!(
+                    c1.execute(DiscordRequest::GetCurrentUser),
+                    c2.execute(DiscordRequest::GetCurrentUser),
+                );
+                assert_eq!(r1.unwrap()["id"], "1");
+                assert_eq!(r2.unwrap()["id"], "1");
+                assert_eq!(hits.load(Ordering::SeqCst), 1, "{kind} did not coalesce");
+
+                // Cancel a stalled leader, then verify in_flight was cleaned up.
+                let cancelled = tokio::time::timeout(
+                    Duration::from_millis(50),
+                    client.execute(DiscordRequest::GetCurrentUser),
+                )
+                .await;
+                assert!(cancelled.is_err());
+
+                let after = client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap();
+                assert_eq!(after["id"], "3");
+                server.await.unwrap();
+            }
+        }
+
+        #[cfg(feature = "chromium-transport")]
+        #[tokio::test]
+        async fn chromium_backend_bounds_compressed_error_body_rotates_cookies_and_preserves_wire_order(
+        ) {
+            // Independently pinned expected HTTP/1.1 order with Accept-Language override + seeded cookie.
+            const EXPECTED_ORDER: &[&str] = &[
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "authorization",
+                "x-super-properties",
+                "x-discord-locale",
+                "x-discord-timezone",
+                "x-debug-options",
+                "user-agent",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "cookie",
+                "priority",
+                "host",
+            ];
+
+            // 290-byte gzip expanding to 262,145 'a' bytes (> 64 KiB error cap).
+            let mut gz_over = vec![
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 172, 235,
+                95, 194, 223, 12, 64, 1,
+            ];
+            gz_over.extend(std::iter::repeat_n(0u8, 253));
+            gz_over.extend_from_slice(&[156, 1, 103, 53, 4, 116, 1, 0, 4, 0]);
+
+            type RecordedRequests = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let recorded: RecordedRequests = Arc::new(Mutex::new(Vec::new()));
+            let recorded_c = Arc::clone(&recorded);
+            let server = tokio::spawn(async move {
+                // Req 0: 200 OK (verifies full wire order, Accept-Language override, seeded cookie).
+                let (mut s0, _) = listener.accept().await.unwrap();
+                let (_, h0) = read_req(&mut s0).await;
+                recorded_c.lock().unwrap().push(h0);
+                s0.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"u\"}")
+                    .await
+                    .unwrap();
+
+                // Req 1: 500 with compressed 262 KiB gzip bomb (must truncate safely to 512 B).
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let (_, h1) = read_req(&mut s1).await;
+                recorded_c.lock().unwrap().push(h1);
+                let head = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    gz_over.len()
+                );
+                let _ = s1.write_all(head.as_bytes()).await;
+                let _ = s1.write_all(&gz_over).await;
+
+                // Req 2: after credential rotation, old cookies must NOT be sent.
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let (_, h2) = read_req(&mut s2).await;
+                recorded_c.lock().unwrap().push(h2);
+                s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"u2\"}")
+                    .await
+                    .unwrap();
+            });
+
+            let seed = CookieSeed::parse(&format!("__dcfduid={COOKIE_SENTINEL}")).unwrap();
+            let lang = AcceptLanguage::parse("ja,en-US;q=0.9,en;q=0.8").unwrap();
+            let client = build_client(
+                HttpTransportKind::Chromium,
+                &format!("http://{addr}"),
+                Some(seed),
+                Some(lang),
+            );
+
+            // Capture info logs on Req 0 to verify redacted status logging without secrets.
+            let logs_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+            #[derive(Clone)]
+            struct BufWriter(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for BufWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer({
+                    let w = BufWriter(Arc::clone(&logs_buf));
+                    move || w.clone()
+                })
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let ok = client
+                .execute(DiscordRequest::GetCurrentUser)
+                .await
+                .unwrap();
+            assert_eq!(ok["id"], "u");
+            drop(_guard);
+
+            let log_text = String::from_utf8(logs_buf.lock().unwrap().clone()).unwrap();
+            assert!(log_text.contains("discord answered"), "{log_text}");
+            assert!(log_text.contains("status=200"), "{log_text}");
+            assert!(!log_text.contains(SECRET), "{log_text}");
+            assert!(!log_text.contains(COOKIE_SENTINEL), "{log_text}");
+
+            // Req 1: compressed 500 error body is bounded and truncated to <= 512 chars.
+            let err = client
+                .execute(DiscordRequest::GetCurrentUser)
+                .await
+                .unwrap_err();
+            match err {
+                DiscordError::Api { status: 500, body } => {
+                    assert_eq!(body.len(), 512);
+                    assert!(body.bytes().all(|b| b == b'a'));
+                }
+                other => panic!("expected Api 500, got {other:?}"),
+            }
+
+            // Simulate Gateway READY token rotation -> must purge seeded cookies immediately.
+            assert!(client
+                .credential
+                .rotate(0, Token::new("ROTATED-TOKEN-NEW-VALUE").unwrap()));
+            let ok2 = client
+                .execute(DiscordRequest::GetCurrentUser)
+                .await
+                .unwrap();
+            assert_eq!(ok2["id"], "u2");
+
+            server.await.unwrap();
+            let seen = recorded.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+
+            let req0_names: Vec<String> = seen[0]
+                .iter()
+                .map(|(k, _)| k.to_ascii_lowercase())
+                .collect();
+            assert_eq!(req0_names, EXPECTED_ORDER);
+            assert_eq!(
+                seen[0]
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+                    .map(|(_, v)| v.as_str()),
+                Some("ja,en-US;q=0.9,en;q=0.8")
+            );
+            assert_eq!(
+                seen[0]
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, v)| v.as_str()),
+                Some(format!("__dcfduid={COOKIE_SENTINEL}").as_str())
+            );
+
+            // Req 2 (post-rotation) must carry rotated token and NO old cookie.
+            assert_eq!(
+                seen[2]
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str()),
+                Some("ROTATED-TOKEN-NEW-VALUE")
+            );
+            assert!(
+                !seen[2]
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("cookie")),
+                "post-rotation request must not carry prior session cookies: {:?}",
+                seen[2]
+            );
         }
     }
 }
