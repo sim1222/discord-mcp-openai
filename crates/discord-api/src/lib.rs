@@ -32,6 +32,7 @@ pub mod rate_limit;
 pub mod request_budget;
 #[cfg(test)]
 mod test_log;
+pub mod transport;
 pub mod types;
 
 pub use client::{DiscordClient, DiscordError, SharedDiscordClient, Token, TokenKind};
