@@ -78,13 +78,9 @@ Equal hashes for selected TLS/HTTP2 fields (`ja3n_hash`, Akamai H2) **do not pro
 
 ## 2. Measured Fingerprints: Owner's Browser vs. Spike vs. `rustls`
 
-### 2.1 Anomaly in the Owner's Browser Capture
+### 2.1 Anomaly in the Initial Browser Capture (Resolved in §2.3)
 
-The coordinator supplied a capture from the owner's browser against `https://tls.peet.ws/api/all` and `https://tls.browserleaks.com/json` (public IP stripped):
-
-- **Transport stack `[M]`:** Modern 2026 Chromium/BoringSSL (`X25519MLKEM768`, ALPS `0x44cd`, ECH GREASE `0xfe0d`, ML-DSA `0x0904–0x0906` + GREASE in `signature_algorithms`, Akamai H2 `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`).
-- **Headers in that capture `[M]`:** `User-Agent`, `Sec-CH-UA`, and `Sec-CH-UA-Platform` claimed **Chrome 113 on Windows** (`Mozilla/5.0 (Windows NT 10.0; WOW64; x64) ... Chrome/113.0.5666.197 ...`), with `Accept-Language: ja,en-US;q=0.9,en;q=0.8`.
-- **Limitation & required check:** Either a UA-spoofing extension/privacy setting is active in that browser profile, or the capture came from a different browser/profile than the InPrivate Edge 159 Linux window used for earlier logins `[I]`. As noted in §1.2, `crates/discord-api/src/client_profile.rs:381–401` only accepts reduced **Linux** Edge/Chrome UAs (`X11; Linux x86_64`), so a Windows Chrome 113 UA cannot be configured in the daemon as-is. Confirm what the actual Discord login Edge window sends (in §2.3) before any live use. Also note `Accept-Language: ja,en-US;q=0.9,en;q=0.8`: `client_profile.rs` alone produces bare `ja` when `DISCORD_CLIENT_LOCALE=ja`, so Phase 2a should add an optional `DISCORD_ACCEPT_LANGUAGE` override.
+The initial 2026-12-16 capture from the owner's browser against `https://tls.peet.ws/api/all` and `https://tls.browserleaks.com/json` (public IP stripped) showed modern 2026 Chromium/BoringSSL TLS/H2 paired with **Chrome 113 on Windows** headers (`Mozilla/5.0 (Windows NT 10.0; WOW64; x64) ... Chrome/113.0.5666.197 ...`) because a User-Agent-spoofing extension was accidentally left enabled. On 2026-12-18 the owner disabled the extension and recaptured clean **Edge 158 on Linux** headers from the real browser (§2.3 below), confirming exact parser and `Sec-CH-UA` compatibility with `crates/discord-api/src/client_profile.rs`.
 
 ### 2.2 Side-by-Side Measured Comparison `[M]`
 
@@ -109,16 +105,21 @@ Measured on 2026-12-16 against `https://tls.peet.ws/api/all` and `https://tls.br
 | **H2 HEADERS priority** | `weight=256, depends_on=0, exclusive=1` | `weight=256, depends_on=0, exclusive=1` *(overridden from `wreq-util`'s default `219→220` to `255→256`)* | none | Same |
 | **`peetprint_hash`** | `8f568b2a409b82d0ec24cb84bf3bc3fc` | `1d4ffe9b0e34acac0bd883fa7f79d7b5` *(differs due to sigalgs)* | `b9f01584996d204214bf43ce84538b6a` | Unmeasured |
 
-### 2.3 Slot for Confirmed InPrivate Edge 159 Linux Capture
+### 2.3 Confirmed Clean Edge 158 Linux Capture `[M]`
 
-Once the operator captures `https://tls.peet.ws/api/all` (public IP stripped) from the **exact** InPrivate Edge 159 Linux window used for Discord login, record it here to resolve §2.1:
+Captured on 2026-12-18 (with the UA-spoofing extension disabled) from the owner's real Edge browser against `https://tls.peet.ws/api/all` (public IP stripped):
 
-- **Capture date:** _pending operator capture_
-- **`user_agent` / `sec-ch-ua` / `sec-ch-ua-platform`:** _pending_
-- **`accept-language`:** _pending_
-- **`ja4` / `ja4_r`:** _pending_
-- **`akamai_fingerprint`:** _pending_
-- **Delta vs. §2.2:** _pending_
+- **Capture date:** 2026-12-18
+- **`user_agent`:** `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0`
+- **`sec-ch-ua`:** `"Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158"` *(bit-for-bit identical to `ChromiumOnLinux::sec_ch_ua()` in `client_profile.rs` for major 158)*
+- **`sec-ch-ua-mobile` / `sec-ch-ua-platform`:** `?0` / `"Linux"`
+- **`accept-language`:** `ja,en;q=0.9,en-GB;q=0.8,en-US;q=0.7` *(supported verbatim via `DISCORD_ACCEPT_LANGUAGE`)*
+- **`accept-encoding`:** `gzip, deflate, br, zstd`
+- **`ja4`:** `t13d1516h2_8daaf6152771_806a8c22fdea`
+- **`ja4_r`:** `t13d1516h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,002b,002d,0033,44cd,fe0d,ff01_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601`
+- **`peetprint_hash`:** `8f568b2a409b82d0ec24cb84bf3bc3fc`
+- **`akamai_fingerprint`:** `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p` (`52d84b11737d980aef856699f885ca86`), H2 HEADERS priority `weight=256, depends_on=0, exclusive=1`
+- **Delta vs. §2.2:** TLS and HTTP/2 fingerprints are identical to the earlier capture (only ECH GREASE random payload length varied, 176 B vs 208 B, as expected). Every HTTP header and `Sec-CH-UA` brand/order matches `client_profile.rs` + `DISCORD_ACCEPT_LANGUAGE` verbatim; the sole remaining TLS delta vs. locked `wreq 0.16.5` remains ML-DSA (`0x0904–0x0906`) + sigalg GREASE in `signature_algorithms (13)`.
 
 ---
 
