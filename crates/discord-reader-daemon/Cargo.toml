@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "discord-reader-daemon"
 path = "src/main.rs"
 
+[features]
+default = []
+chromium-transport = ["discord-api/chromium-transport"]
+
 [dependencies]
 anyhow = { workspace = true }
 chrono = { workspace = true }

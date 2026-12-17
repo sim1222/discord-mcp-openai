@@ -1,0 +1,12 @@
+# Exclude local credentials, environment overrides, VCS metadata, and build artifacts
+# from Docker build contexts. Dockerfiles copy only Cargo.toml, Cargo.lock, crates/,
+# and docker/entrypoint-reader.sh.
+.git/
+target/
+secrets/
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

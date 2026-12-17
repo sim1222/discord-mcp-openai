@@ -22,9 +22,14 @@ and inferred.
 | `DISCORD_BROWSER_USER_AGENT` | browser | The browser User-Agent: the reduced Edge or Chrome on Linux form (see below). Other browsers and platforms are refused. | Edge 159 on Linux |
 | `DISCORD_CLIENT_LOCALE` | browser | A Discord UI locale code such as `ja`, `en-US` or `zh-TW`. It is sent unchanged as `X-Discord-Locale` and `system_locale`, and it drives `Accept-Language`. Only the language-tag shape is checked, not whether Discord offers that locale. | `en-US` |
 | `DISCORD_CLIENT_TIMEZONE` | browser | An IANA time zone name such as `Asia/Tokyo`. | `UTC` |
+| `DISCORD_HTTP_TRANSPORT` | both | REST HTTP/TLS stack: `rustls` (default) or `chromium` (opt-in BoringSSL + HTTP/2 emulation; requires `--features chromium-transport`, `DISCORD_CLIENT_PROFILE=browser`, and `DISCORD_GATEWAY_OBSERVATION=disabled`; see [chromium-transport.md](chromium-transport.md)). | `rustls` |
+| `DISCORD_ACCEPT_LANGUAGE` | browser (`chromium`) | Optional explicit `Accept-Language` header override (for example `ja,en-US;q=0.9,en;q=0.8`). Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile. | derived from locale |
+| `DISCORD_COOKIES_FILE` | browser (`chromium`) | Optional path to a `0400` secret file seeding the in-memory `discord.com` cookie jar at startup. Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile; refused on `rustls`. | unset (empty jar) |
 
 The daemon parses these variables. The `discord-api` crate never reads the
-environment.
+environment to select profiles, transports, or proxy settings (ambient
+`HTTP_PROXY` / `HTTPS_PROXY` variables are explicitly ignored via `no_proxy()`
+on both REST transports).
 
 - `browser` requires `DISCORD_TOKEN_KIND=user`. With a bot token, startup stops.
 - An invalid value stops startup, and the error names the variable.
@@ -61,6 +66,7 @@ Chrome: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 | REST `User-Agent` | `discord-reader/<version> (read-only; +https://github.com/openai/discord-reader)` | the browser User-Agent |
 | Extra REST headers | none | `X-Super-Properties`, `X-Discord-Locale`, `X-Discord-Timezone`, `X-Debug-Options: bugReporterEnabled`, `Accept-Language` (see below), `Referer: https://discord.com/channels/@me`, `Sec-CH-UA`, `Sec-CH-UA-Mobile: ?0`, `Sec-CH-UA-Platform: "Linux"`, `Sec-Fetch-Dest: empty`, `Sec-Fetch-Mode: cors`, `Sec-Fetch-Site: same-origin` |
 | REST `Accept` | `*/*`, reqwest's default | the same |
+| REST `Accept-Encoding` / `Priority` | none (`rustls`) | none on `rustls`; `Accept-Encoding: gzip, deflate, br, zstd` (decoded) and `Priority: u=1, i` on opt-in `chromium` transport ([chromium-transport.md](chromium-transport.md)) |
 | REST `Origin` | none | none: a browser sends no `Origin` on a same-origin GET [L] |
 | Gateway URL | `wss://gateway.discord.gg/?v=9&encoding=json` | `wss://gateway.discord.gg/?encoding=json&v=9` |
 | Extra handshake headers | none | `User-Agent` (the same string), `Origin: https://discord.com`, `Pragma: no-cache`, `Cache-Control: no-cache`, `Accept-Language` (as on REST), `Accept-Encoding: gzip, deflate, br, zstd` |
@@ -98,8 +104,9 @@ user navigates [I]. The `Sec-Fetch-*` values are those of a same-origin
 
 The handshake's `Accept-Encoding` lists codings the daemon cannot decode. That
 is harmless there: a successful upgrade (101) carries no body, and any other
-answer fails the connection anyway. REST sends no `Accept-Encoding` (see the
-residual mismatches).
+answer fails the connection anyway. On REST, the default `rustls` transport
+sends no `Accept-Encoding`; the opt-in `chromium` transport advertises and
+decodes `gzip, deflate, br, zstd` ([chromium-transport.md](chromium-transport.md)).
 
 ### One source of truth
 
@@ -234,26 +241,36 @@ The default stays `reader`, which identifies the daemon honestly. Choose
 
 ## Residual mismatches
 
-The browser profile still differs from a real Edge or Chrome in the following ways.
-No header can fix the TLS, HTTP-version and Gateway-compression items; the
-rest are deliberate omissions or not yet implemented.
+With the default **`rustls`** REST transport (`DISCORD_HTTP_TRANSPORT=rustls`),
+the browser profile still differs from a real Edge or Chrome in the following
+ways. Opting into **`DISCORD_HTTP_TRANSPORT=chromium`** (built with
+`--features chromium-transport`) addresses the REST TLS, HTTP/2, compression,
+header-order, and in-memory cookie items below (see
+[chromium-transport.md](chromium-transport.md) for the exact measured deltas
+and limits), while Gateway items remain deferred to Phase 2b.
 
-- **TLS.** rustls sends a different ClientHello from Chromium's BoringSSL,
-  including its JA3/JA4 fingerprint. This applies to both REST and the
-  Gateway.
-- **HTTP version.** reqwest is built without HTTP/2, so REST uses HTTP/1.1.
-  The browser uses HTTP/2 or HTTP/3 to `discord.com`. Header order and casing
-  also differ.
-  Follow-up: enable reqwest's `http2` feature for the browser profile and
-  keep the reader profile on `http1_only`.
-- **Compression.** reqwest is built without decoders, so REST sends no
-  `Accept-Encoding`. The browser sends `gzip, deflate, br, zstd`. Follow-up:
-  enable reqwest's decoders for the browser profile only, and keep them off
-  for the reader profile, whose headers are pinned.
-- **Browser-added headers that are not sent.** `Priority` is not sent: the
-  sources disagree on its value (evidence §2.4).
-- **Approximated headers.** `Accept-Language` uses the fixed rule above, not
-  the browser's language list. `Referer` is a constant, not the current page.
+Note on default `rustls` safety hardening: both `rustls` and `chromium`
+transports explicitly disable ambient proxy inheritance (`no_proxy()`), refuse
+HTTP redirects (`redirect::Policy::none()`), cap error body collection (4 KiB
+on 401/429, 64 KiB on other non-2xx), enforce a 32 MiB decoded success cap with
+strict UTF-8 validation, and emit a redacted `info` log on 2xx responses
+(`route`, `status`).
+
+- **TLS (`rustls` default; Gateway on both).** rustls sends a different
+  ClientHello from Chromium's BoringSSL, including its JA3/JA4 fingerprint.
+  Opt-in `chromium` uses BoringSSL for REST (still differing on ML-DSA
+  `signature_algorithms`); Gateway still uses rustls until Phase 2b.
+- **HTTP version (`rustls` default).** reqwest is built without HTTP/2, so
+  `rustls` REST uses HTTP/1.1. Opt-in `chromium` negotiates HTTP/2 with
+  Chromium SETTINGS and header order.
+- **Compression (`rustls` default).** reqwest is built without decoders, so
+  `rustls` REST sends no `Accept-Encoding`. Opt-in `chromium` sends and decodes
+  `gzip, deflate, br, zstd`.
+- **Browser-added headers (`rustls` default).** `rustls` does not send
+  `Priority`; opt-in `chromium` sends `Priority: u=1, i` [I].
+- **Approximated headers.** Without `DISCORD_ACCEPT_LANGUAGE`, `Accept-Language`
+  uses the fixed rule above rather than the browser's full language list.
+  `Referer` is a constant, not the current page.
 - **Client hints.** `Sec-CH-UA` is derived, not captured. The handshake
   carries no client hints; whether the browser sends them on a WebSocket
   upgrade was not checked.

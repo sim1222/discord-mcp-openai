@@ -9,7 +9,7 @@
 //! Nothing in this module renders the token: rejections, rotations and
 //! status snapshots carry evidence and times, never credentials.
 
-use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use serde::Serialize;
 use tracing::{debug, error, warn};
@@ -116,11 +116,19 @@ impl Verdict {
     }
 }
 
+/// Notification hook for credential invalidation and rotation (e.g. purging
+/// in-memory cookies synchronously before any later response can use them).
+pub(crate) trait CredentialInvalidationHook: Send + Sync {
+    fn on_rejected(&self);
+    fn on_rotated(&self, new_generation: u64);
+}
+
 /// Owns the token of one client and its terminal rejection.
 pub(crate) struct Credential {
     kind: TokenKind,
     slot: RwLock<Slot>,
     rejection: OnceLock<CredentialRejection>,
+    hook: RwLock<Option<Arc<dyn CredentialInvalidationHook>>>,
 }
 
 impl std::fmt::Debug for Credential {
@@ -145,6 +153,33 @@ impl Credential {
                 rotated_at: None,
             }),
             rejection: OnceLock::new(),
+            hook: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn set_invalidation_hook(&self, hook: Arc<dyn CredentialInvalidationHook>) {
+        *self.hook.write().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    fn notify_rejected(&self) {
+        let hook = self
+            .hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook.on_rejected();
+        }
+    }
+
+    fn notify_rotated(&self, new_generation: u64) {
+        let hook = self
+            .hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook.on_rotated(new_generation);
         }
     }
 
@@ -174,11 +209,16 @@ impl Credential {
     /// A token already superseded by a rotation trips nothing: the current
     /// token is not judged by an answer to the old one.
     pub(crate) fn reject(&self, generation: u64, via: RejectionEvidence) -> Verdict {
-        // The slot guard orders this against `rotate`; only the log waits for its release.
+        // The slot guard orders this against `rotate`; notify the invalidation
+        // hook while holding the guard so cookie purge completes before any
+        // concurrent caller can observe a race with rotation.
         let slot = self.read_slot();
         let tripped = (slot.generation == generation)
             .then(|| CredentialRejection { at: now(), via })
             .filter(|rejection| self.rejection.set(rejection.clone()).is_ok());
+        if tripped.is_some() {
+            self.notify_rejected();
+        }
         drop(slot);
         match (tripped, self.rejection.get()) {
             (Some(rejection), _) => {
@@ -204,8 +244,13 @@ impl Credential {
         {
             return false;
         }
+        let new_generation = slot.generation + 1;
+        // Advance/invalidate attached cookie state BEFORE publishing the
+        // replacement token so no reader of `active()` can pair the new token
+        // with the previous generation's cookie jar.
+        self.notify_rotated(new_generation);
         slot.token = replacement;
-        slot.generation += 1;
+        slot.generation = new_generation;
         slot.rotated_at = Some(now());
         drop(slot);
         warn!(

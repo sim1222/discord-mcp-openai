@@ -7,6 +7,16 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
 
+# Opt-in Cargo features (empty by default: rustls-only production build).
+# Pass `--build-arg CARGO_FEATURES=chromium-transport` to install BoringSSL's
+# build toolchain and compile with the Chromium-emulating transport.
+ARG CARGO_FEATURES=""
+RUN if [ -n "${CARGO_FEATURES}" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends cmake clang libclang-dev ninja-build \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # Warm the dependency cache before copying sources.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/discord-api/Cargo.toml crates/discord-api/Cargo.toml
@@ -21,7 +31,7 @@ RUN mkdir -p crates/discord-api/src crates/discord-store/src \
     && echo "fn main() {}" > crates/discord-reader-daemon/src/main.rs \
     && echo "" > crates/discord-reader-mcp/src/lib.rs \
     && echo "fn main() {}" > crates/discord-reader-mcp/src/main.rs \
-    && cargo build --release -p discord-reader-daemon || true
+    && cargo build --release -p discord-reader-daemon ${CARGO_FEATURES:+--features "${CARGO_FEATURES}"} || true
 
 COPY crates ./crates
 ARG SOURCE_REVISION=unknown
@@ -30,7 +40,7 @@ RUN rm -f crates/discord-reader-mcp/src/lib.rs \
     && touch crates/discord-api/src/lib.rs crates/discord-store/src/lib.rs \
         crates/discord-reader-daemon/src/lib.rs crates/discord-reader-daemon/src/main.rs \
         crates/discord-reader-mcp/src/main.rs \
-    && cargo build --release -p discord-reader-daemon
+    && cargo build --release -p discord-reader-daemon ${CARGO_FEATURES:+--features "${CARGO_FEATURES}"}
 
 FROM ${RUNTIME_IMAGE}
 

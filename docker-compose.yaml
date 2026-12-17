@@ -13,6 +13,7 @@ services:
       dockerfile: docker/discord-reader.Dockerfile
       args:
         SOURCE_REVISION: ${DISCORD_READER_BUILD_SHA:-unknown}
+        CARGO_FEATURES: ${DISCORD_READER_CARGO_FEATURES:-}
     restart: unless-stopped
 
     # The ONLY service that sees the Discord credential.
@@ -37,6 +38,15 @@ services:
       DISCORD_BROWSER_USER_AGENT: ${DISCORD_BROWSER_USER_AGENT:-}
       DISCORD_CLIENT_LOCALE: ${DISCORD_CLIENT_LOCALE:-}
       DISCORD_CLIENT_TIMEZONE: ${DISCORD_CLIENT_TIMEZONE:-}
+      # Optional Chromium-consistent REST transport (docs/chromium-transport.md).
+      # `rustls` (default) keeps the reqwest/rustls HTTP/1.1 stack.
+      # `chromium` requires DISCORD_CLIENT_PROFILE=browser,
+      # DISCORD_GATEWAY_OBSERVATION=disabled, and building with
+      # DISCORD_READER_CARGO_FEATURES=chromium-transport.
+      # To mount a cookie seed file, layer `compose.cookies.yaml` with `-f`.
+      DISCORD_HTTP_TRANSPORT: ${DISCORD_HTTP_TRANSPORT:-rustls}
+      DISCORD_ACCEPT_LANGUAGE: ${DISCORD_ACCEPT_LANGUAGE:-}
+      DISCORD_COOKIES_FILE: ${DISCORD_COOKIES_FILE:-}
       # Gateway mode (docs/account-reading-contract.md, "Gateway observation
       # switch"; docs/persistent-gateway.md). `on_demand` (default; `enabled`
       # is an alias): get_read_state refresh opens one short Gateway session.
