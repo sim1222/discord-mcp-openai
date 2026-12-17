@@ -16,7 +16,9 @@ use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc, time::Dur
 use anyhow::Context;
 use discord_api::gateway_session::SessionConfig;
 #[cfg(feature = "chromium-transport")]
-use discord_api::{AcceptLanguage, ChromiumTransportConfig, CookieSeed, MAX_COOKIE_SEED_BYTES};
+use discord_api::{
+    AcceptLanguage, ChromiumTransportConfig, CookieSeed, InstallationId, MAX_COOKIE_SEED_BYTES,
+};
 use discord_api::{
     BrowserFingerprint, ClientProfile, ClientProfileError, DiscordClient, DiscordClientConfig,
     HttpTransportConfig, HttpTransportKind, LaunchIds, RequestBudget, RequestBudgetConfig, Token,
@@ -46,6 +48,7 @@ const BROWSER_USER_AGENT_ENV: &str = "DISCORD_BROWSER_USER_AGENT";
 const CLIENT_LOCALE_ENV: &str = "DISCORD_CLIENT_LOCALE";
 const CLIENT_TIMEZONE_ENV: &str = "DISCORD_CLIENT_TIMEZONE";
 const ACCEPT_LANGUAGE_ENV: &str = "DISCORD_ACCEPT_LANGUAGE";
+const INSTALLATION_ID_ENV: &str = "DISCORD_INSTALLATION_ID";
 const COOKIES_FILE_ENV: &str = "DISCORD_COOKIES_FILE";
 const GATEWAY_OBSERVATION_ENV: &str = "DISCORD_GATEWAY_OBSERVATION";
 const THREAD_DISCOVERY_ENV: &str = "DISCORD_THREAD_DISCOVERY";
@@ -486,6 +489,11 @@ fn http_transport(
                     "{ACCEPT_LANGUAGE_ENV} requires {HTTP_TRANSPORT_ENV}=chromium and {CLIENT_PROFILE_ENV}=browser"
                 );
             }
+            if setting(INSTALLATION_ID_ENV).is_some() {
+                anyhow::bail!(
+                    "{INSTALLATION_ID_ENV} requires {HTTP_TRANSPORT_ENV}=chromium and {CLIENT_PROFILE_ENV}=browser"
+                );
+            }
             Ok(HttpTransportConfig::Rustls)
         }
         HttpTransportKind::Chromium => {
@@ -513,12 +521,21 @@ fn http_transport(
                         )
                     })?),
                 };
+                let installation_id = match env(INSTALLATION_ID_ENV).filter(|v| !v.is_empty()) {
+                    None => None,
+                    Some(raw) => Some(InstallationId::parse(&raw).map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid {INSTALLATION_ID_ENV}: must be non-empty ASCII token characters (alphanumeric, `.`, `_`, `-`)"
+                        )
+                    })?),
+                };
                 let cookie_seed = match setting(COOKIES_FILE_ENV) {
                     None => None,
                     Some(path) => Some(read_cookie_seed_file(&path)?),
                 };
                 Ok(HttpTransportConfig::Chromium(ChromiumTransportConfig {
                     accept_language,
+                    installation_id,
                     cookie_seed,
                 }))
             }
@@ -570,6 +587,7 @@ struct RuntimeConfig {
     client_profile: ClientProfile,
     http_transport: HttpTransportKind,
     cookies_seeded: bool,
+    installation_id_set: bool,
     credential_source: &'static str,
     max_concurrent_requests: usize,
     gateway_observation: GatewayMode,
@@ -584,6 +602,7 @@ fn log_startup(options: &Options, config: &RuntimeConfig) {
         client_profile = config.client_profile.name(),
         http_transport = config.http_transport.name(),
         cookies_seeded = config.cookies_seeded,
+        installation_id_set = config.installation_id_set,
         credential_source = config.credential_source,
         max_concurrent_requests = config.max_concurrent_requests,
         gateway_observation = config.gateway_observation.name(),
@@ -729,11 +748,16 @@ async fn run(options: Options) -> anyhow::Result<()> {
         &http_transport_cfg,
         HttpTransportConfig::Chromium(c) if c.cookie_seed.is_some()
     );
+    let installation_id_set = matches!(
+        &http_transport_cfg,
+        HttpTransportConfig::Chromium(c) if c.installation_id.is_some()
+    );
     let config = RuntimeConfig {
         token_kind,
         client_profile,
         http_transport: http_transport_cfg.kind(),
         cookies_seeded,
+        installation_id_set,
         credential_source,
         // The rate limiter admits at least one request at a time.
         max_concurrent_requests: std::env::var("DISCORD_MAX_CONCURRENT_REQUESTS")
@@ -1083,6 +1107,7 @@ mod tests {
                     client_profile: ClientProfile::Reader,
                     http_transport: HttpTransportKind::Rustls,
                     cookies_seeded: false,
+                    installation_id_set: false,
                     credential_source,
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayMode::OnDemand,
@@ -1275,6 +1300,7 @@ mod tests {
                     client_profile: profile,
                     http_transport: HttpTransportKind::Rustls,
                     cookies_seeded: false,
+                    installation_id_set: false,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayMode::OnDemand,
@@ -1384,6 +1410,7 @@ mod tests {
                         client_profile: ClientProfile::Reader,
                         http_transport: HttpTransportKind::Rustls,
                         cookies_seeded: false,
+                        installation_id_set: false,
                         credential_source: "token-file",
                         max_concurrent_requests: 4,
                         gateway_observation: setting,
@@ -1428,6 +1455,7 @@ mod tests {
             client_profile: ClientProfile::Reader,
             http_transport: HttpTransportKind::Rustls,
             cookies_seeded: false,
+            installation_id_set: false,
             credential_source: "env",
             max_concurrent_requests: 4,
             gateway_observation: GatewayMode::Disabled,
@@ -1532,6 +1560,7 @@ mod tests {
                     client_profile: ClientProfile::Reader,
                     http_transport: HttpTransportKind::Rustls,
                     cookies_seeded: false,
+                    installation_id_set: false,
                     credential_source: "token-file",
                     max_concurrent_requests: 4,
                     gateway_observation: GatewayMode::OnDemand,
@@ -1667,6 +1696,7 @@ mod tests {
                         client_profile: browser.clone(),
                         http_transport: cfg.kind(),
                         cookies_seeded: true,
+                        installation_id_set: true,
                         credential_source: "token-file",
                         max_concurrent_requests: 4,
                         gateway_observation: GatewayMode::Disabled,
@@ -1677,6 +1707,7 @@ mod tests {
             });
             assert!(logs.contains("http_transport=\"chromium\""), "{logs}");
             assert!(logs.contains("cookies_seeded=true"), "{logs}");
+            assert!(logs.contains("installation_id_set=true"), "{logs}");
             assert!(!logs.contains(COOKIE_SECRET), "{logs}");
             assert!(!logs.contains("__dcfduid"), "{logs}");
 
@@ -1784,6 +1815,50 @@ mod tests {
                 .unwrap_err()
                 .to_string();
                 assert!(err.contains("DISCORD_ACCEPT_LANGUAGE"), "{err}");
+                assert!(!err.contains("SENTINEL"), "{err}");
+            }
+
+            // DISCORD_INSTALLATION_ID valid, rejected on rustls, and invalid without echo.
+            let cfg_with_id = http_transport(
+                env(&[
+                    ("DISCORD_HTTP_TRANSPORT", "chromium"),
+                    ("DISCORD_INSTALLATION_ID", "1000000000000000001.Syn_Id-01"),
+                ]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap();
+            match &cfg_with_id {
+                HttpTransportConfig::Chromium(c) => {
+                    assert_eq!(
+                        c.installation_id.as_ref().map(|i| i.as_str()),
+                        Some("1000000000000000001.Syn_Id-01")
+                    );
+                    assert!(!format!("{c:?}").contains("Syn_Id-01"));
+                }
+                other => panic!("expected Chromium config, got {other:?}"),
+            }
+            let err = http_transport(
+                env(&[("DISCORD_INSTALLATION_ID", "1000000000000000001.Syn_Id-01")]),
+                &browser,
+                GatewayMode::Disabled,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("DISCORD_INSTALLATION_ID"), "{err}");
+            assert!(!err.contains("Syn_Id-01"), "{err}");
+            for bad_id in ["123.SENTINEL\r\nX: 1", "123.SENTINEL bad", "123.éSENTINEL"] {
+                let err = http_transport(
+                    env(&[
+                        ("DISCORD_HTTP_TRANSPORT", "chromium"),
+                        ("DISCORD_INSTALLATION_ID", bad_id),
+                    ]),
+                    &browser,
+                    GatewayMode::Disabled,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("DISCORD_INSTALLATION_ID"), "{err}");
                 assert!(!err.contains("SENTINEL"), "{err}");
             }
         }

@@ -102,6 +102,46 @@ impl AcceptLanguage {
     }
 }
 
+/// Redacted optional `X-Installation-Id` header value copied from the minting
+/// browser (`<snowflake>.<token>`). Never renders its value in `Debug`,
+/// `Display`, or errors.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstallationId(String);
+
+impl InstallationId {
+    pub fn parse(raw: &str) -> Result<Self, HttpTransportError> {
+        if raw.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+            return Err(HttpTransportError::InvalidInstallationId);
+        }
+        let trimmed = raw.trim_matches(' ');
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(HttpTransportError::InvalidInstallationId);
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for InstallationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InstallationId([REDACTED])")
+    }
+}
+
+impl fmt::Display for InstallationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Redacted one-time in-memory cookie seed parsed from a `Cookie:` header string.
 ///
 /// Intentionally non-`Clone` so a seed is consumed at most once during initial
@@ -247,6 +287,7 @@ fn is_valid_cookie_value(value: &str) -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ChromiumTransportConfig {
     pub accept_language: Option<AcceptLanguage>,
+    pub installation_id: Option<InstallationId>,
     pub cookie_seed: Option<CookieSeed>,
 }
 
@@ -279,6 +320,7 @@ pub const CHROMIUM_FETCH_HEADER_ORDER: &[&str] = &[
     "x-discord-locale",
     "x-discord-timezone",
     "x-debug-options",
+    "x-installation-id",
     "user-agent",
     "accept",
     "sec-fetch-site",
@@ -437,6 +479,8 @@ pub enum HttpTransportError {
     RequiresBrowserProfile,
     #[error("accept-language override is empty or contains invalid characters")]
     InvalidAcceptLanguage,
+    #[error("installation-id override is empty or contains invalid characters")]
+    InvalidInstallationId,
     #[error("cookie seed is empty or malformed")]
     InvalidCookieSeed,
     #[error("spike target is not a valid URL")]
@@ -848,8 +892,8 @@ pub(crate) mod chromium_rest {
 
     use super::{
         wreq_transport_error, AcceptLanguage, ChromiumTransportConfig, CookieSeed,
-        HttpTransportError, HttpTransportKind, RateLimitHeaders, RestTransport, TransportBody,
-        TransportRequest, TransportResponse, CHROMIUM_FETCH_HEADER_ORDER,
+        HttpTransportError, HttpTransportKind, InstallationId, RateLimitHeaders, RestTransport,
+        TransportBody, TransportRequest, TransportResponse, CHROMIUM_FETCH_HEADER_ORDER,
     };
     use crate::{
         client::{DiscordError, TokenKind},
@@ -1012,11 +1056,16 @@ pub(crate) mod chromium_rest {
         fn build_wreq_client(
             fingerprint: &BrowserFingerprint,
             accept_language: Option<&AcceptLanguage>,
+            installation_id: Option<&InstallationId>,
             store: Arc<GenerationCookieStore>,
         ) -> Result<wreq::Client, DiscordError> {
-            let emulation =
-                build_chromium_emulation(fingerprint, accept_language.map(|a| a.as_str()), true)
-                    .map_err(|e| DiscordError::Transport(e.to_string()))?;
+            let emulation = build_chromium_emulation(
+                fingerprint,
+                accept_language.map(|a| a.as_str()),
+                installation_id.map(|id| id.as_str()),
+                true,
+            )
+            .map_err(|e| DiscordError::Transport(e.to_string()))?;
 
             wreq::Client::builder()
                 .emulation(emulation)
@@ -1035,6 +1084,7 @@ pub(crate) mod chromium_rest {
             &self,
             fingerprint: &BrowserFingerprint,
             accept_language: Option<&AcceptLanguage>,
+            installation_id: Option<&InstallationId>,
         ) -> Result<(), DiscordError> {
             let (store, gen, rev) = {
                 let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1044,7 +1094,8 @@ pub(crate) mod chromium_rest {
                     state.profile_revision,
                 )
             };
-            let client = Self::build_wreq_client(fingerprint, accept_language, store)?;
+            let client =
+                Self::build_wreq_client(fingerprint, accept_language, installation_id, store)?;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !state.terminal_purged
                 && state.current_generation == gen
@@ -1059,6 +1110,7 @@ pub(crate) mod chromium_rest {
             &self,
             fingerprint: &BrowserFingerprint,
             accept_language: Option<&AcceptLanguage>,
+            installation_id: Option<&InstallationId>,
         ) -> Result<u64, DiscordError> {
             let (store, gen, rev) = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1070,7 +1122,8 @@ pub(crate) mod chromium_rest {
                     state.profile_revision,
                 )
             };
-            let client = Self::build_wreq_client(fingerprint, accept_language, store)?;
+            let client =
+                Self::build_wreq_client(fingerprint, accept_language, installation_id, store)?;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !state.terminal_purged
                 && state.current_generation == gen
@@ -1087,6 +1140,7 @@ pub(crate) mod chromium_rest {
             profile_revision: u64,
             fingerprint: &BrowserFingerprint,
             accept_language: Option<&AcceptLanguage>,
+            installation_id: Option<&InstallationId>,
         ) -> Result<wreq::Client, DiscordError> {
             let store = {
                 let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1114,7 +1168,8 @@ pub(crate) mod chromium_rest {
                 return Err(DiscordError::CredentialSuperseded { discord_code: None });
             }
 
-            let client = Self::build_wreq_client(fingerprint, accept_language, store)?;
+            let client =
+                Self::build_wreq_client(fingerprint, accept_language, installation_id, store)?;
 
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.terminal_purged {
@@ -1176,6 +1231,7 @@ pub(crate) mod chromium_rest {
         hub: Arc<ChromiumCookieHub>,
         fingerprint: BrowserFingerprint,
         accept_language: Option<AcceptLanguage>,
+        installation_id: Option<InstallationId>,
         profile_revision: u64,
     }
 
@@ -1186,11 +1242,16 @@ pub(crate) mod chromium_rest {
             seed_origin: &str,
         ) -> Result<Self, DiscordError> {
             let hub = Arc::new(ChromiumCookieHub::new(config.cookie_seed, seed_origin));
-            hub.install_initial_client(fingerprint, config.accept_language.as_ref())?;
+            hub.install_initial_client(
+                fingerprint,
+                config.accept_language.as_ref(),
+                config.installation_id.as_ref(),
+            )?;
             Ok(Self {
                 hub,
                 fingerprint: fingerprint.clone(),
                 accept_language: config.accept_language,
+                installation_id: config.installation_id,
                 profile_revision: 0,
             })
         }
@@ -1213,6 +1274,7 @@ pub(crate) mod chromium_rest {
                     self.profile_revision,
                     &self.fingerprint,
                     self.accept_language.as_ref(),
+                    self.installation_id.as_ref(),
                 )?;
                 let response = client
                     .get(request.url.as_str())
@@ -1247,13 +1309,16 @@ pub(crate) mod chromium_rest {
                     HttpTransportError::RequiresBrowserProfile,
                 ));
             };
-            let rev = self
-                .hub
-                .rebuild_for_profile(fingerprint, self.accept_language.as_ref())?;
+            let rev = self.hub.rebuild_for_profile(
+                fingerprint,
+                self.accept_language.as_ref(),
+                self.installation_id.as_ref(),
+            )?;
             Ok(Arc::new(Self {
                 hub: Arc::clone(&self.hub),
                 fingerprint: fingerprint.clone(),
                 accept_language: self.accept_language.clone(),
+                installation_id: self.installation_id.clone(),
                 profile_revision: rev,
             }))
         }
@@ -1271,6 +1336,7 @@ pub(crate) mod chromium_rest {
     pub(crate) fn build_chromium_emulation(
         fingerprint: &BrowserFingerprint,
         accept_language_override: Option<&str>,
+        installation_id: Option<&str>,
         include_discord_app_headers: bool,
     ) -> Result<wreq::Emulation, super::HttpTransportError> {
         let mut emulation = Emulation::builder()
@@ -1288,18 +1354,22 @@ pub(crate) mod chromium_rest {
         let headers_list = collect_headers(
             fingerprint,
             accept_language_override,
+            installation_id,
             include_discord_app_headers,
             true,
         );
         let mut header_map = HeaderMap::new();
         for (name, value) in headers_list {
-            let val = HeaderValue::from_str(&value)
+            let mut val = HeaderValue::from_str(&value)
                 .map_err(|_| super::HttpTransportError::Transport("invalid header".to_string()))?;
+            if name == "x-installation-id" {
+                val.set_sensitive(true);
+            }
             header_map.insert(HeaderName::from_static(name), val);
         }
 
         // Pre-populate every Chromium fetch header slot (`authorization` at #4,
-        // `cookie` at #17 before `priority` at #18).
+        // `x-installation-id` at #9, `cookie` before `priority`).
         let mut orig_headers = OrigHeaderMap::new();
         for &name in CHROMIUM_FETCH_HEADER_ORDER {
             orig_headers.insert(name);
@@ -1315,12 +1385,14 @@ pub(crate) mod chromium_rest {
         "x-discord-locale",
         "x-discord-timezone",
         "x-debug-options",
+        "x-installation-id",
         "referer",
     ];
 
     pub(crate) fn collect_headers(
         fingerprint: &BrowserFingerprint,
         accept_language_override: Option<&str>,
+        installation_id: Option<&str>,
         include_discord_app_headers: bool,
         include_chromium_transport_headers: bool,
     ) -> Vec<(&'static str, String)> {
@@ -1328,6 +1400,9 @@ pub(crate) mod chromium_rest {
         let mut by_name: HashMap<&'static str, String> =
             profile.rest_headers().into_iter().collect();
 
+        if let Some(id) = installation_id {
+            by_name.insert("x-installation-id", id.to_string());
+        }
         if !include_discord_app_headers {
             for &name in DISCORD_APP_AND_REFERER_HEADERS {
                 by_name.remove(name);
@@ -1387,6 +1462,7 @@ pub mod chromium_spike {
                 headers: collect_headers(
                     fingerprint,
                     accept_language_override,
+                    None,
                     include_discord_app_headers,
                     include_chromium_transport_headers,
                 ),
@@ -1563,6 +1639,7 @@ pub mod chromium_spike {
         let emulation = build_chromium_emulation(
             fingerprint,
             accept_language_override,
+            None,
             include_discord_app_headers,
         )?;
         let cookies = Arc::new(GenerationCookieStore::new_empty(0));
@@ -1945,6 +2022,32 @@ mod tests {
     }
 
     #[test]
+    fn installation_id_validates_and_redacts_without_echo() {
+        let id = InstallationId::parse(" 1000000000000000001.SynThEtIc_01-23 ").unwrap();
+        assert_eq!(id.as_str(), "1000000000000000001.SynThEtIc_01-23");
+        assert_eq!(format!("{id}"), "[REDACTED]");
+        assert_eq!(format!("{id:?}"), "InstallationId([REDACTED])");
+        assert!(!format!("{id:?}").contains("1000000000000000001"));
+
+        let too_long = format!("123456.{}", "a".repeat(260));
+        for bad in [
+            "",
+            "   ",
+            "123.SENTINEL space",
+            "123.SENTINEL\r\nX-Evil: 1",
+            "123.SENTINEL\n",
+            "123.SENTINEL\t",
+            "123.éSENTINEL",
+            "123;SENTINEL=1",
+            too_long.as_str(),
+        ] {
+            let err = InstallationId::parse(bad).unwrap_err();
+            assert_eq!(err, HttpTransportError::InvalidInstallationId);
+            assert!(!err.to_string().contains("SENTINEL"));
+        }
+    }
+
+    #[test]
     fn closed_echo_allowlist_accepts_only_named_endpoints() {
         assert_eq!(
             SpikeTarget::parse("peet", false).unwrap().destination(),
@@ -2239,6 +2342,7 @@ mod tests {
                     HttpTransportKind::Chromium => {
                         HttpTransportConfig::Chromium(ChromiumTransportConfig {
                             accept_language: None,
+                            installation_id: None,
                             cookie_seed: Some(CookieSeed::parse("__dcfduid=PROXY_TEST").unwrap()),
                         })
                     }

@@ -131,7 +131,7 @@ Discord's web client issues REST calls via `superagent` (`XMLHttpRequest`) to `h
 
 In HTTP/2, pseudo-headers precede all regular headers and all header names are lowercase `[L, RFC 9113]`. Pseudo-header order is `:method`, `:authority`, `:scheme`, `:path` (`m,a,s,p`), observed in the owner's browser capture `[M]`.
 
-For regular headers, Chromium's `HttpRequestHeaders` preserves insertion order across Blink (`sec-ch-ua*`, JS-supplied headers, `user-agent`, `accept`), Network Service (`sec-fetch-*`, `referer`, `accept-encoding`, `accept-language`, `cookie`), and HTTP/2 framing (`priority`) `[S/I]`. The non-app subset (`sec-ch-ua* → user-agent → accept → sec-fetch-* → accept-encoding → accept-language → priority`) matches the owner's measured navigation capture `[M]`; the exact placement of JS-supplied `authorization` / `x-*` headers relative to `user-agent` and `referer` on a Discord XHR is `[I]` until confirmed by a logged-in HAR.
+For regular headers, Chromium's `HttpRequestHeaders` preserves insertion order across Blink (`sec-ch-ua*`, JS-supplied headers, `user-agent`, `accept`), Network Service (`sec-fetch-*`, `referer`, `accept-encoding`, `accept-language`, `cookie`), and HTTP/2 framing (`priority`) `[S/I]`. The non-app subset (`sec-ch-ua* → user-agent → accept → sec-fetch-* → accept-encoding → accept-language → priority`) matches the owner's measured navigation capture `[M]`; the 2026-12-18 Edge 158 Discord DevTools capture confirmed the presence and values of the app/XHR headers (listed alphabetically by DevTools), while the exact wire placement of JS-supplied `authorization` / `x-*` headers relative to `user-agent` and `referer` on a Discord XHR remains `[I]` until confirmed by a raw wire capture.
 
 | # | Header (wire name) | Example Value (Edge Linux / `ja` / `Asia/Tokyo`) | Source / Label |
 |---|---|---|---|
@@ -143,29 +143,30 @@ For regular headers, Chromium's `HttpRequestHeaders` preserves insertion order a
 | 6 | `x-discord-locale` | `ja` (configured `DISCORD_CLIENT_LOCALE`) | `[L]` `web@3105973` |
 | 7 | `x-discord-timezone` | `Asia/Tokyo` (configured `DISCORD_CLIENT_TIMEZONE`) | `[L]` `web@3105973` |
 | 8 | `x-debug-options` | `bugReporterEnabled` | `[L]` `web@12051498`, `[S]` djs |
-| 9 | `user-agent` | Reduced Edge Linux UA matching `sec-ch-ua` and `x-super-properties` | `[L]` Edge feed / `[S]` Linux segment |
-| 10 | `accept` | `*/*` | `[S]` dpys/djs, `[I]` XHR default |
-| 11 | `sec-fetch-site` | `same-origin` | `[L]` Fetch metadata / `[S]` dpys |
-| 12 | `sec-fetch-mode` | `cors` | `[L]` Fetch metadata / `[S]` dpys |
-| 13 | `sec-fetch-dest` | `empty` | `[L]` Fetch metadata / `[S]` dpys |
-| 14 | `referer` | `https://discord.com/channels/@me` *(constant approximation; real browser tracks navigated route)* | `[S]` dpys/djs, `[I]` constant vs current URL |
-| 15 | `accept-encoding` | `gzip, deflate, br, zstd` *(decoded by `wreq` features; actual `gzip`, `deflate`, `br`, `zstd` decoding verified on loopback)* | `[M]` owner capture & loopback tests |
-| 16 | `accept-language` | `ja,en-US;q=0.9,en;q=0.8` *(via optional `DISCORD_ACCEPT_LANGUAGE` override; `client_profile.rs` alone produces bare `ja`)* | `[M]` owner capture; `[I]` browser language list |
-| 17 | `cookie` | Injected by `wreq` cookie jar when cookies exist for host (multiple separate H2 `cookie` fields per RFC 9113 §8.2.3; marked sensitive, never logged) | `[L]` RFC 6265 / RFC 9113, `[M]` loopback H1 & H2 tests |
-| 18 | `priority` | `u=1, i` *(inferred Chromium default for `fetch()`/XHR; navigation uses `u=0, i` as seen in owner's capture)* | `[S]` djs / Chromium `net/http`, `[I]` uncaptured on Discord XHR |
+| 9 | `x-installation-id` | Optional redacted `DISCORD_INSTALLATION_ID` (`<snowflake>.<token>`, marked `set_sensitive(true)`, never logged) | `[M]` confirmed in 2026-12-18 Edge 158 Discord REST capture |
+| 10 | `user-agent` | Reduced Edge Linux UA matching `sec-ch-ua` and `x-super-properties` | `[L]` Edge feed / `[M]` Edge 158 capture |
+| 11 | `accept` | `*/*` | `[M]` Edge 158 Discord REST capture |
+| 12 | `sec-fetch-site` | `same-origin` | `[L]` Fetch metadata / `[M]` Edge 158 capture |
+| 13 | `sec-fetch-mode` | `cors` | `[L]` Fetch metadata / `[M]` Edge 158 capture |
+| 14 | `sec-fetch-dest` | `empty` | `[L]` Fetch metadata / `[M]` Edge 158 capture |
+| 15 | `referer` | `https://discord.com/channels/@me` *(constant approximation; real browser tracks navigated route)* | `[M]` Edge 158 capture, `[I]` constant vs current URL |
+| 16 | `accept-encoding` | `gzip, deflate, br, zstd` *(decoded by `wreq` features; actual `gzip`, `deflate`, `br`, `zstd` decoding verified on loopback)* | `[M]` owner capture & loopback tests |
+| 17 | `accept-language` | `ja,en;q=0.9,en-GB;q=0.8,en-US;q=0.7` *(via optional `DISCORD_ACCEPT_LANGUAGE` override; `client_profile.rs` alone produces bare `ja`)* | `[M]` Edge 158 capture |
+| 18 | `cookie` | Injected by `wreq` cookie jar when cookies exist for host (multiple separate H2 `cookie` fields per RFC 9113 §8.2.3; marked sensitive, never logged); live browser held `__dcfduid`, `__sdcfduid`, `_cfuvid`, `cf_clearance`, `dbind` | `[L]` RFC 6265 / RFC 9113, `[M]` Edge 158 capture & loopback H1/H2 tests |
+| 19 | `priority` | `u=1, i` *(confirmed on live Discord `GET /api/v9/...` XHR)* | `[M]` 2026-12-18 Edge 158 Discord REST capture |
 
 ### 3.2 Deliberately Omitted or Conditional Headers
 
 - **`origin`:** **Omitted on same-origin GET** `[L, WHATWG Fetch standard]`. The daemon is GET-only by construction and targets `https://discord.com/api/v9/...` from `https://discord.com`.
 - **`upgrade-insecure-requests` / `sec-fetch-user`:** Navigation-only; **omitted** on XHR/fetch `[L]`. (`wreq-util`'s built-in `headers(true)` emits navigation headers, so the spike sets `.headers(false)` and supplies fetch headers + `OrigHeaderMap` explicitly `[M]`.)
-- **`x-discord-tc: sl-v1`:** Experiment-gated (`2026-12-super-lettuce` / `2026-12-mega-lettuce`, [web-client-request-behavior.md](web-client-request-behavior.md) §6 `[L]`). Do **not** send unless confirmed; if added in Phase 2a, its wire slot must also be added to `CHROMIUM_FETCH_HEADER_ORDER` and `OrigHeaderMap` (otherwise `SpikeHeaders` discards unmapped keys and `wreq`'s `OrigHeaderMap` appends unmapped headers at the end).
-- **`x-installation-id`:** Sent by the web client once known `[L]`. Same mapping rule applies if ever added.
-- **`x-super-properties` `client_heartbeat_session_id` rotation:** Currently generated once per process (`client_profile.rs`). Rotating every 30 minutes per request is a clean Phase 2a follow-up `[S]`.
+- **`x-discord-tc: sl-v1`:** Experiment-gated (`2026-12-super-lettuce` / `2026-12-mega-lettuce`, [web-client-request-behavior.md](web-client-request-behavior.md) §6 `[L]`). **Confirmed absent** on the owner's 2026-12-18 Edge 158 Discord REST request `[M]`; omitted.
+- **`x-installation-id`:** Sent by the web client (`[M]` confirmed on 2026-12-18 Edge 158 Discord REST capture). Supported via optional redacted `DISCORD_INSTALLATION_ID` (slot #9 in `CHROMIUM_FETCH_HEADER_ORDER` and `OrigHeaderMap`).
+- **`x-super-properties` trailing key order:** Verified in 2026-12-18 Edge 158 build `696846` (`client_app_state` precedes `client_heartbeat_session_id`); `client_profile.rs` matches this exact 20-key order. Rotating `client_heartbeat_session_id` every 30 minutes remains an optional future refinement `[S]`.
 
 ### 3.3 Verification Scope and Limits `[M]`
 
 - **What is verified in-process on loopback (HTTP/1.1 and HTTP/2):**
-  - Pre-populating `OrigHeaderMap` with every slot in `CHROMIUM_FETCH_HEADER_ORDER` places synthetic `authorization` at slot #4 and `cookie` (single merged header in H1; multiple separate `cookie` fields in H2) at slot #17 **strictly before** `priority` at slot #18, with a single `accept-encoding` and zero `origin` headers (`crates/discord-api/src/transport.rs`, tests `chromium_spike_http1_preserves_pinned_wire_order_across_two_requests` and `chromium_spike_http2_preserves_pinned_wire_order_and_distinct_cookie_values`).
+  - Pre-populating `OrigHeaderMap` with every slot in `CHROMIUM_FETCH_HEADER_ORDER` places synthetic `authorization` at slot #4, optional `x-installation-id` at slot #9 (`x-debug-options` → `x-installation-id` → `user-agent`, verified in `chromium_installation_id_lands_in_slot_and_survives_profile_rebuild`), and `cookie` (single merged header in H1; multiple separate `cookie` fields in H2) strictly before `priority` (slots #17/#18 when optional `x-installation-id` is absent, or #18/#19 when set), with a single `accept-encoding` and zero `origin` headers (`crates/discord-api/src/transport.rs`, tests `chromium_spike_http1_preserves_pinned_wire_order_across_two_requests` and `chromium_spike_http2_preserves_pinned_wire_order_and_distinct_cookie_values`).
   - Actual response decompression is verified on loopback for all four advertised codecs (`gzip`, `deflate`, `br`, `zstd`, in `chromium_spike_decodes_gzip_deflate_brotli_and_zstd_responses`), plus exact-boundary decoded-byte rejection for both plain and `< 1 KiB` gzip-compressed payloads (`262,144` bytes accepted, `262,145` bytes rejected with `ResponseTooLarge`).
   - Default spike mode (`--with-discord-headers` omitted) is verified to emit **zero** Discord headers, **zero** launch identifiers, and **zero** Discord `Referer` on both `rustls` and `chromium`.
 - **What is NOT verified by §2.2 / §3.3:**

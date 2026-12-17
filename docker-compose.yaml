@@ -46,6 +46,7 @@ services:
       # To mount a cookie seed file, layer `compose.cookies.yaml` with `-f`.
       DISCORD_HTTP_TRANSPORT: ${DISCORD_HTTP_TRANSPORT:-rustls}
       DISCORD_ACCEPT_LANGUAGE: ${DISCORD_ACCEPT_LANGUAGE:-}
+      DISCORD_INSTALLATION_ID: ${DISCORD_INSTALLATION_ID:-}
       DISCORD_COOKIES_FILE: ${DISCORD_COOKIES_FILE:-}
       # Gateway mode (docs/account-reading-contract.md, "Gateway observation
       # switch"; docs/persistent-gateway.md). `on_demand` (default; `enabled`

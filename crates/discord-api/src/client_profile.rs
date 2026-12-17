@@ -237,8 +237,8 @@ impl BrowserFingerprint {
             client_event_source: None,
             client_launch_id: self.launch.client_launch_id.to_string(),
             launch_signature: self.launch.launch_signature.to_string(),
-            client_heartbeat_session_id: self.launch.client_heartbeat_session_id.to_string(),
             client_app_state: "unfocused",
+            client_heartbeat_session_id: self.launch.client_heartbeat_session_id.to_string(),
         }
     }
 
@@ -332,8 +332,8 @@ struct SuperProperties<'a> {
     client_event_source: Option<&'static str>,
     client_launch_id: String,
     launch_signature: String,
-    client_heartbeat_session_id: String,
     client_app_state: &'static str,
+    client_heartbeat_session_id: String,
 }
 
 const CHROMIUM_LINUX_UA_PREFIX: &str =
@@ -566,8 +566,8 @@ mod tests {
                 r#""client_build_number":692354,"client_event_source":null,"#,
                 r#""client_launch_id":"11111111-1111-4111-8111-111111111111","#,
                 r#""launch_signature":"ff7fefef-f7ef-f7ff-df7e-ffbffefff7ff","#,
-                r#""client_heartbeat_session_id":"22222222-2222-4222-8222-222222222222","#,
-                r#""client_app_state":"unfocused"}"#
+                r#""client_app_state":"unfocused","#,
+                r#""client_heartbeat_session_id":"22222222-2222-4222-8222-222222222222"}"#
             )
         );
     }

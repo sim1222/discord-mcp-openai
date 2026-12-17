@@ -23,7 +23,8 @@ and inferred.
 | `DISCORD_CLIENT_LOCALE` | browser | A Discord UI locale code such as `ja`, `en-US` or `zh-TW`. It is sent unchanged as `X-Discord-Locale` and `system_locale`, and it drives `Accept-Language`. Only the language-tag shape is checked, not whether Discord offers that locale. | `en-US` |
 | `DISCORD_CLIENT_TIMEZONE` | browser | An IANA time zone name such as `Asia/Tokyo`. | `UTC` |
 | `DISCORD_HTTP_TRANSPORT` | both | REST HTTP/TLS stack: `rustls` (default) or `chromium` (opt-in BoringSSL + HTTP/2 emulation; requires `--features chromium-transport`, `DISCORD_CLIENT_PROFILE=browser`, and `DISCORD_GATEWAY_OBSERVATION=disabled`; see [chromium-transport.md](chromium-transport.md)). | `rustls` |
-| `DISCORD_ACCEPT_LANGUAGE` | browser (`chromium`) | Optional explicit `Accept-Language` header override (for example `ja,en-US;q=0.9,en;q=0.8`). Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile. | derived from locale |
+| `DISCORD_ACCEPT_LANGUAGE` | browser (`chromium`) | Optional explicit `Accept-Language` header override (for example `ja,en;q=0.9,en-GB;q=0.8,en-US;q=0.7`). Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile. | derived from locale |
+| `DISCORD_INSTALLATION_ID` | browser (`chromium`) | Optional redacted `X-Installation-Id` value copied from the minting browser (`<snowflake>.<token>`, marked sensitive, never logged). Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile; refused on `rustls`. | unset (omitted) |
 | `DISCORD_COOKIES_FILE` | browser (`chromium`) | Optional path to a `0400` secret file seeding the in-memory `discord.com` cookie jar at startup. Requires `DISCORD_HTTP_TRANSPORT=chromium` and `browser` profile; refused on `rustls`. | unset (empty jar) |
 
 The daemon parses these variables. The `discord-api` crate never reads the
@@ -118,7 +119,7 @@ order follow the web client (evidence §2.3):
 3. `browser_user_agent`, `browser_version`, `os_version`;
 4. `referrer`, `referring_domain`, `referrer_current`, `referring_domain_current`;
 5. `release_channel`, `client_build_number`, `client_event_source`;
-6. `client_launch_id`, `launch_signature`, `client_heartbeat_session_id`, `client_app_state`.
+6. `client_launch_id`, `launch_signature`, `client_app_state`, `client_heartbeat_session_id`.
 
 `X-Super-Properties` is the base64 of that JSON, with the keys in this order.
 IDENTIFY `properties` is the same set plus the two Gateway-only keys. A test

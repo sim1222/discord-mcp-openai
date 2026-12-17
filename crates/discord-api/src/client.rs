@@ -2557,6 +2557,8 @@ mod tests {
         use crate::account_observation::test_gateway;
         use crate::client_profile::{BrowserFingerprint, LaunchIds};
         use crate::gateway_session::Hold;
+        #[cfg(feature = "chromium-transport")]
+        use crate::transport::InstallationId;
         use crate::transport::{
             AcceptLanguage, ChromiumTransportConfig, CookieSeed, HttpTransportConfig,
             HttpTransportError, HttpTransportKind,
@@ -2615,6 +2617,7 @@ mod tests {
                 HttpTransportKind::Chromium => {
                     HttpTransportConfig::Chromium(ChromiumTransportConfig {
                         accept_language,
+                        installation_id: None,
                         cookie_seed,
                     })
                 }
@@ -2631,6 +2634,7 @@ mod tests {
         fn capture_logs_default(
             max_level: tracing::Level,
         ) -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
             let logs_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
             #[derive(Clone)]
             struct BufWriter(Arc<Mutex<Vec<u8>>>);
@@ -2798,6 +2802,7 @@ mod tests {
                         .with_profile(browser_profile())
                         .with_transport(HttpTransportConfig::Chromium(ChromiumTransportConfig {
                             accept_language: None,
+                            installation_id: None,
                             cookie_seed: Some(
                                 CookieSeed::parse(&format!("__dcfduid={COOKIE_SENTINEL}")).unwrap(),
                             ),
@@ -3587,6 +3592,103 @@ mod tests {
                 "with_client_profile replayed deleted cookie seed or lost live jar state: {:?}",
                 seen[2]
             );
+        }
+
+        #[cfg(feature = "chromium-transport")]
+        #[tokio::test]
+        async fn chromium_installation_id_lands_in_slot_and_survives_profile_rebuild() {
+            const INSTALL_SENTINEL: &str = "1000000000000000001.InstallSentinel_99";
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            type RecordedHeaders = Vec<(String, String)>;
+            let recorded: Arc<Mutex<Vec<RecordedHeaders>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorded_c = Arc::clone(&recorded);
+            let server = tokio::spawn(async move {
+                for id in ["1", "2"] {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let (_, headers) = read_req(&mut s).await;
+                    recorded_c.lock().unwrap().push(headers);
+                    let body = format!("{{\"id\":\"{id}\"}}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let install_id = InstallationId::parse(INSTALL_SENTINEL).unwrap();
+            let client = DiscordClient::from_config(
+                Token::new(SECRET).unwrap(),
+                DiscordClientConfig::for_loopback_test(TokenKind::User, base, 4)
+                    .with_profile(browser_profile())
+                    .with_transport(HttpTransportConfig::Chromium(ChromiumTransportConfig {
+                        accept_language: Some(
+                            AcceptLanguage::parse("ja,en;q=0.9,en-GB;q=0.8,en-US;q=0.7").unwrap(),
+                        ),
+                        installation_id: Some(install_id),
+                        cookie_seed: None,
+                    })),
+            )
+            .unwrap();
+            assert!(!format!("{client:?}").contains(INSTALL_SENTINEL));
+
+            assert_eq!(
+                client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap()["id"],
+                "1"
+            );
+
+            let second_profile = ClientProfile::Browser(
+                crate::client_profile::BrowserFingerprint::new(
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+                    696_846,
+                    "ja",
+                    "Asia/Tokyo",
+                    crate::client_profile::LaunchIds::generate(),
+                )
+                .unwrap(),
+            );
+            let client = client.with_client_profile(second_profile).unwrap();
+            assert_eq!(
+                client
+                    .execute(DiscordRequest::GetCurrentUser)
+                    .await
+                    .unwrap()["id"],
+                "2"
+            );
+
+            server.await.unwrap();
+            let seen = recorded.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            for headers in seen.iter() {
+                let names: Vec<String> = headers
+                    .iter()
+                    .map(|(k, _)| k.to_ascii_lowercase())
+                    .filter(|k| k != "host")
+                    .collect();
+                let debug_idx = names.iter().position(|n| n == "x-debug-options").unwrap();
+                let install_idx = names.iter().position(|n| n == "x-installation-id").unwrap();
+                let ua_idx = names.iter().position(|n| n == "user-agent").unwrap();
+                assert_eq!(
+                    install_idx,
+                    debug_idx + 1,
+                    "x-installation-id must immediately follow x-debug-options: {names:?}"
+                );
+                assert_eq!(
+                    ua_idx,
+                    install_idx + 1,
+                    "user-agent must immediately follow x-installation-id: {names:?}"
+                );
+                let val = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-installation-id"))
+                    .map(|(_, v)| v.as_str());
+                assert_eq!(val, Some(INSTALL_SENTINEL));
+            }
         }
 
         #[cfg(feature = "chromium-transport")]
